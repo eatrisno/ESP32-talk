@@ -8,6 +8,10 @@
 #include "adpcm.hpp"
 #include "protocol.hpp"
 
+#ifndef IRAM_ATTR
+#define IRAM_ATTR
+#endif
+
 namespace wt {
 
 class JitterBuffer {
