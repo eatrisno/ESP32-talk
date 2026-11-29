@@ -185,21 +185,25 @@ void update_adaptive_rate(uint32_t now) {
     if (!s_adaptive_rate) return;
 
     int active_direct_peers = 0;
+    bool has_relayed_peer = false;
     int8_t worst_rssi = 0;
 
     radio::peers_lock();
     for (const wt::Peer* p = radio::peers().begin(); p != radio::peers().end(); ++p) {
-        if (p->used && p->hops == 0 && (now - p->last_ms <= wt::kPeerTimeoutMs)) {
-            active_direct_peers++;
-            int8_t eff = p->rssi;
-            if (p->uplink_rssi != 0 && p->uplink_rssi < eff) eff = p->uplink_rssi;
-            if (worst_rssi == 0 || eff < worst_rssi) worst_rssi = eff;
+        if (!p->used || (now - p->last_ms > wt::kPeerTimeoutMs)) continue;
+        if (p->hops > 0) {
+            has_relayed_peer = true;
+            continue;
         }
+        active_direct_peers++;
+        int8_t eff = p->rssi;
+        if (p->uplink_rssi != 0 && p->uplink_rssi < eff) eff = p->uplink_rssi;
+        if (worst_rssi == 0 || eff < worst_rssi) worst_rssi = eff;
     }
     radio::peers_unlock();
 
-    if (active_direct_peers == 0) {
-        // No direct peers heard recently: default to LR 250k for maximum -108 dBm sensitivity floor
+    if (active_direct_peers == 0 || has_relayed_peer) {
+        // No direct peers or at least one relayed edge peer: lock to LR 250k for maximum -108 dBm sensitivity
         if (radio::rate_mode() != radio::RATE_LR_250K) {
             radio::set_rate_mode(radio::RATE_LR_250K);
         }
@@ -1733,9 +1737,16 @@ void print_status() {
            s_distress_active ? "  [DISTRESS ACTIVE]" : "",
            s_distress_peer != 0 ? "  [REMOTE SOS HEARD]" : "",
            s_vm_outbox_pending ? "  [VOICE NOTE IN OUTBOX]" : "");
-    printf("  audio: sent %lu gated %lu played %lu lost %lu late %lu underrun %lu agc %.1fx\n\n",
+    printf("  audio: sent %lu gated %lu played %lu lost %lu late %lu underrun %lu agc %.1fx\n",
            (unsigned long)a.frames_sent, (unsigned long)a.frames_gated, (unsigned long)a.frames_played,
            (unsigned long)a.lost, (unsigned long)a.late, (unsigned long)a.spk_underrun, a.agc_gain);
+    auto hwm = [](const char* n) -> unsigned {
+        TaskHandle_t h = xTaskGetHandle(n);
+        return h ? static_cast<unsigned>(uxTaskGetStackHighWaterMark(h)) : 0u;
+    };
+    printf("  stack free (B): mic=%u spk=%u radio=%u usb_ev=%u usb_lib=%u console=%u\n\n",
+           hwm("mic"), hwm("spk"), hwm("radio"), hwm("usb_ev"), hwm("usb_lib"),
+           static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
 }
 
 void print_telemetry() {

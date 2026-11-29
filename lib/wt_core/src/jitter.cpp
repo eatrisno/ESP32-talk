@@ -15,19 +15,21 @@ int16_t dist(uint16_t a, uint16_t b) { return static_cast<int16_t>(a - b); }
 
 }  // namespace
 
-void JitterBuffer::reset() {
+void JitterBuffer::reset(bool keep_target) {
     for (auto& s : slots_) s.full = false;
     started_ = false;
     have_any_ = false;
     concealed_ = 0;
     over_ = 0;
+    clean_frames_ = 0;
+    if (!keep_target) target_depth_ = kTargetDepth;
     tail_ = 0;
     memset(last_, 0, sizeof(last_));
 }
 
 void JitterBuffer::put(const AudioPayload& a) {
     if (a.data_len != kAdpcmBytes) return;
-    if (have_any_ && a.voice_id != voice_id_) reset();  // talker started a new over
+    if (have_any_ && a.voice_id != voice_id_) reset(true);  // talker started a new over; keep adapted depth
     if (!have_any_) {
         have_any_ = true;
         voice_id_ = a.voice_id;
@@ -68,27 +70,27 @@ bool IRAM_ATTR JitterBuffer::pop(int16_t* out) {
     if (!have_any_) return false;
     int depth = dist(newest_, next_) + 1;
     if (!started_) {
-        if (depth < kTargetDepth) return false;
+        if (depth < target_depth_) return false;
         started_ = true;
     }
     Slot& s = slots_[next_ % kSlots];
     bool have = s.full && s.frame_no == next_;
     if (!have && depth <= 0) {
         // Underrun: the next frame is not overdue yet (sender slightly slower than us, or
-        // late network). Play concealment but keep waiting for that same frame instead of
-        // skipping it, so a slow sender costs a pause, not a lost frame.
+        // late network). Play concealment and step target_depth_ up to absorb jitter.
         conceal(out);
         underruns_++;
+        clean_frames_ = 0;
+        if (target_depth_ < kMaxTargetDepth) target_depth_++;
         if (concealed_ > 6) {  // 240 ms of nothing: the talker has gone
-            reset();
+            reset(true);
             return false;
         }
         return true;
     }
     // Sender faster than us, or a stall that left extra delay behind: once the buffer has
-    // been above target for a whole second (25 frames), drop one frame, then measure again.
-    // A short burst (frames bunched up by the radio) drains by itself and is never cut.
-    if (depth > kTargetDepth + 1) over_++;
+    // been above target for 10 consecutive pops, drop one frame, then measure again.
+    if (depth > target_depth_ + 1) over_++;
     else over_ = 0;
     if (over_ >= 10 && have) {
         over_ = 0;
@@ -99,17 +101,27 @@ bool IRAM_ATTR JitterBuffer::pop(int16_t* out) {
         if (!(n.full && n.frame_no == next_)) {
             conceal(out);
             lost_++;
+            clean_frames_ = 0;
             next_++;
             return true;
         }
         return pop_slot(n, out);
     }
-    if (have) return pop_slot(s, out);
+    if (have) {
+        // 50 consecutive clean frames (2 s) -> step target_depth_ down toward 40 ms.
+        if (++clean_frames_ >= 50) {
+            clean_frames_ = 0;
+            if (target_depth_ > kMinTargetDepth) target_depth_--;
+        }
+        return pop_slot(s, out);
+    }
     conceal(out);  // frame really lost: newer ones are already here
     lost_++;
+    clean_frames_ = 0;
+    if (target_depth_ < kMaxTargetDepth) target_depth_++;
     next_++;
     if (concealed_ > 6) {
-        reset();
+        reset(true);
         return false;
     }
     return true;

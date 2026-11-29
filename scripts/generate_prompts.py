@@ -13,7 +13,6 @@ import scipy.signal as signal
 PROMPT_MAP = [
     # System & Boot
     ('PROMPT_READY',                 'ready.wav'),
-    ('PROMPT_SCANNING_CHANNEL',      'scanning channel.wav'),
     ('PROMPT_CHANGED_TO_CHANNEL',    'changed to channel.wav'),
     ('PROMPT_CONNECTED',             'connected.wav'),
     ('PROMPT_DISCONNECTED',          'disconnected.wav'),
@@ -25,18 +24,11 @@ PROMPT_MAP = [
     # Menu items (Audio Voice Menu)
     ('PROMPT_MENU',                  'menu.wav'),
     ('PROMPT_MENU_VOICE_NOTE',       'voice note.wav'),
-    ('PROMPT_MENU_RADAR',            'radar.wav'),
-    ('PROMPT_MENU_WALK',             'walk mode.wav'),
-    ('PROMPT_MENU_PTT',              'push to talk.wav'),
-    ('PROMPT_MENU_HANDS_FREE',       'hands free.wav'),
-    ('PROMPT_MENU_CHANNEL',          'channel.wav'),
-    ('PROMPT_MENU_EXIT',             'exit.wav'),
 
     # Feature Toggles
     ('PROMPT_WALK_ON',               'walk mode enabled.wav'),
     ('PROMPT_WALK_OFF',              'walk mode disabled.wav'),
     ('PROMPT_PTT_ON',                'ptt enabled.wav'),
-    ('PROMPT_HANDS_FREE_ON',         'hands free enabled.wav'),
 
     # Voicemail / Voice note
     ('PROMPT_VM_RECORDING',          'voice note recording.wav'),
@@ -77,8 +69,61 @@ PROMPT_MAP = [
     ('PROMPT_NUM_13',                'thirteen.wav'),
 ]
 
-TARGET_SR = 16000
+TARGET_SR = 8000
 TARGET_PEAK = 24000.0  # Safe headroom below 32767
+
+ADPCM_INDEX_TABLE = (-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8)
+ADPCM_STEP_TABLE = (
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23,
+    25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80,
+    88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279,
+    307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+    1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+    3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487,
+    12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+)
+
+def encode_adpcm(samples):
+    # Ensure even sample count for byte-packed 4-bit ADPCM
+    if len(samples) % 2 != 0:
+        samples = np.append(samples, np.int16(0))
+    pred = 0
+    idx = 0
+    out = bytearray(len(samples) // 2)
+    for i in range(0, len(samples), 2):
+        pair = 0
+        for shift, x in ((0, int(samples[i])), (4, int(samples[i + 1]))):
+            s = ADPCM_STEP_TABLE[idx]
+            diff = x - pred
+            code = 0
+            if diff < 0:
+                code = 8
+                diff = -diff
+            if diff >= s:
+                code |= 4
+                diff -= s
+            s >>= 1
+            if diff >= s:
+                code |= 2
+                diff -= s
+            s >>= 1
+            if diff >= s:
+                code |= 1
+            # Reconstruct exactly as wt::adpcm_decode does
+            s = ADPCM_STEP_TABLE[idx]
+            d = s >> 3
+            if code & 4: d += s
+            if code & 2: d += s >> 1
+            if code & 1: d += s >> 2
+            pred += -d if (code & 8) else d
+            if pred > 32767: pred = 32767
+            elif pred < -32768: pred = -32768
+            idx += ADPCM_INDEX_TABLE[code]
+            if idx < 0: idx = 0
+            elif idx > 88: idx = 88
+            pair |= (code << shift)
+        out[i // 2] = pair
+    return bytes(out), len(samples)
 
 def process_single_file(path):
     with wave.open(path, 'rb') as w:
@@ -101,15 +146,15 @@ def process_single_file(path):
             end = min(len(raw), idx[-1] + int(0.018 * sr_in))
             raw = raw[start:end]
 
-        # Resample to 16,000 Hz
+        # Resample to 8,000 Hz (matches wt::kVoiceRate)
         if sr_in != TARGET_SR:
-            num_out = int(len(raw) * TARGET_SR / sr_in)
+            num_out = max(2, int(len(raw) * TARGET_SR / sr_in))
             resampled = signal.resample(raw, num_out)
         else:
             resampled = raw
 
         # Soft 5ms Hann fade in/out to prevent pops
-        fade_len = min(80, len(resampled) // 4)
+        fade_len = min(40, len(resampled) // 4)
         if fade_len > 0:
             fade_in = (0.5 * (1 - np.cos(np.linspace(0, np.pi, fade_len)))).astype(np.float32)
             fade_out = (0.5 * (1 + np.cos(np.linspace(0, np.pi, fade_len)))).astype(np.float32)
@@ -162,16 +207,17 @@ def main():
         label, samples = process_prompt(assets_dir, item)
         if samples is None:
             continue
-        processed[p_enum] = (label, samples)
-        total_bytes += len(samples) * 2
-        print(f"  {p_enum:22s} ({label:35s}): {len(samples)/TARGET_SR:.2f}s ({len(samples)} samples, {len(samples)*2/1024:.1f} KB)")
+        adpcm_bytes, sample_count = encode_adpcm(samples)
+        processed[p_enum] = (label, adpcm_bytes, sample_count)
+        total_bytes += len(adpcm_bytes)
+        print(f"  {p_enum:22s} ({label:35s}): {sample_count/TARGET_SR:.2f}s ({len(adpcm_bytes)/1024:.1f} KB ADPCM)")
 
-    print(f"\nTotal Prompts Size: {total_bytes / 1024:.1f} KB ({total_bytes} bytes)\n")
+    print(f"\nTotal Prompts Size (8 kHz ADPCM): {total_bytes / 1024:.1f} KB ({total_bytes} bytes)\n")
 
     # Generate voice_prompts.hpp
     with open(out_hpp, 'w') as f:
         f.write('#pragma once\n\n')
-        f.write('#include <cstddef>\n#include <cstdint>\n\n')
+        f.write('#include <cstddef>\n#include <cstdint>\n#include "adpcm.hpp"\n\n')
         f.write('namespace wt {\n\n')
         f.write('enum PromptId : uint8_t {\n')
         f.write('    PROMPT_NONE = 0,\n')
@@ -180,8 +226,8 @@ def main():
         f.write('    PROMPT_COUNT\n')
         f.write('};\n\n')
         f.write('struct PromptData {\n')
-        f.write('    const int16_t* samples;\n')
-        f.write('    size_t count;\n')
+        f.write('    const uint8_t* adpcm;\n')
+        f.write('    size_t sample_count;\n')
         f.write('};\n\n')
         f.write('const PromptData& get_prompt(PromptId id);\n\n')
         f.write('class PromptQueue {\n')
@@ -196,6 +242,7 @@ def main():
         f.write('    PromptId queue_[kMaxQueue] = {};\n')
         f.write('    int head_ = 0, tail_ = 0;\n')
         f.write('    size_t sample_pos_ = 0;\n')
+        f.write('    AdpcmState adpcm_st_ = {};\n')
         f.write('    int16_t fade_last_ = 0;\n')
         f.write('    int fade_remain_ = 0;\n')
         f.write('};\n\n')
@@ -209,12 +256,12 @@ def main():
         f.write('namespace wt {\n\n')
 
         # Arrays
-        for p_enum, (fname, samples) in processed.items():
-            f.write(f'// {p_enum}: {fname} ({len(samples)} samples, {len(samples)/TARGET_SR:.2f}s)\n')
-            f.write(f'static const int16_t s_{p_enum}[] = {{\n')
-            for i in range(0, len(samples), 16):
-                chunk = samples[i:i+16]
-                line = ', '.join(f'{x}' for x in chunk)
+        for p_enum, (fname, adpcm_bytes, sample_count) in processed.items():
+            f.write(f'// {p_enum}: {fname} ({sample_count} samples @ 8 kHz, {len(adpcm_bytes)} B ADPCM)\n')
+            f.write(f'static const uint8_t s_{p_enum}[] = {{\n')
+            for i in range(0, len(adpcm_bytes), 16):
+                chunk = adpcm_bytes[i:i+16]
+                line = ', '.join(f'0x{x:02x}' for x in chunk)
                 f.write(f'    {line},\n')
             f.write('};\n\n')
 
@@ -223,7 +270,8 @@ def main():
         f.write('    { nullptr, 0 }, // PROMPT_NONE\n')
         for p_enum, _ in PROMPT_MAP:
             if p_enum in processed:
-                f.write(f'    {{ s_{p_enum}, sizeof(s_{p_enum}) / sizeof(int16_t) }}, // {p_enum}\n')
+                _, _, sample_count = processed[p_enum]
+                f.write(f'    {{ s_{p_enum}, {sample_count} }}, // {p_enum}\n')
             else:
                 f.write('    { nullptr, 0 },\n')
         f.write('};\n\n')
@@ -245,15 +293,12 @@ def main():
 
 void PromptQueue::clear() {
     if (head_ != tail_ && sample_pos_ > 0) {
-        PromptId cur_id = queue_[head_];
-        const PromptData& p = s_prompt_table[cur_id];
-        if (p.samples && sample_pos_ < p.count) {
-            fade_last_ = p.samples[sample_pos_];
-            fade_remain_ = 48; // 3ms ramp to zero prevents clicks
-        }
+        fade_last_ = adpcm_st_.predictor;
+        fade_remain_ = 24; // 3ms ramp to zero at 8 kHz prevents clicks
     }
     head_ = tail_ = 0;
     sample_pos_ = 0;
+    adpcm_st_ = AdpcmState{};
 }
 
 bool PromptQueue::busy() const {
@@ -264,7 +309,7 @@ bool PromptQueue::render(int16_t* out, size_t n, float vol_scale) {
     if (fade_remain_ > 0) {
         size_t m = (n < static_cast<size_t>(fade_remain_)) ? n : static_cast<size_t>(fade_remain_);
         for (size_t i = 0; i < m; i++) {
-            float ramp = static_cast<float>(fade_remain_ - 1 - i) / 48.0f;
+            float ramp = static_cast<float>(fade_remain_ - 1 - i) / 24.0f;
             int32_t val = out[i] + static_cast<int32_t>(fade_last_ * ramp * vol_scale);
             out[i] = clip16(val);
         }
@@ -272,25 +317,33 @@ bool PromptQueue::render(int16_t* out, size_t n, float vol_scale) {
     }
     if (head_ == tail_) return fade_remain_ > 0;
     size_t out_idx = 0;
+    int16_t pcm_buf[64];
     while (out_idx < n && head_ != tail_) {
         PromptId cur_id = queue_[head_];
         const PromptData& p = s_prompt_table[cur_id];
-        if (!p.samples || sample_pos_ >= p.count) {
+        if (!p.adpcm || sample_pos_ >= p.sample_count) {
             head_ = (head_ + 1) % kMaxQueue;
             sample_pos_ = 0;
+            adpcm_st_ = AdpcmState{};
             continue;
         }
-        size_t avail = p.count - sample_pos_;
-        size_t take = (n - out_idx < avail) ? (n - out_idx) : avail;
+        size_t avail = p.sample_count - sample_pos_;
+        size_t want = n - out_idx;
+        size_t take = (want < avail) ? want : avail;
+        if (take > 64) take = 64;
+        take &= ~static_cast<size_t>(1);  // decode whole ADPCM bytes (2 samples each)
+        if (take == 0) break;
+        adpcm_decode(p.adpcm + sample_pos_ / 2, take / 2, pcm_buf, adpcm_st_);
         for (size_t i = 0; i < take; i++) {
-            int32_t val = out[out_idx + i] + static_cast<int32_t>(p.samples[sample_pos_ + i] * vol_scale);
+            int32_t val = out[out_idx + i] + static_cast<int32_t>(pcm_buf[i] * vol_scale);
             out[out_idx + i] = clip16(val);
         }
         sample_pos_ += take;
         out_idx += take;
-        if (sample_pos_ >= p.count) {
+        if (sample_pos_ >= p.sample_count) {
             head_ = (head_ + 1) % kMaxQueue;
             sample_pos_ = 0;
+            adpcm_st_ = AdpcmState{};
         }
     }
     return true;

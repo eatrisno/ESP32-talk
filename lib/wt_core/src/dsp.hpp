@@ -15,6 +15,7 @@ struct Biquad {
     float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
     float z1 = 0, z2 = 0;
     void lowpass(float fs, float fc, float q);
+    void highpass(float fs, float fc, float q = 0.70710678f);
     float run(float x) {
         float y = b0 * x + z1;
         z1 = b1 * x - a1 * y + z2;

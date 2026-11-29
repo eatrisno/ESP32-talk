@@ -180,7 +180,7 @@ bool send_espnow(const uint8_t* mac, const uint8_t* frame, size_t len, bool allo
 }
 
 bool transmit(const uint8_t* frame, size_t len, bool force_broadcast = false) {
-    constexpr uint32_t kUnicastFreshMs = 10000;  // avoid 7x hardware retries to offline peers
+    constexpr uint32_t kUnicastFreshMs = 15000;  // 3 beacon intervals; avoid 7x hardware retries to offline peers
     uint8_t direct_macs[wt::kMaxPeers][6];
     int n_direct = 0;
     if (!force_broadcast) {
@@ -317,7 +317,7 @@ void task(void*) {
                     if (cfg::kDuplicateAudioFrames && t.type == wt::MSG_AUDIO && ok &&
                         uxQueueMessagesWaiting(s_txq) <= 1) {
                         xSemaphoreTake(s_peers_mtx, portMAX_DELAY);
-                        bool need_dup = s_peers.has_weak_or_remote_peer(now_ms(), -85);
+                        bool need_dup = s_peers.has_weak_or_remote_peer(now_ms(), -78);
                         xSemaphoreGive(s_peers_mtx);
                         if (need_dup) {
                             vTaskDelay(pdMS_TO_TICKS(1));

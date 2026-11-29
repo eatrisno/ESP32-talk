@@ -17,9 +17,11 @@ namespace wt {
 class JitterBuffer {
 public:
     static constexpr int kSlots = 16;          // 640 ms of capacity
-    static constexpr int kTargetDepth = 2;     // 80 ms start-up delay (low latency)
+    static constexpr int kMinTargetDepth = 1;  // 40 ms on clean links
+    static constexpr int kTargetDepth = 2;     // 80 ms initial/default start-up delay
+    static constexpr int kMaxTargetDepth = 4;  // 160 ms ceiling under jitter/loss
 
-    void reset();
+    void reset(bool keep_target = false);
     // Stores a received audio frame (decoded immediately with the state it carries).
     void put(const AudioPayload& a);
     // Pops one kFrameSamples frame. Returns false while idle/pre-buffering
@@ -30,6 +32,7 @@ public:
     uint32_t late() const { return late_; }          // frames that arrived after their turn
     uint32_t underruns() const { return underruns_; }  // waited for a not-yet-due frame
     uint32_t drift_skips() const { return drift_skips_; }
+    int target_depth() const { return target_depth_; }
     // Frames buffered ahead of the play position (latency = depth * 40 ms).
     int depth() const;
 
@@ -39,7 +42,7 @@ private:
         uint16_t  frame_no = 0;
         // Store raw ADPCM (160 B) + state rather than decoded PCM (640 B):
         // 4× smaller per slot → ~40 KB freed across all talker jitter buffers.
-        // Decoding is deferred to pop_slot() so the radio RX path stays lean.
+        // Decoding is deferred to pop_slot() so the radio RX path stays lean. (C2)
         uint8_t    adpcm[kAdpcmBytes];
         AdpcmState enc_state;  // predictor + step index at frame start
     };
@@ -52,6 +55,8 @@ private:
     uint16_t newest_ = 0;
     int      concealed_ = 0;   // consecutive concealed frames
     int      over_ = 0;        // consecutive pops with the buffer above target
+    int      target_depth_ = kTargetDepth;
+    int      clean_frames_ = 0;
     int16_t  last_[kFrameSamples] = {};
     int16_t  tail_ = 0;        // last sample sent to the output
     uint32_t lost_ = 0, late_ = 0, underruns_ = 0, drift_skips_ = 0;

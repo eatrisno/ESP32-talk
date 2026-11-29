@@ -2,13 +2,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "adpcm.hpp"
 
 namespace wt {
 
 enum PromptId : uint8_t {
     PROMPT_NONE = 0,
     PROMPT_READY,
-    PROMPT_SCANNING_CHANNEL,
     PROMPT_CHANGED_TO_CHANNEL,
     PROMPT_CONNECTED,
     PROMPT_DISCONNECTED,
@@ -16,16 +16,9 @@ enum PromptId : uint8_t {
     PROMPT_MIC_OFF,
     PROMPT_MENU,
     PROMPT_MENU_VOICE_NOTE,
-    PROMPT_MENU_RADAR,
-    PROMPT_MENU_WALK,
-    PROMPT_MENU_PTT,
-    PROMPT_MENU_HANDS_FREE,
-    PROMPT_MENU_CHANNEL,
-    PROMPT_MENU_EXIT,
     PROMPT_WALK_ON,
     PROMPT_WALK_OFF,
     PROMPT_PTT_ON,
-    PROMPT_HANDS_FREE_ON,
     PROMPT_VM_RECORDING,
     PROMPT_VM_SENT,
     PROMPT_VM_OUTBOX,
@@ -60,8 +53,8 @@ enum PromptId : uint8_t {
 };
 
 struct PromptData {
-    const int16_t* samples;
-    size_t count;
+    const uint8_t* adpcm;
+    size_t sample_count;
 };
 
 const PromptData& get_prompt(PromptId id);
@@ -78,6 +71,7 @@ private:
     PromptId queue_[kMaxQueue] = {};
     int head_ = 0, tail_ = 0;
     size_t sample_pos_ = 0;
+    AdpcmState adpcm_st_ = {};
     int16_t fade_last_ = 0;
     int fade_remain_ = 0;
 };

@@ -53,6 +53,7 @@ void mic_task(void*) {
     size_t fill = 0;
     wt::Resampler rs;
     wt::DcBlocker dc;
+    wt::Biquad hp;
     wt::Agc agc;
     wt::VoiceGate gate;
     wt::StereoPick pick;
@@ -85,6 +86,7 @@ void mic_task(void*) {
             pick = wt::StereoPick();
             gate = wt::VoiceGate();
             dc = wt::DcBlocker();
+            hp.highpass(wt::kVoiceRate, 300.f);  // strip wind/engine rumble below speech band
         }
         // About 10 ms per read, whole frames only.
         size_t want = f.frame_bytes() * (f.rate / 100);
@@ -118,7 +120,7 @@ void mic_task(void*) {
             frame[fill++] = v8[i];
             if (fill < wt::kFrameSamples) continue;
             fill = 0;
-            for (auto& s : frame) s = wt::clip16(dc.run(s));
+            for (auto& s : frame) s = wt::clip16(hp.run(dc.run(s)));
             // Gate first, on the frame before gain, so a gain change never opens or closes it.
             bool voice = gate.update(frame, wt::kFrameSamples);  // learns the noise floor even when muted
             agc.process(frame, wt::kFrameSamples, gate.speech_now());
@@ -215,6 +217,7 @@ void spk_task(void*) {
             } else if (!t.jb.active() && now - t.last_ms > 2000) {
                 s_stats.lost += t.jb.lost();
                 s_stats.late += t.jb.late();
+                t.jb.reset();
                 t.used = false;  // not `t = Talker()`: that builds an 11 KB temporary on this stack
             }
         }
@@ -253,8 +256,8 @@ void spk_task(void*) {
 void start() {
     s_mtx = xSemaphoreCreateMutex();
     // Core 1: audio only. Radio and USB host run on core 0.
-    xTaskCreatePinnedToCore(mic_task, "mic", 6144, nullptr, 8, nullptr, 1);
-    xTaskCreatePinnedToCore(spk_task, "spk", 6144, nullptr, 9, nullptr, 1);
+    xTaskCreatePinnedToCore(mic_task, "mic", 4608, nullptr, 8, nullptr, 1);
+    xTaskCreatePinnedToCore(spk_task, "spk", 4608, nullptr, 9, nullptr, 1);
 }
 
 void set_talking(bool on) { s_talking = on; }

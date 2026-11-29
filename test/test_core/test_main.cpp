@@ -826,6 +826,26 @@ void test_jitter_latency_recovers_after_stall() {
     TEST_ASSERT_EQUAL_UINT32(0, jb.lost());
 }
 
+void test_jitter_dynamic_depth_adapts() {
+    JitterBuffer jb;
+    uint8_t b[kAdpcmBytes];
+    int16_t out[kFrameSamples];
+    TEST_ASSERT_EQUAL(JitterBuffer::kTargetDepth, jb.target_depth());
+    // 60 clean frames -> should step down to kMinTargetDepth (1 = 40 ms)
+    uint16_t no = 0;
+    for (int i = 0; i < 60; i++) {
+        jb.put(frame_payload(1, no++, b));
+        jb.pop(out);
+    }
+    TEST_ASSERT_EQUAL(JitterBuffer::kMinTargetDepth, jb.target_depth());
+    // Simulate a lost frame (skip no) -> pop remaining buffered frame, then hit lost frame
+    no++;
+    jb.put(frame_payload(1, no++, b));
+    jb.pop(out);
+    jb.pop(out);
+    TEST_ASSERT_GREATER_THAN(JitterBuffer::kMinTargetDepth, jb.target_depth());
+}
+
 int max_step_with_loss(int lose_every, bool only_edges) {
     JitterBuffer jb;
     int16_t out[kFrameSamples];
@@ -906,6 +926,25 @@ void test_tones_mix_without_clicks() {
     for (size_t i = 320; i < 480; i++) TEST_ASSERT_EQUAL_INT16(0, out[i]);  // gap is silent
     Fit f = fit_tone(std::vector<int16_t>(out.begin() + 80, out.begin() + 240), 8000, 1000, 0);
     TEST_ASSERT_FLOAT_WITHIN(500, 9000, f.amp);
+}
+
+void test_biquad_highpass_blocks_wind_rumble() {
+    Biquad hp;
+    hp.highpass(8000.f, 300.f);
+    // 100 Hz wind/engine rumble should be strongly attenuated (> 18 dB -> < 0.13x)
+    auto wind = tone(8000, 100, 10000, 1600);
+    std::vector<int16_t> out_wind(wind.size());
+    for (size_t i = 0; i < wind.size(); i++) out_wind[i] = clip16(hp.run(wind[i]));
+    Fit fw = fit_tone(out_wind, 8000, 100, 800);
+    TEST_ASSERT_LESS_THAN(1500.f, fw.amp);
+
+    // 1000 Hz speech tone should pass near unity
+    hp.highpass(8000.f, 300.f);
+    auto speech = tone(8000, 1000, 10000, 1600);
+    std::vector<int16_t> out_speech(speech.size());
+    for (size_t i = 0; i < speech.size(); i++) out_speech[i] = clip16(hp.run(speech[i]));
+    Fit fs = fit_tone(out_speech, 8000, 1000, 800);
+    TEST_ASSERT_FLOAT_WITHIN(500.f, 10000.f, fs.amp);
 }
 
 void test_volume_curve() {
@@ -1374,10 +1413,12 @@ int main() {
     RUN_TEST(test_stereo_pick_no_flutter_near_threshold);
     RUN_TEST(test_jitter_slow_sender_loses_nothing);
     RUN_TEST(test_jitter_latency_recovers_after_stall);
+    RUN_TEST(test_jitter_dynamic_depth_adapts);
     RUN_TEST(test_concealment_has_no_steps);
     RUN_TEST(test_hid_buttons_merge_across_reports);
     RUN_TEST(test_agc_raises_quiet_speech_without_clipping);
     RUN_TEST(test_tones_mix_without_clicks);
+    RUN_TEST(test_biquad_highpass_blocks_wind_rumble);
     RUN_TEST(test_volume_curve);
     RUN_TEST(test_peer_table_stores_mac_address);
     RUN_TEST(test_smart_selective_relay_and_adaptive_duplication);

@@ -340,7 +340,7 @@ void start(ButtonCb on_buttons, StateCb on_state) {
     hcfg.callback = hid_drv_cb;
     ESP_ERROR_CHECK(hid_host_install(&hcfg));
 
-    xTaskCreatePinnedToCore(worker, "usb_ev", 4096, nullptr, 6, nullptr, 0);
+    xTaskCreatePinnedToCore(worker, "usb_ev", 6144, nullptr, 6, nullptr, 0);
 }
 
 bool mic_ready() { return s_mic.ready; }

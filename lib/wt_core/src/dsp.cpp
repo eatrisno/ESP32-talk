@@ -30,6 +30,20 @@ void Biquad::lowpass(float fs, float fc, float q) {
     z1 = z2 = 0;
 }
 
+void Biquad::highpass(float fs, float fc, float q) {
+    // RBJ audio EQ cookbook high-pass
+    float w = 2.f * static_cast<float>(M_PI) * fc / fs;
+    float alpha = sinf(w) / (2.f * q);
+    float c = cosf(w);
+    float a0 = 1.f + alpha;
+    b0 = (1.f + c) / 2.f / a0;
+    b1 = -(1.f + c) / a0;
+    b2 = b0;
+    a1 = -2.f * c / a0;
+    a2 = (1.f - alpha) / a0;
+    z1 = z2 = 0;
+}
+
 void LowPass8::design(float fs, float fc) {
     static const float kQ[4] = {0.50980f, 0.60134f, 0.89998f, 2.56292f};  // Butterworth n=8
     for (int i = 0; i < 4; i++) s[i].lowpass(fs, fc, kQ[i]);
