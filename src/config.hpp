@@ -24,7 +24,10 @@ constexpr int8_t  kTxPowerQdBm = 84;            // 21 dBm (clamped to 20 dBm / 1
 // Send at Espressif LR 250 kbit/s instead of 6 Mbit/s OFDM. Gives up to ~108 dBm sensitivity
 // (vs -90 dBm on OFDM) for dramatically improved range through obstacles and distance.
 constexpr bool    kLongRange = true;
-constexpr bool    kDuplicateAudioFrames = true; // send voice frames with duplicate redundancy for resilience against packet loss at range edge
+constexpr bool    kDuplicateAudioFrames = false; // replaced by XOR FEC parity — same resilience, half the airtime
+constexpr bool    kUseFEC = true;              // XOR parity across frame pairs for packet loss recovery
+constexpr bool    kTxPowerBackoff = true;      // reduce TX power when peers are close to save battery
+constexpr const char kCountryCode[3] = "JP";   // Wi-Fi country code (JP: full 20 dBm on Ch 13)
 constexpr uint32_t kBeaconMs = 5000;
 
 // Talk

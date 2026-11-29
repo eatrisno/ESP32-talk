@@ -43,13 +43,22 @@ void prompt(wt::PromptId id);
 void prompt_clear();
 bool prompt_busy();
 
+enum CodecMode : uint8_t {
+    CODEC_ADPCM = 1,  // Mode 1: IMA ADPCM 32 kbps (low CPU, 186 B/pkt)
+    CODEC_OPUS  = 2,  // Mode 2: Opus 12 kbps (compact ~80 B/pkt, best range & wind clarity)
+};
+void set_codec_mode(uint8_t mode);
+uint8_t codec_mode();
+
 // From the radio task.
 void on_audio(uint32_t sender, const wt::AudioPayload& a);
+void on_opus_audio(uint32_t sender, const wt::OpusPayload& a);
+void on_fec(uint32_t sender, const wt::AudioFecPayload& f);
 void clear_talker(uint32_t sender);
 
 struct Stats {
     uint32_t frames_sent, frames_gated, frames_played, lost, late, mic_bytes,
-             spk_underrun;  // speaker writes that timed out (stream stalled)
+             spk_underrun, fec_recovered;  // speaker writes that timed out (stream stalled)
     float agc_gain, noise_floor;
     int16_t mic_peak;   // largest raw mic sample in the last second (0 = digital silence)
     int talkers;

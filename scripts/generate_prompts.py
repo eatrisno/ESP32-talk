@@ -24,6 +24,11 @@ PROMPT_MAP = [
     # Menu items (Audio Voice Menu)
     ('PROMPT_MENU',                  'menu.wav'),
     ('PROMPT_MENU_VOICE_NOTE',       'voice note.wav'),
+    ('PROMPT_MENU_PAIR',             'pair.wav'),
+    ('PROMPT_MENU_CONFIG',           'config.wav'),
+    ('PROMPT_CFG_AUDIO',             'audio.wav'),
+    ('PROMPT_AUDIO_MODE1',           'mode 1.wav'),
+    ('PROMPT_AUDIO_MODE2',           'mode 2.wav'),
 
     # Feature Toggles
     ('PROMPT_WALK_ON',               'walk mode enabled.wav'),
@@ -35,6 +40,13 @@ PROMPT_MAP = [
     ('PROMPT_VM_SENT',               'message sent.wav'),
     ('PROMPT_VM_OUTBOX',             'saved to outbox.wav'),
     ('PROMPT_VM_INCOMING',           'incoming voice note.wav'),
+    ('PROMPT_VM_RECORD',             'record.wav'),
+    ('PROMPT_VM_INBOX',              'inbox.wav'),
+    ('PROMPT_VM_DELETE_ALL',         'delete all.wav'),
+    ('PROMPT_VM_DELETE',             'delete.wav'),
+    ('PROMPT_VM_CANCEL',             'cancel.wav'),
+    ('PROMPT_VM_INBOX_EMPTY',        'inbox empty.wav'),
+    ('PROMPT_VM_DELETED',            'deleted.wav'),
 
     # Emergency SOS
     ('PROMPT_EMERGENCY_ON',          'emergency activated.wav'),

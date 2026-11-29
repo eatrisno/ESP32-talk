@@ -17,16 +17,30 @@
 #include "radio.hpp"
 #include "usb_headset.hpp"
 #include "voice_gate.hpp"
+#include "opus.h"
+#include <atomic>
 
 namespace audio {
 namespace {
 
 const char* TAG = "audio";
 
+static SemaphoreHandle_t s_opus_mtx = nullptr;
+
+bool opus_decode_cb(void* ctx, const uint8_t* data, size_t len, int16_t* out, size_t samples) {
+    OpusDecoder* dec = static_cast<OpusDecoder*>(ctx);
+    if (!dec) return false;
+    if (s_opus_mtx) xSemaphoreTake(s_opus_mtx, portMAX_DELAY);
+    int got = opus_decode(dec, data, static_cast<opus_int32>(len), out, static_cast<int>(samples), 0);
+    if (s_opus_mtx) xSemaphoreGive(s_opus_mtx);
+    return got == static_cast<int>(samples);
+}
+
 struct Talker {
     bool used = false;
     uint32_t sender = 0;
     uint32_t last_ms = 0;
+    OpusDecoder* opus_dec = nullptr;
     wt::JitterBuffer jb;
 };
 
@@ -35,10 +49,12 @@ Talker s_talkers[kMaxTalkers];
 wt::ToneQueue s_tones;
 wt::PromptQueue s_prompts;
 wt::JitterBuffer s_loop;           // loopback path
-volatile bool s_talking = false, s_ptt_active = false, s_sending = false, s_receiving = false, s_loopback = false;
-volatile bool s_recording_vm = false;
+std::atomic<bool> s_talking{false}, s_ptt_active{false}, s_sending{false}, s_receiving{false}, s_loopback{false};
+std::atomic<bool> s_recording_vm{false};
 VoicemailRecordCb s_vm_cb = nullptr;
-volatile uint8_t s_volume = 70;
+std::atomic<uint8_t> s_volume{70};
+std::atomic<uint8_t> s_codec_mode{CODEC_ADPCM};
+std::atomic<float> s_cached_gain{0.49f};  // precomputed gain for default volume 70
 Stats s_stats;
 
 uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
@@ -50,6 +66,12 @@ void mic_task(void*) {
     static int16_t mono[1024];
     static int16_t v8[512];
     static int16_t frame[wt::kFrameSamples];
+    // FEC encoder state: accumulates pairs of ADPCM frames, emits XOR parity
+    static uint8_t fec_buf[wt::kAdpcmBytes];
+    static int16_t fec_pred = 0;
+    static uint8_t fec_idx = 0;
+    static uint16_t fec_frame = 0;
+    static bool fec_have = false;
     size_t fill = 0;
     wt::Resampler rs;
     wt::DcBlocker dc;
@@ -74,6 +96,7 @@ void mic_task(void*) {
                 s_sending = false;
                 voice_id++;
                 enc = wt::AdpcmState();
+                fec_have = false;
             }
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
@@ -149,11 +172,45 @@ void mic_task(void*) {
                     s_sending = false;
                     voice_id++;              // next burst starts a new over at the receiver
                     enc = wt::AdpcmState();
+                    fec_have = false;
                 }
                 continue;
             }
             was_sending = true;
             s_sending = true;
+            uint8_t mode = s_codec_mode.load(std::memory_order_relaxed);
+            if (mode == CODEC_OPUS && !s_loopback) {
+                static OpusEncoder* s_opus_enc = nullptr;
+                if (!s_opus_enc) {
+                    int err = OPUS_OK;
+                    s_opus_enc = opus_encoder_create(wt::kVoiceRate, 1, OPUS_APPLICATION_VOIP, &err);
+                    if (s_opus_enc && err == OPUS_OK) {
+                        opus_encoder_ctl(s_opus_enc, OPUS_SET_BITRATE(9600));
+                        opus_encoder_ctl(s_opus_enc, OPUS_SET_COMPLEXITY(0));
+                        opus_encoder_ctl(s_opus_enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+                    } else {
+                        if (s_opus_enc) { opus_encoder_destroy(s_opus_enc); s_opus_enc = nullptr; }
+                    }
+                }
+                if (s_opus_enc) {
+                    uint8_t obuf[wt::kAdpcmBytes];
+                    if (s_opus_mtx) xSemaphoreTake(s_opus_mtx, portMAX_DELAY);
+                    int olen = opus_encode(s_opus_enc, frame, wt::kFrameSamples, obuf, sizeof(obuf));
+                    if (s_opus_mtx) xSemaphoreGive(s_opus_mtx);
+                    if (olen > 0 && olen <= static_cast<int>(wt::kAdpcmBytes)) {
+                        wt::OpusPayload op;
+                        op.voice_id = voice_id;
+                        op.frame_no = frame_no++;
+                        op.data = obuf;
+                        op.data_len = static_cast<size_t>(olen);
+                        uint8_t pkt[wt::kMaxPlain];
+                        size_t len = wt::write_opus(op, pkt, sizeof(pkt));
+                        if (len > 0 && radio::send(wt::MSG_AUDIO_OPUS, pkt, len)) s_stats.frames_sent++;
+                        fec_have = false;
+                        continue;
+                    }
+                }
+            }
             wt::AudioPayload a;
             uint8_t bytes[wt::kAdpcmBytes];
             a.voice_id = voice_id;
@@ -171,12 +228,44 @@ void mic_task(void*) {
             uint8_t pkt[wt::kMaxPlain];
             size_t len = wt::write_audio(a, pkt, sizeof pkt);
             if (radio::send(wt::MSG_AUDIO, pkt, len)) s_stats.frames_sent++;
+            // Adaptive XOR FEC: only emit parity frames when a peer link is weak (<-78 dBm) or relayed;
+            // when all peers are strong & direct, skip parity to save 33% airtime and battery.
+            if (cfg::kUseFEC && radio::has_weak_or_remote_peer()) {
+                if (fec_have) {
+                    uint8_t fec_parity[wt::kAdpcmBytes];
+                    for (size_t fi = 0; fi < a.data_len && fi < wt::kAdpcmBytes; fi++)
+                        fec_parity[fi] = fec_buf[fi] ^ bytes[fi];
+                    wt::AudioFecPayload fp;
+                    fp.voice_id = voice_id;
+                    fp.frame_a = fec_frame;
+                    fp.frame_b = a.frame_no;
+                    fp.pred_a = fec_pred;
+                    fp.index_a = fec_idx;
+                    fp.pred_b = a.adpcm_pred;
+                    fp.index_b = static_cast<uint8_t>(a.adpcm_index);
+                    fp.parity = fec_parity;
+                    fp.parity_len = a.data_len;
+                    uint8_t fpkt[wt::kMaxPlain];
+                    size_t flen = wt::write_audio_fec(fp, fpkt, sizeof fpkt);
+                    if (flen > 0) radio::send(wt::MSG_AUDIO_FEC, fpkt, flen);
+                    fec_have = false;
+                } else {
+                    memcpy(fec_buf, bytes, a.data_len > wt::kAdpcmBytes ? wt::kAdpcmBytes : a.data_len);
+                    fec_pred = a.adpcm_pred;
+                    fec_idx = static_cast<uint8_t>(a.adpcm_index);
+                    fec_frame = a.frame_no;
+                    fec_have = true;
+                }
+            } else {
+                fec_have = false;
+            }
         }
         if (!active && was_sending) {
             was_sending = false;
             s_sending = false;
             voice_id++;
             enc = wt::AdpcmState();
+            fec_have = false;
         }
         s_stats.agc_gain = agc.gain();
         s_stats.noise_floor = gate.noise_floor();
@@ -218,6 +307,11 @@ void spk_task(void*) {
                 s_stats.lost += t.jb.lost();
                 s_stats.late += t.jb.late();
                 t.jb.reset();
+                t.jb.set_opus_decoder(nullptr, nullptr);
+                if (t.opus_dec) {
+                    opus_decoder_destroy(t.opus_dec);
+                    t.opus_dec = nullptr;
+                }
                 t.used = false;  // not `t = Talker()`: that builds an 11 KB temporary on this stack
             }
         }
@@ -227,7 +321,7 @@ void spk_task(void*) {
         }
         // Sum in float, then volume, then one soft limiter: several loud talkers compress
         // smoothly instead of clipping.
-        float g = wt::volume_gain(s_volume);
+        float g = s_cached_gain.load(std::memory_order_relaxed);
         for (size_t i = 0; i < wt::kFrameSamples; i++) mix[i] = wt::clip16(wt::soft_limit(bus[i] * g));
         if (any) s_stats.frames_played++;
         float tone_vol = 0.3f + 0.7f * g;  // scales with volume, but stays softly audible
@@ -255,31 +349,41 @@ void spk_task(void*) {
 
 void start() {
     s_mtx = xSemaphoreCreateMutex();
+    s_opus_mtx = xSemaphoreCreateMutex();
     // Core 1: audio only. Radio and USB host run on core 0.
-    xTaskCreatePinnedToCore(mic_task, "mic", 4608, nullptr, 8, nullptr, 1);
-    xTaskCreatePinnedToCore(spk_task, "spk", 4608, nullptr, 9, nullptr, 1);
+    xTaskCreatePinnedToCore(mic_task, "mic", 32768, nullptr, 8, nullptr, 1);
+    xTaskCreatePinnedToCore(spk_task, "spk", 32768, nullptr, 9, nullptr, 1);
 }
 
-void set_talking(bool on) { s_talking = on; }
-bool talking() { return s_talking; }
-void set_ptt_active(bool on) { s_ptt_active = on; }
-bool ptt_active() { return s_ptt_active; }
-bool sending() { return s_sending; }
-bool receiving() { return s_receiving; }
+void set_codec_mode(uint8_t mode) {
+    s_codec_mode.store(mode == CODEC_OPUS ? CODEC_OPUS : CODEC_ADPCM, std::memory_order_relaxed);
+}
+uint8_t codec_mode() { return s_codec_mode.load(std::memory_order_relaxed); }
+
+void set_talking(bool on) { s_talking.store(on, std::memory_order_relaxed); }
+bool talking() { return s_talking.load(std::memory_order_relaxed); }
+void set_ptt_active(bool on) { s_ptt_active.store(on, std::memory_order_relaxed); }
+bool ptt_active() { return s_ptt_active.load(std::memory_order_relaxed); }
+bool sending() { return s_sending.load(std::memory_order_relaxed); }
+bool receiving() { return s_receiving.load(std::memory_order_relaxed); }
 
 void set_loopback(bool on) {
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     s_loop.reset();
-    s_loopback = on;
+    s_loopback.store(on, std::memory_order_relaxed);
     xSemaphoreGive(s_mtx);
 }
-bool loopback() { return s_loopback; }
+bool loopback() { return s_loopback.load(std::memory_order_relaxed); }
 
-void set_volume(uint8_t p) { s_volume = p > 100 ? 100 : p; }
-uint8_t volume() { return s_volume; }
+void set_volume(uint8_t p) {
+    p = p > 100 ? 100 : p;
+    s_volume.store(p, std::memory_order_relaxed);
+    s_cached_gain.store(wt::volume_gain(p), std::memory_order_relaxed);
+}
+uint8_t volume() { return s_volume.load(std::memory_order_relaxed); }
 
-void set_recording_vm(bool on) { s_recording_vm = on; }
-bool recording_vm() { return s_recording_vm; }
+void set_recording_vm(bool on) { s_recording_vm.store(on, std::memory_order_relaxed); }
+bool recording_vm() { return s_recording_vm.load(std::memory_order_relaxed); }
 void set_voicemail_cb(VoicemailRecordCb cb) { s_vm_cb = cb; }
 
 void tone(uint16_t freq, uint16_t ms, uint16_t amp) {
@@ -307,25 +411,91 @@ bool prompt_busy() {
     return b;
 }
 
+namespace {
+Talker* find_or_alloc_talker(uint32_t sender) {
+    Talker* t = nullptr;
+    for (auto& x : s_talkers)
+        if (x.used && x.sender == sender) return &x;
+    for (auto& x : s_talkers)
+        if (!x.used) { t = &x; break; }
+    if (t) {
+        t->used = true;
+        t->sender = sender;
+        t->jb.reset();
+    }
+    return t;
+}
+}  // namespace
+
 void on_audio(uint32_t sender, const wt::AudioPayload& a) {
     uint32_t now = now_ms();
     xSemaphoreTake(s_mtx, portMAX_DELAY);
-    Talker* t = nullptr;
-    for (auto& x : s_talkers)
-        if (x.used && x.sender == sender) t = &x;
-    if (!t)
-        for (auto& x : s_talkers)
-            if (!x.used) { t = &x; break; }
-    if (t) {
-        if (!t->used) {
-            t->used = true;
-            t->sender = sender;
-            t->jb.reset();
-        }
+    if (Talker* t = find_or_alloc_talker(sender)) {
         t->last_ms = now;
         t->jb.put(a);
     }
     // ponytail: a 5th simultaneous talker is dropped. Add priority by RSSI if groups grow.
+    xSemaphoreGive(s_mtx);
+}
+
+void on_opus_audio(uint32_t sender, const wt::OpusPayload& a) {
+    uint32_t now = now_ms();
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (Talker* t = find_or_alloc_talker(sender)) {
+        if (!t->opus_dec) {
+            int err = OPUS_OK;
+            t->opus_dec = opus_decoder_create(wt::kVoiceRate, 1, &err);
+            if (t->opus_dec && err == OPUS_OK) {
+                t->jb.set_opus_decoder(opus_decode_cb, t->opus_dec);
+            } else if (t->opus_dec) {
+                opus_decoder_destroy(t->opus_dec);
+                t->opus_dec = nullptr;
+            }
+        }
+        t->last_ms = now;
+        t->jb.put_opus(a);
+    }
+    xSemaphoreGive(s_mtx);
+}
+
+void on_fec(uint32_t sender, const wt::AudioFecPayload& f) {
+    if (!f.parity || f.parity_len != wt::kAdpcmBytes) return;
+    uint32_t now = now_ms();
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    Talker* t = nullptr;
+    for (auto& x : s_talkers)
+        if (x.used && x.sender == sender) { t = &x; break; }
+    if (!t) {
+        xSemaphoreGive(s_mtx);
+        return;  // no active talker for this sender; FEC is useless without data frames
+    }
+    // Check if either frame of the pair is missing from the jitter buffer.
+    // If one is present and the other is missing, reconstruct via XOR.
+    bool have_a = t->jb.has_frame(f.frame_a);
+    bool have_b = t->jb.has_frame(f.frame_b);
+    if (have_a != have_b) {
+        const uint16_t src_frame = have_a ? f.frame_a : f.frame_b;
+        const uint16_t dst_frame = have_a ? f.frame_b : f.frame_a;
+        const int16_t  dst_pred  = have_a ? f.pred_b  : f.pred_a;
+        const uint8_t  dst_index = have_a ? f.index_b : f.index_a;
+        const uint8_t* src_data  = t->jb.frame_data(src_frame);
+        if (src_data) {
+            uint8_t recovered[wt::kAdpcmBytes];
+            for (size_t i = 0; i < wt::kAdpcmBytes; i++)
+                recovered[i] = src_data[i] ^ f.parity[i];
+            wt::AudioPayload rec;
+            rec.voice_id = f.voice_id;
+            rec.frame_no = dst_frame;
+            rec.adpcm_pred = dst_pred;
+            rec.adpcm_index = dst_index;
+            rec.data = recovered;
+            rec.data_len = wt::kAdpcmBytes;
+            t->jb.put(rec);
+            t->last_ms = now;
+            s_stats.fec_recovered++;
+        }
+    }
+    // If both present: no recovery needed. If both missing: can't recover (need at least one).
     xSemaphoreGive(s_mtx);
 }
 
@@ -334,6 +504,11 @@ void clear_talker(uint32_t sender) {
     for (auto& x : s_talkers) {
         if (x.used && x.sender == sender) {
             x.jb.reset();
+            x.jb.set_opus_decoder(nullptr, nullptr);
+            if (x.opus_dec) {
+                opus_decoder_destroy(x.opus_dec);
+                x.opus_dec = nullptr;
+            }
             x.used = false;
         }
     }

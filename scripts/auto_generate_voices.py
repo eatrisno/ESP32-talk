@@ -34,6 +34,11 @@ CUES = [
     # Menu items (Audio Voice Menu)
     ('menu.wav',                     'Menu'),
     ('voice note.wav',               'Voice note'),
+    ('pair.wav',                     'Pair'),
+    ('config.wav',                   'Config'),
+    ('audio.wav',                    'Audio'),
+    ('mode 1.wav',                   'Mode one'),
+    ('mode 2.wav',                   'Mode two'),
     ('radar.wav',                    'Radar'),
     ('walk mode.wav',                'Walk mode'),
     ('push to talk.wav',             'Push to talk'),
@@ -52,6 +57,13 @@ CUES = [
     ('message sent.wav',             'Message sent'),
     ('saved to outbox.wav',          'Saved to outbox'),
     ('incoming voice note.wav',      'Incoming voice note'),
+    ('record.wav',                   'Record'),
+    ('inbox.wav',                    'Inbox'),
+    ('delete all.wav',               'Delete all'),
+    ('delete.wav',                   'Delete'),
+    ('cancel.wav',                   'Cancel'),
+    ('inbox empty.wav',              'Inbox empty'),
+    ('deleted.wav',                  'Deleted'),
 
     # Emergency SOS
     ('emergency activated.wav',      'Emergency activated'),

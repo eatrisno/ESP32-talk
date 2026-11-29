@@ -11,7 +11,7 @@
 namespace wt {
 
 constexpr uint8_t kDefaultTtl = 3;   // origin + up to 2 relays
-constexpr int     kMaxPeers = 8;
+constexpr int     kMaxPeers = 12;    // was 8; each Peer ~60B, +240B total
 constexpr uint32_t kPeerTimeoutMs = 120000; // 2 minutes: retain known peer MACs for unicast retries
 
 struct Peer {
@@ -29,6 +29,7 @@ struct Peer {
     uint32_t last_direct_ms = 0;// Timestamp of last direct packet
     int8_t   relay_rssi = 0;    // RSSI from relay when heard via relay
     uint16_t voltage_mv = 0;    // Peer supply/battery voltage in mV (0 = N/A)
+    bool     pinned = false;    // paired peers survive LRU eviction and timeout pruning
     ReplayWindow replay;
 };
 
@@ -72,11 +73,20 @@ public:
     bool is_repeater_mode() const { return repeater_mode_; }
     const Peer* get_nearest_peer_path(uint32_t id) const;
 
+    // Pre-seed a paired peer at boot (pinned, with its MAC ready for unicast).
+    void seed_pinned(uint32_t id, const uint8_t* mac, const char* name, uint32_t now_ms);
+    // Strict group whitelist: when count > 0, is_allowed() rejects unknown senders.
+    void set_whitelist(const uint32_t* ids, int count);
+    void clear_whitelist() { whitelist_count_ = 0; }
+    bool is_allowed(uint32_t id) const;
+
 private:
     Peer* slot_for(uint32_t id, uint32_t now_ms);
     Peer peers_[kMaxPeers];
     SessionMemory sessions_;
     bool repeater_mode_ = false;
+    uint32_t whitelist_[kMaxPeers] = {};
+    int whitelist_count_ = 0;
 };
 
 // Pending relays with cancellation. Owned by the radio task.

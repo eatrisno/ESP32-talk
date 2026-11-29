@@ -204,7 +204,7 @@ bool transmit(const uint8_t* frame, size_t len, bool force_broadcast = false) {
 
     wt::Header h;
     bool has_hdr = wt::read_header(frame, len, h);
-    bool is_audio = has_hdr && h.type == wt::MSG_AUDIO;
+    bool is_audio = has_hdr && (h.type == wt::MSG_AUDIO || h.type == wt::MSG_AUDIO_OPUS);
     bool is_bcast_type = has_hdr &&
         (h.type == wt::MSG_BEACON || h.type == wt::MSG_DISTRESS || h.type == wt::MSG_PAIR_BEACON);
     // Group audio (2+ direct peers) uses broadcast so 1 frame serves all peers without 2*N unicast retries.
@@ -230,6 +230,14 @@ void handle_raw(Raw& r) {
     wt::Header h;
     if (!wt::read_header(r.data, r.len, h)) return;
     if (h.sender == s_self) return;                      // our own frame, relayed back
+    // Strict group whitelist (when paired): drop unknown senders before decrypt/relay,
+    // except pairing frames so re-pairing always works.
+    if (h.type != wt::MSG_PAIR_BEACON && h.type != wt::MSG_PAIR_ACK) {
+        xSemaphoreTake(s_peers_mtx, portMAX_DELAY);
+        bool allowed = s_peers.is_allowed(h.sender);
+        xSemaphoreGive(s_peers_mtx);
+        if (!allowed) return;
+    }
     // ttl is outside the authenticated data (relays decrement it). Clamp it so an attacker
     // rebroadcasting a real frame with ttl 255 cannot carry it past the designed 2 relays.
     if (h.ttl > wt::kDefaultTtl) {
@@ -312,10 +320,12 @@ void task(void*) {
                 } else {
                     bool force_bcast = (t.type == wt::MSG_BEACON || t.type == wt::MSG_DISTRESS);
                     bool ok = transmit(frame, n, force_bcast);
-                    // Adaptive 2x Audio Redundancy: only duplicate when a peer link is weak/relayed,
-                    // primary TX succeeded, and TX queue has no backlog.
-                    if (cfg::kDuplicateAudioFrames && t.type == wt::MSG_AUDIO && ok &&
-                        uxQueueMessagesWaiting(s_txq) <= 1) {
+                    // Adaptive 2x Audio Redundancy:
+                    // - Legacy Mode 1 (ADPCM) when FEC is disabled and kDuplicateAudioFrames is set.
+                    // - Mode 2 (Opus) when kUseFEC is active (Opus uses no separate XOR FEC packet).
+                    bool allow_dup = (t.type == wt::MSG_AUDIO && cfg::kDuplicateAudioFrames && !cfg::kUseFEC) ||
+                                     (t.type == wt::MSG_AUDIO_OPUS && cfg::kUseFEC);
+                    if (allow_dup && ok && uxQueueMessagesWaiting(s_txq) <= 1) {
                         xSemaphoreTake(s_peers_mtx, portMAX_DELAY);
                         bool need_dup = s_peers.has_weak_or_remote_peer(now_ms(), -78);
                         xSemaphoreGive(s_peers_mtx);
@@ -392,7 +402,7 @@ bool start(uint8_t ch, uint32_t session, RxHandler on_rx) {
     // Note: wifi_country_t.max_tx_power is informational (quarter-dBm, same unit as
     // esp_wifi_set_max_tx_power). The actual TX power cap is set via esp_wifi_set_max_tx_power.
     wifi_country_t country = {
-        .cc = "JP",
+        .cc = {cfg::kCountryCode[0], cfg::kCountryCode[1], cfg::kCountryCode[2]},
         .schan = 1,
         .nchan = 14,
         .max_tx_power = cfg::kTxPowerQdBm, // quarter-dBm, informational field
@@ -472,7 +482,7 @@ bool is_repeater_mode() {
 bool send_to(wt::MsgType type, const uint8_t* dest_mac, const uint8_t* plain, size_t len) {
     if (len > wt::kMaxPlain) return false;
     // Bound real-time audio backlog to 3 frames (120 ms) so TX stalls never accumulate lag.
-    if (type == wt::MSG_AUDIO && uxQueueMessagesWaiting(s_txq) >= 3) return false;
+    if ((type == wt::MSG_AUDIO || type == wt::MSG_AUDIO_OPUS) && uxQueueMessagesWaiting(s_txq) >= 3) return false;
     Tx t;
     t.type = type;
     t.len = static_cast<uint8_t>(len);
@@ -491,6 +501,27 @@ bool send(wt::MsgType type, const uint8_t* plain, size_t len) {
 wt::PeerTable& peers() { return s_peers; }
 void peers_lock() { if (s_peers_mtx) xSemaphoreTake(s_peers_mtx, portMAX_DELAY); }
 void peers_unlock() { if (s_peers_mtx) xSemaphoreGive(s_peers_mtx); }
+
+void seed_paired_peer(uint32_t id, const uint8_t* mac, const char* name) {
+    if (!mac || !mac_valid(mac)) return;
+    register_unicast_peer(mac);
+    peers_lock();
+    s_peers.seed_pinned(id, mac, name, now_ms());
+    peers_unlock();
+}
+
+void set_group_whitelist(const uint32_t* ids, int count) {
+    peers_lock();
+    s_peers.set_whitelist(ids, count);
+    peers_unlock();
+}
+
+bool has_weak_or_remote_peer() {
+    peers_lock();
+    bool res = s_peers.has_weak_or_remote_peer(now_ms(), -78);
+    peers_unlock();
+    return res;
+}
 Stats stats() {
     portENTER_CRITICAL(&s_stats_mux);
     Stats s = s_stats;

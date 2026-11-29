@@ -101,4 +101,54 @@ bool ReplayWindow::accept(uint32_t session, uint32_t seq) {
     return true;
 }
 
+size_t write_audio_fec(const AudioFecPayload& f, uint8_t* out, size_t max) {
+    if (kFecHdr + f.parity_len > max) return 0;
+    out[0] = f.voice_id;
+    out[1] = f.frame_a;
+    out[2] = f.frame_a >> 8;
+    out[3] = f.frame_b;
+    out[4] = f.frame_b >> 8;
+    out[5] = static_cast<uint16_t>(f.pred_a);
+    out[6] = static_cast<uint16_t>(f.pred_a) >> 8;
+    out[7] = f.index_a;
+    out[8] = static_cast<uint16_t>(f.pred_b);
+    out[9] = static_cast<uint16_t>(f.pred_b) >> 8;
+    out[10] = f.index_b;
+    memcpy(out + kFecHdr, f.parity, f.parity_len);
+    return kFecHdr + f.parity_len;
+}
+
+bool read_audio_fec(const uint8_t* in, size_t len, AudioFecPayload& f) {
+    if (len < kFecHdr + 1) return false;
+    f.voice_id = in[0];
+    f.frame_a = static_cast<uint16_t>(in[1] | (in[2] << 8));
+    f.frame_b = static_cast<uint16_t>(in[3] | (in[4] << 8));
+    f.pred_a = static_cast<int16_t>(in[5] | (in[6] << 8));
+    f.index_a = in[7];
+    f.pred_b = static_cast<int16_t>(in[8] | (in[9] << 8));
+    f.index_b = in[10];
+    if (f.index_a > 88 || f.index_b > 88) return false;
+    f.parity = in + kFecHdr;
+    f.parity_len = len - kFecHdr;
+    return true;
+}
+
+size_t write_opus(const OpusPayload& a, uint8_t* out, size_t max) {
+    if (kOpusHdr + a.data_len > max || a.data_len == 0) return 0;
+    out[0] = a.voice_id;
+    out[1] = a.frame_no;
+    out[2] = a.frame_no >> 8;
+    memcpy(out + kOpusHdr, a.data, a.data_len);
+    return kOpusHdr + a.data_len;
+}
+
+bool read_opus(const uint8_t* in, size_t len, OpusPayload& a) {
+    if (len < kOpusHdr + 1) return false;
+    a.voice_id = in[0];
+    a.frame_no = static_cast<uint16_t>(in[1] | (in[2] << 8));
+    a.data = in + kOpusHdr;
+    a.data_len = len - kOpusHdr;
+    return true;
+}
+
 }  // namespace wt

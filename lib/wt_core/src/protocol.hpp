@@ -24,7 +24,7 @@ namespace wt {
 constexpr uint8_t kMagic = 'W';
 constexpr uint8_t kProtoVersion = 3;
 constexpr size_t  kHeaderLen = 16;
-constexpr size_t  kTagLen = 8;
+constexpr size_t  kTagLen = 4;      // was 8; 2^32 forgery resistance adequate for voice
 constexpr size_t  kNonceLen = 12;
 constexpr size_t  kMaxFrame = 250;  // ESP-NOW v1 payload limit
 constexpr size_t  kMaxPlain = kMaxFrame - kHeaderLen - kTagLen;  // 226
@@ -51,6 +51,8 @@ enum MsgType : uint8_t {
     MSG_SPECTRUM_REPORT = 13,
     MSG_PAIR_BEACON     = 14,
     MSG_PAIR_ACK        = 15,
+    MSG_AUDIO_FEC   = 16,  // XOR parity of 2 consecutive audio frames
+    MSG_AUDIO_OPUS  = 17,  // Opus-encoded audio frame (Mode 2)
 };
 
 #pragma pack(push, 1)
@@ -98,6 +100,17 @@ struct VoicemailPayload {
     uint8_t  data[kAdpcmBytes]; // 160 bytes
 };
 
+// Lightweight continuation for voicemail frames 1+ (omits name to save 12 bytes per frame)
+struct VoicemailContPayload {
+    uint32_t vm_id;
+    uint16_t frame_index;
+    uint16_t total_frames;
+    int16_t  adpcm_pred;
+    int8_t   adpcm_index;
+    uint8_t  data_len;
+    uint8_t  data[kAdpcmBytes];
+};
+
 struct PiggybackBeacon {
     uint8_t  flags;          // Bit 0: talking/PTT, Bit 1: SOS, Bit 2: Voicemail inbox
     uint8_t  primary_ch;     // Consensus primary channel
@@ -112,6 +125,7 @@ struct PiggybackBeacon {
 // VoicemailPayload is currently 184 B; kMaxPlain is 226 B — 42 B headroom.
 // Assert fires when headroom drops below 10 B so we notice before hitting the actual limit.
 static_assert(sizeof(VoicemailPayload) + 10 <= kMaxPlain, "VoicemailPayload within 10 B of frame limit — check payload size");
+static_assert(sizeof(VoicemailContPayload) + 10 <= kMaxPlain, "VoicemailContPayload within 10 B of frame limit — check payload size");
 static_assert(sizeof(PiggybackBeacon) <= kMaxPlain, "PiggybackBeacon exceeds max plain size");
 
 struct Header {
@@ -137,6 +151,34 @@ struct AudioPayload {
     const uint8_t* data = nullptr;
     size_t   data_len = 0;
 };
+
+struct AudioFecPayload {
+    uint8_t  voice_id = 0;
+    uint16_t frame_a = 0;       // frame_no of first frame in pair
+    uint16_t frame_b = 0;       // frame_no of second frame in pair
+    int16_t  pred_a = 0;        // ADPCM state for frame A reconstruction
+    uint8_t  index_a = 0;
+    int16_t  pred_b = 0;        // ADPCM state for frame B reconstruction
+    uint8_t  index_b = 0;
+    const uint8_t* parity = nullptr;  // XOR of A's and B's ADPCM data
+    size_t   parity_len = 0;
+};
+
+constexpr size_t kFecHdr = 11;  // voice_id(1) + frame_a(2) + frame_b(2) + pred_a(2) + index_a(1) + pred_b(2) + index_b(1)
+static_assert(kFecHdr + kAdpcmBytes <= kMaxPlain, "FEC payload fits");
+
+size_t write_audio_fec(const AudioFecPayload& f, uint8_t* out, size_t max);
+bool   read_audio_fec(const uint8_t* in, size_t len, AudioFecPayload& f);
+
+struct OpusPayload {
+    uint8_t  voice_id = 0;
+    uint16_t frame_no = 0;
+    const uint8_t* data = nullptr;
+    size_t   data_len = 0;
+};
+constexpr size_t kOpusHdr = 3;  // voice_id(1) + frame_no(2)
+size_t write_opus(const OpusPayload& a, uint8_t* out, size_t max);
+bool   read_opus(const uint8_t* in, size_t len, OpusPayload& a);
 
 size_t write_audio(const AudioPayload& a, uint8_t* out, size_t max);
 bool   read_audio(const uint8_t* in, size_t len, AudioPayload& a);

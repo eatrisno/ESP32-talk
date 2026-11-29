@@ -1365,6 +1365,164 @@ void test_nearest_path_route_selection() {
     TEST_ASSERT_EQUAL_UINT8_ARRAY(direct_mac, p->mac, 6);
 }
 
+void test_audio_fec_serialization_and_jitter_recovery() {
+    uint8_t data_a[wt::kAdpcmBytes], data_b[wt::kAdpcmBytes], parity[wt::kAdpcmBytes];
+    for (size_t i = 0; i < wt::kAdpcmBytes; i++) {
+        data_a[i] = static_cast<uint8_t>(i * 3 + 1);
+        data_b[i] = static_cast<uint8_t>(i * 7 + 5);
+        parity[i] = data_a[i] ^ data_b[i];
+    }
+
+    wt::AudioFecPayload tx_fec;
+    tx_fec.voice_id = 42;
+    tx_fec.frame_a = 10;
+    tx_fec.frame_b = 11;
+    tx_fec.pred_a = -1234;
+    tx_fec.index_a = 15;
+    tx_fec.pred_b = 5678;
+    tx_fec.index_b = 22;
+    tx_fec.parity = parity;
+    tx_fec.parity_len = wt::kAdpcmBytes;
+
+    uint8_t pkt[wt::kMaxPlain];
+    size_t len = wt::write_audio_fec(tx_fec, pkt, sizeof(pkt));
+    TEST_ASSERT_EQUAL_UINT(wt::kFecHdr + wt::kAdpcmBytes, len);
+
+    wt::AudioFecPayload rx_fec;
+    TEST_ASSERT_TRUE(wt::read_audio_fec(pkt, len, rx_fec));
+    TEST_ASSERT_EQUAL_UINT8(42, rx_fec.voice_id);
+    TEST_ASSERT_EQUAL_UINT16(10, rx_fec.frame_a);
+    TEST_ASSERT_EQUAL_UINT16(11, rx_fec.frame_b);
+    TEST_ASSERT_EQUAL_INT16(-1234, rx_fec.pred_a);
+    TEST_ASSERT_EQUAL_UINT8(15, rx_fec.index_a);
+    TEST_ASSERT_EQUAL_INT16(5678, rx_fec.pred_b);
+    TEST_ASSERT_EQUAL_UINT8(22, rx_fec.index_b);
+    TEST_ASSERT_EQUAL_UINT(wt::kAdpcmBytes, rx_fec.parity_len);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(parity, rx_fec.parity, wt::kAdpcmBytes);
+
+    // Reject invalid ADPCM index > 88
+    pkt[7] = 89;
+    TEST_ASSERT_FALSE(wt::read_audio_fec(pkt, len, rx_fec));
+
+    // JitterBuffer XOR recovery: frame_a arrived, frame_b dropped
+    wt::JitterBuffer jb;
+    wt::AudioPayload pa;
+    pa.voice_id = 42;
+    pa.frame_no = 10;
+    pa.adpcm_pred = -1234;
+    pa.adpcm_index = 15;
+    pa.data = data_a;
+    pa.data_len = wt::kAdpcmBytes;
+    jb.put(pa);
+
+    TEST_ASSERT_TRUE(jb.has_frame(10));
+    TEST_ASSERT_FALSE(jb.has_frame(11));
+
+    const uint8_t* stored_a = jb.frame_data(10);
+    TEST_ASSERT_NOT_NULL(stored_a);
+    uint8_t recovered_b[wt::kAdpcmBytes];
+    for (size_t i = 0; i < wt::kAdpcmBytes; i++) {
+        recovered_b[i] = stored_a[i] ^ parity[i];
+    }
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(data_b, recovered_b, wt::kAdpcmBytes);
+}
+
+void test_peer_table_pinned_survives_eviction_and_prune() {
+    wt::PeerTable table;
+    uint32_t now = 1000;
+    wt::Header h;
+    h.type = wt::MSG_BEACON;
+    h.session = 1;
+    h.seq = 1;
+
+    // Add and pin peer 0x1001
+    h.sender = 0x1001;
+    TEST_ASSERT_TRUE(table.accept(h, 0, -70, now));
+    wt::Peer* pinned = table.find(0x1001);
+    TEST_ASSERT_NOT_NULL(pinned);
+    pinned->pinned = true;
+
+    // Fill remaining kMaxPeers + 4 transient peers at later timestamps
+    for (int i = 0; i < wt::kMaxPeers + 4; i++) {
+        now += 100;
+        h.sender = 0x2000 + static_cast<uint32_t>(i);
+        TEST_ASSERT_TRUE(table.accept(h, 0, -65, now));
+    }
+
+    // Pinned peer must still be present despite being the oldest
+    TEST_ASSERT_NOT_NULL(table.find(0x1001));
+
+    // Prune well past kPeerTimeoutMs: pinned peer survives, transient peers are pruned
+    table.prune(now + wt::kPeerTimeoutMs + 1000);
+    TEST_ASSERT_NOT_NULL(table.find(0x1001));
+    TEST_ASSERT_EQUAL_INT(1, table.count());
+}
+
+void test_peer_table_seed_pinned_and_whitelist() {
+    wt::PeerTable table;
+    const uint8_t mac[6] = {0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33};
+
+    // Open mesh before whitelist: anyone allowed
+    TEST_ASSERT_TRUE(table.is_allowed(0x9999));
+
+    // Seed paired peer & enable whitelist
+    table.seed_pinned(0x1234, mac, "rider1", 5000);
+    const uint32_t ids[1] = {0x1234};
+    table.set_whitelist(ids, 1);
+
+    const wt::Peer* p = table.find(0x1234);
+    TEST_ASSERT_NOT_NULL(p);
+    TEST_ASSERT_TRUE(p->pinned);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(mac, p->mac, 6);
+    TEST_ASSERT_EQUAL_STRING("rider1", p->name);
+
+    TEST_ASSERT_TRUE(table.is_allowed(0x1234));
+    TEST_ASSERT_FALSE(table.is_allowed(0x9999));
+
+    // Clear whitelist -> open mesh again
+    table.clear_whitelist();
+    TEST_ASSERT_TRUE(table.is_allowed(0x9999));
+}
+
+bool mock_opus_dec(void* ctx, const uint8_t* data, size_t len, int16_t* out, size_t samples) {
+    int16_t val = static_cast<int16_t>(*static_cast<int*>(ctx) + static_cast<int>(len) + data[0]);
+    for (size_t i = 0; i < samples; i++) out[i] = val;
+    return true;
+}
+
+void test_opus_serialization_and_jitter_buffer() {
+    uint8_t opus_bytes[48];
+    for (size_t i = 0; i < sizeof(opus_bytes); i++) opus_bytes[i] = static_cast<uint8_t>(0xA0 + i);
+
+    wt::OpusPayload tx;
+    tx.voice_id = 7;
+    tx.frame_no = 123;
+    tx.data = opus_bytes;
+    tx.data_len = sizeof(opus_bytes);
+
+    uint8_t pkt[wt::kMaxPlain];
+    size_t n = wt::write_opus(tx, pkt, sizeof(pkt));
+    TEST_ASSERT_EQUAL_UINT(wt::kOpusHdr + sizeof(opus_bytes), n);
+
+    wt::OpusPayload rx;
+    TEST_ASSERT_TRUE(wt::read_opus(pkt, n, rx));
+    TEST_ASSERT_EQUAL_UINT8(7, rx.voice_id);
+    TEST_ASSERT_EQUAL_UINT16(123, rx.frame_no);
+    TEST_ASSERT_EQUAL_UINT(sizeof(opus_bytes), rx.data_len);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(opus_bytes, rx.data, sizeof(opus_bytes));
+
+    wt::JitterBuffer jb;
+    int ctx_val = 100;
+    jb.set_opus_decoder(mock_opus_dec, &ctx_val);
+    jb.put_opus(rx);
+    rx.frame_no = 124;
+    jb.put_opus(rx);
+
+    int16_t out[wt::kFrameSamples];
+    TEST_ASSERT_TRUE(jb.pop(out));
+    TEST_ASSERT_EQUAL_INT16(100 + 48 + 0xA0, out[0]);
+}
+
 }  // namespace
 
 void setUp() {}
@@ -1434,5 +1592,9 @@ int main() {
     RUN_TEST(test_max_range_proactive_audio_duplication);
     RUN_TEST(test_repeater_mode_and_fast_forwarding);
     RUN_TEST(test_nearest_path_route_selection);
+    RUN_TEST(test_audio_fec_serialization_and_jitter_recovery);
+    RUN_TEST(test_peer_table_pinned_survives_eviction_and_prune);
+    RUN_TEST(test_peer_table_seed_pinned_and_whitelist);
+    RUN_TEST(test_opus_serialization_and_jitter_buffer);
     return UNITY_END();
 }

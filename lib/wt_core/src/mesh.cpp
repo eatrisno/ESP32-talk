@@ -18,6 +18,7 @@ Peer* PeerTable::slot_for(uint32_t id, uint32_t now_ms) {
             oldest = &p;
             break;
         }
+        if (p.pinned) continue;  // never evict paired peers
         if (!oldest || now_ms - p.last_ms > now_ms - oldest->last_ms) oldest = &p;
     }
     // oldest is always non-null: peers_ has kMaxPeers > 0 entries, so at minimum
@@ -74,6 +75,7 @@ bool PeerTable::accept(const Header& h, uint8_t hops, int8_t rssi, uint32_t now_
     bool is_new = (p == nullptr);
     if (!p) {
         p = slot_for(h.sender, now_ms);
+        if (!p) return false;
         // New slot: seed the window from memory so frames at or below the remembered seq
         // stay rejected.
         p->replay.accept(h.session, h.seq);
@@ -125,7 +127,7 @@ void PeerTable::set_talking(uint32_t id, bool on) {
 
 void PeerTable::prune(uint32_t now_ms) {
     for (auto& p : peers_)
-        if (p.used && now_ms - p.last_ms > kPeerTimeoutMs) p = Peer();
+        if (p.used && !p.pinned && now_ms - p.last_ms > kPeerTimeoutMs) p = Peer();
 }
 
 int PeerTable::count() const {
@@ -169,6 +171,35 @@ bool PeerTable::has_weak_or_remote_peer(uint32_t now_ms, int8_t weak_rssi_dbm) c
         if (p.hops > 0 || p.rssi < weak_rssi_dbm || (p.uplink_rssi != 0 && p.uplink_rssi < weak_rssi_dbm)) {
             return true;
         }
+    }
+    return false;
+}
+
+void PeerTable::seed_pinned(uint32_t id, const uint8_t* mac, const char* name, uint32_t now_ms) {
+    Peer* p = slot_for(id, now_ms);
+    if (!p) return;
+    p->pinned = true;
+    p->hops = 0;
+    p->last_ms = now_ms;
+    if (mac) memcpy(p->mac, mac, 6);
+    if (name && name[0]) {
+        strncpy(p->name, name, sizeof(p->name) - 1);
+        p->name[sizeof(p->name) - 1] = 0;
+    }
+}
+
+void PeerTable::set_whitelist(const uint32_t* ids, int count) {
+    whitelist_count_ = 0;
+    if (!ids || count <= 0) return;
+    for (int i = 0; i < count && whitelist_count_ < kMaxPeers; i++) {
+        if (ids[i] != 0) whitelist_[whitelist_count_++] = ids[i];
+    }
+}
+
+bool PeerTable::is_allowed(uint32_t id) const {
+    if (whitelist_count_ == 0) return true;
+    for (int i = 0; i < whitelist_count_; i++) {
+        if (whitelist_[i] == id) return true;
     }
     return false;
 }

@@ -48,6 +48,9 @@ bool send_to(wt::MsgType type, const uint8_t* dest_mac, const uint8_t* plain, si
 wt::PeerTable& peers();   // read from the radio task or under peers_lock()
 void peers_lock();
 void peers_unlock();
+void seed_paired_peer(uint32_t id, const uint8_t* mac, const char* name);
+void set_group_whitelist(const uint32_t* ids, int count);
+bool has_weak_or_remote_peer();
 
 struct Stats {
     uint32_t tx, rx, relayed, auth_fail, dup, rx_drop, tx_fail;

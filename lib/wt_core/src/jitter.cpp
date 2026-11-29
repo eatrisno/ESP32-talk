@@ -52,8 +52,40 @@ void JitterBuffer::put(const AudioPayload& a) {
     if (s.full && s.frame_no == a.frame_no) return;  // duplicate
     // Store raw ADPCM bytes and encoder state; decoding is deferred to pop_slot()
     // so the radio RX path (ISR context) does no floating-point work. (C2)
+    s.codec = 0;
+    s.data_len = static_cast<uint8_t>(a.data_len);
     s.enc_state.predictor = a.adpcm_pred;
     s.enc_state.index = static_cast<int8_t>(a.adpcm_index);
+    memcpy(s.adpcm, a.data, a.data_len);
+    s.frame_no = a.frame_no;
+    s.full = true;
+    if (dist(a.frame_no, newest_) > 0) newest_ = a.frame_no;
+}
+
+void JitterBuffer::put_opus(const OpusPayload& a) {
+    if (a.data_len == 0 || a.data_len > kAdpcmBytes || !a.data) return;
+    if (have_any_ && a.voice_id != voice_id_) reset(true);
+    if (!have_any_) {
+        have_any_ = true;
+        voice_id_ = a.voice_id;
+        next_ = a.frame_no;
+        newest_ = a.frame_no;
+    }
+    if (started_ && dist(a.frame_no, next_) < 0) {
+        late_++;
+        return;
+    }
+    if (dist(a.frame_no, next_) >= kSlots) {
+        reset();
+        have_any_ = true;
+        voice_id_ = a.voice_id;
+        next_ = a.frame_no;
+        newest_ = a.frame_no;
+    }
+    Slot& s = slots_[a.frame_no % kSlots];
+    if (s.full && s.frame_no == a.frame_no) return;
+    s.codec = 1;
+    s.data_len = static_cast<uint8_t>(a.data_len);
     memcpy(s.adpcm, a.data, a.data_len);
     s.frame_no = a.frame_no;
     s.full = true;
@@ -128,9 +160,15 @@ bool IRAM_ATTR JitterBuffer::pop(int16_t* out) {
 }
 
 bool IRAM_ATTR JitterBuffer::pop_slot(Slot& s, int16_t* out) {
-    // Decode ADPCM now (deferred from put) — radio RX path stays lean. (C2)
-    AdpcmState st = s.enc_state;
-    adpcm_decode(s.adpcm, kAdpcmBytes, out, st);
+    // Decode ADPCM/Opus now (deferred from put) — radio RX path stays lean. (C2)
+    if (s.codec == 1 && opus_dec_) {
+        if (!opus_dec_(opus_ctx_, s.adpcm, s.data_len, out, kFrameSamples)) {
+            memset(out, 0, kFrameSamples * sizeof(int16_t));
+        }
+    } else {
+        AdpcmState st = s.enc_state;
+        adpcm_decode(s.adpcm, kAdpcmBytes, out, st);
+    }
     if (concealed_ > 0) {
         // Coming back from concealment: cross-fade over the first 5 ms (40 samples)
         // to avoid a step discontinuity. Precompute reciprocal to avoid per-sample division. (B1)
@@ -170,6 +208,17 @@ void IRAM_ATTR JitterBuffer::conceal(int16_t* out) {
         memset(out, 0, kFrameSamples * sizeof(int16_t));
     }
     tail_ = out[kFrameSamples - 1];
+}
+
+bool JitterBuffer::has_frame(uint16_t frame_no) const {
+    const Slot& s = slots_[frame_no % kSlots];
+    return s.full && s.frame_no == frame_no;
+}
+
+const uint8_t* JitterBuffer::frame_data(uint16_t frame_no) const {
+    const Slot& s = slots_[frame_no % kSlots];
+    if (s.full && s.frame_no == frame_no) return s.adpcm;
+    return nullptr;
 }
 
 }  // namespace wt
