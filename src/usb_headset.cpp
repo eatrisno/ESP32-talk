@@ -132,10 +132,10 @@ void open_uac(const Msg& m) {
         ESP_LOGE(TAG, "%s: no usable format (need PCM, 1-2 ch, 16/24/32-bit)", m.tx ? "speaker" : "mic");
         return;
     }
-    // Speaker: 100 ms. It is also the playback clock (the speaker task blocks on it), so it
-    // bounds the output latency. Mic: 100 ms, read every 10 ms.
+    // Speaker: 50 ms (halves output latency while keeping >1 frame margin). Mic: 100 ms, read every 10 ms.
     uint32_t bytes_per_ms = f.rate / 1000 * static_cast<uint32_t>(f.frame_bytes()) + f.frame_bytes();
-    h = open_dev(m, bytes_per_ms * 100);
+    uint32_t buf_ms = m.tx ? 50 : 100;
+    h = open_dev(m, bytes_per_ms * buf_ms);
     if (!h) {
         ESP_LOGE(TAG, "%s reopen failed (%lu B buffer)", m.tx ? "speaker" : "mic",
                  (unsigned long)(bytes_per_ms * 100));

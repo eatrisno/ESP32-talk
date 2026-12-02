@@ -52,6 +52,7 @@ void LowPass8::design(float fs, float fc) {
 void Resampler::init(uint32_t in_rate, uint32_t out_rate) {
     in_ = in_rate ? in_rate : kVoiceRate;
     out_ = out_rate ? out_rate : kVoiceRate;
+    inv_out_ = 1.0f / static_cast<float>(out_);
     pos_ = 0;
     prev_ = 0;
     filter_in_ = in_ > out_;
@@ -80,8 +81,10 @@ size_t IRAM_ATTR Resampler::process(const int16_t* in, size_t n, int16_t* out, s
         }
         while (pos_ / out_ + 1 <= m) {
             if (o < out_max) {
-                size_t idx = static_cast<size_t>(pos_ / out_);
-                float frac = static_cast<float>(pos_ % out_) / static_cast<float>(out_);
+                uint64_t idx64 = pos_ / out_;
+                size_t idx = static_cast<size_t>(idx64);
+                uint64_t rem = pos_ - idx64 * out_;
+                float frac = static_cast<float>(rem) * inv_out_;
                 float y = buf_[idx] + (buf_[idx + 1] - buf_[idx]) * frac;
                 if (filter_out_) y = lp_.run(y);
                 out[o++] = clip16(y);
@@ -97,11 +100,12 @@ size_t IRAM_ATTR Resampler::process(const int16_t* in, size_t n, int16_t* out, s
 }
 
 float soft_limit(float y) {
-    // Linear up to the knee (-3 dBFS), then a tanh curve that never reaches full scale.
+    // Linear up to the knee (-3 dBFS), then a fast rational curve that never reaches full scale.
     const float kKnee = 23000.f, kRoom = 32000.f - kKnee;
     float a = fabsf(y);
     if (a <= kKnee) return y;
-    float l = kKnee + kRoom * tanhf((a - kKnee) / kRoom);
+    float u = (a - kKnee) / kRoom;
+    float l = kKnee + kRoom * (u / (1.0f + u));
     return y < 0 ? -l : l;
 }
 

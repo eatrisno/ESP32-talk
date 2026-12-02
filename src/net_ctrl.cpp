@@ -1,0 +1,581 @@
+#include "net_ctrl.hpp"
+
+#include <cstdio>
+#include <cstring>
+
+#include "audio.hpp"
+#include "board_io.hpp"
+#include "config.hpp"
+#include "distress.hpp"
+#include "esp_log.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "led.hpp"
+#include "pairing.hpp"
+#include "protocol.hpp"
+#include "range_test.hpp"
+#include "range_walk.hpp"
+#include "voicemail.hpp"
+
+namespace net_ctrl {
+namespace {
+
+const char* TAG = "net";
+
+SemaphoreHandle_t s_mtx = nullptr;
+constexpr bool s_ptt_mode = true;
+bool s_ptt_active = false;
+uint32_t s_last_ptt_ended_ms = 0;
+bool s_repeater_mode = false;
+bool s_debug_audio = false;
+bool s_adaptive_rate = true;
+uint32_t s_rate_promote_start_ms = 0;
+uint8_t s_primary_ch = cfg::kDefaultChannel;
+uint8_t s_backup_ch = cfg::kDefaultBackupChannel;
+
+uint32_t s_ping_token = 0;
+uint32_t s_ping_ms = 0;
+uint32_t s_last_peer_rx_ms = 0;
+uint32_t s_last_peer_seq = 0;
+int8_t s_last_peer_rssi = 0;
+uint32_t s_last_connect_prompt_ms = 0;
+uint32_t s_last_disconnect_prompt_ms = 0;
+
+void chime_peer_joined() {
+    audio::tone(587, 25, 250);
+    audio::tone(0, 15);
+    audio::tone(880, 35, 250);
+}
+
+void chime_peer_left() {
+    audio::tone(880, 25, 250);
+    audio::tone(0, 15);
+    audio::tone(587, 35, 250);
+}
+
+void build_piggyback_beacon(wt::PiggybackBeacon& pb) {
+    memset(&pb, 0, sizeof(pb));
+    uint8_t flags = 0;
+    if (audio::talking() || s_ptt_active) flags |= 0x01;
+    if (distress::active()) flags |= 0x02;
+    if (voicemail::inbox_has_message()) flags |= 0x04;
+    pb.flags = flags;
+    pb.primary_ch = s_primary_ch;
+    pb.backup_ch = s_backup_ch;
+    pb.ack_seq = static_cast<uint16_t>(s_last_peer_seq & 0xFFFF);
+    pb.uplink_rssi = s_last_peer_rssi;
+    pb.relay_id = 0;
+    board_io::copy_node_name(pb.name, sizeof(pb.name));
+    pb.voltage_mv = board_io::voltage_mv();
+}
+
+void update_adaptive_rate(uint32_t now) {
+    if (!s_adaptive_rate) return;
+
+    int active_direct_peers = 0;
+    bool has_relayed_peer = false;
+    int8_t worst_rssi = 0;
+
+    radio::peers_lock();
+    for (const wt::Peer* p = radio::peers().begin(); p != radio::peers().end(); ++p) {
+        if (!p->used || (now - p->last_ms > wt::kPeerTimeoutMs)) continue;
+        if (p->hops > 0) {
+            has_relayed_peer = true;
+            continue;
+        }
+        active_direct_peers++;
+        int8_t eff = p->rssi;
+        if (p->uplink_rssi != 0 && p->uplink_rssi < eff) eff = p->uplink_rssi;
+        if (worst_rssi == 0 || eff < worst_rssi) worst_rssi = eff;
+    }
+    radio::peers_unlock();
+
+    if (active_direct_peers == 0 || has_relayed_peer) {
+        if (radio::rate_mode() != radio::RATE_LR_250K) radio::set_rate_mode(radio::RATE_LR_250K);
+        s_rate_promote_start_ms = 0;
+        return;
+    }
+
+    radio::RateMode cur = radio::rate_mode();
+    if (worst_rssi <= -75) {
+        s_rate_promote_start_ms = 0;
+        if (cur != radio::RATE_LR_250K) {
+            radio::set_rate_mode(radio::RATE_LR_250K);
+        }
+    } else if (worst_rssi >= -65) {
+        if (cur != radio::RATE_LR_500K) {
+            if (s_rate_promote_start_ms == 0) {
+                s_rate_promote_start_ms = now;
+            } else if (now - s_rate_promote_start_ms >= 3000) {
+                radio::set_rate_mode(radio::RATE_LR_500K);
+                s_rate_promote_start_ms = 0;
+            }
+        } else {
+            s_rate_promote_start_ms = 0;
+        }
+    } else {
+        s_rate_promote_start_ms = 0;
+    }
+}
+
+void handle_beacon_or_state(const radio::Rx& rx) {
+    const uint32_t id = rx.hdr.sender;
+    constexpr size_t kLegacyBeaconLen = sizeof(wt::PiggybackBeacon) - sizeof(uint16_t);
+    if (rx.len >= kLegacyBeaconLen) {
+        wt::PiggybackBeacon pb = {};
+        memcpy(&pb, rx.plain, rx.len >= sizeof(wt::PiggybackBeacon) ? sizeof(pb) : kLegacyBeaconLen);
+        pb.name[sizeof(pb.name) - 1] = 0;
+        radio::peers_lock();
+        wt::Peer* p = radio::peers().find(id);
+        bool was = p && p->talking;
+        bool now_talk = (pb.flags & 0x01) != 0;
+        radio::peers().set_name(id, pb.name);
+        radio::peers().set_talking(id, now_talk);
+        if (p) {
+            p->uplink_rssi = pb.uplink_rssi;
+            p->voltage_mv = pb.voltage_mv;
+            if (rx.relay_id) p->relay_id = rx.relay_id;
+            if (pairing::is_paired_peer(id)) p->pinned = true;
+        }
+        radio::peers_unlock();
+        if (now_talk != was && rx.hdr.type != wt::MSG_BEACON) {
+            now_talk ? chime_peer_joined() : chime_peer_left();
+            ESP_LOGI(TAG, "%s %s", pb.name, now_talk ? "joined" : "left");
+        }
+    } else if (rx.len >= 1 + 12) {
+        char name[12];
+        memcpy(name, rx.plain + 1, sizeof(name));
+        name[sizeof(name) - 1] = 0;
+        radio::peers_lock();
+        wt::Peer* p = radio::peers().find(id);
+        bool was = p && p->talking;
+        bool now_talk = rx.plain[0] != 0;
+        radio::peers().set_name(id, name);
+        radio::peers().set_talking(id, now_talk);
+        radio::peers_unlock();
+        if (now_talk != was && rx.hdr.type != wt::MSG_BEACON) {
+            now_talk ? chime_peer_joined() : chime_peer_left();
+            ESP_LOGI(TAG, "%s %s", name, now_talk ? "joined" : "left");
+        }
+    }
+}
+
+void handle_pong(const radio::Rx& rx) {
+    if (rx.len < 4) return;
+    uint32_t tok = 0;
+    memcpy(&tok, rx.plain, 4);
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    bool mine = (tok == s_ping_token);
+    uint32_t sent_ms = s_ping_ms;
+    xSemaphoreGive(s_mtx);
+    if (!mine) return;
+
+    char name[12] = "?";
+    radio::peers_lock();
+    if (const wt::Peer* p = radio::peers().find(rx.hdr.sender)) {
+        if (p->name[0]) memcpy(name, p->name, sizeof name);
+    }
+    radio::peers_unlock();
+
+    char relay_info[32] = "direct";
+    if (rx.hops > 0) {
+        char rname[12] = "";
+        if (rx.relay_id) {
+            radio::peers_lock();
+            if (const wt::Peer* rp = radio::peers().find(rx.relay_id)) {
+                if (rp->name[0]) memcpy(rname, rp->name, sizeof rname);
+            }
+            radio::peers_unlock();
+        }
+        if (rname[0]) snprintf(relay_info, sizeof(relay_info), "via %s", rname);
+        else snprintf(relay_info, sizeof(relay_info), "via relay 0x%04lx",
+                      (unsigned long)(rx.relay_id & 0xFFFF));
+    }
+    printf("pong %-11s %3lu ms  %-16s  rssi %d (%d%%)\n",
+           name, (unsigned long)(board_io::now_ms() - sent_ms), relay_info,
+           rx.rssi, wt::rssi_to_percent(rx.rssi));
+}
+
+// --- group-wide config ------------------------------------------------------------------
+uint32_t s_cfg_stamp = 0;          // guarded by s_mtx
+int s_cfg_burst_left = 0;          // extra sends after a local change (broadcast has no ACK)
+uint32_t s_cfg_next_ms = 0;
+uint32_t s_cfg_last_sent_ms = 0;
+
+void save_opus_params() {
+    uint16_t b = audio::opus_bps();
+    uint8_t ob[3] = {static_cast<uint8_t>(b), static_cast<uint8_t>(b >> 8), audio::opus_complexity()};
+    board_io::nvs_save_blob("opus", ob, sizeof ob);
+}
+
+void save_cfg_stamp() { board_io::nvs_save_blob("cfgstamp", &s_cfg_stamp, sizeof(s_cfg_stamp)); }
+
+void send_config() {
+    wt::ConfigPayload cp = {};
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    cp.stamp = s_cfg_stamp;
+    cp.adaptive = s_adaptive_rate ? 1 : 0;
+    xSemaphoreGive(s_mtx);
+    cp.sender = radio::self_id();
+    cp.codec = audio::codec_mode();
+    cp.rate = static_cast<uint8_t>(radio::rate_mode());
+    cp.opus_bps = audio::opus_bps();
+    cp.opus_cx = audio::opus_complexity();
+    radio::send(wt::MSG_CONFIG, reinterpret_cast<const uint8_t*>(&cp), sizeof(cp));
+}
+
+void handle_config(const radio::Rx& rx) {
+    if (rx.len < sizeof(wt::ConfigPayload)) return;
+    wt::ConfigPayload cp;
+    memcpy(&cp, rx.plain, sizeof(cp));
+    if (cp.sender != rx.hdr.sender) return;  // payload must match the authenticated header
+    // Only the group we are paired with may change our settings (any node if never paired).
+    if (pairing::count() > 0 && !pairing::is_paired_peer(cp.sender)) return;
+    if (cp.codec < audio::CODEC_ADPCM || cp.codec > audio::CODEC_OPUS || cp.rate > radio::RATE_1M_L) return;
+
+    const bool differs = cp.codec != audio::codec_mode() ||
+                         cp.opus_bps != audio::opus_bps() || cp.opus_cx != audio::opus_complexity() ||
+                         (cp.adaptive != 0) != s_adaptive_rate ||
+                         (!cp.adaptive && cp.rate != static_cast<uint8_t>(radio::rate_mode()));
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    bool newer = cp.stamp > s_cfg_stamp ||
+                 (cp.stamp == s_cfg_stamp && differs && cp.sender > radio::self_id());
+    if (newer) {
+        s_cfg_stamp = cp.stamp;
+        s_adaptive_rate = cp.adaptive != 0;
+    }
+    xSemaphoreGive(s_mtx);
+    if (!newer) return;
+
+    audio::set_codec_mode(cp.codec);
+    board_io::nvs_put_u8("codec", cp.codec);
+    audio::set_opus_params(cp.opus_bps, cp.opus_cx);  // clamps to the valid range
+    save_opus_params();
+    if (!cp.adaptive) radio::set_rate_mode(static_cast<radio::RateMode>(cp.rate));
+    save_cfg_stamp();
+    ESP_LOGI(TAG, "group config from %08lx: codec %u, rate %s%s (stamp %lu)",
+             (unsigned long)cp.sender, cp.codec,
+             radio::rate_mode_str(static_cast<radio::RateMode>(cp.rate)),
+             cp.adaptive ? " (adaptive)" : "", (unsigned long)cp.stamp);
+    audio::tone(660, 25, 250);
+}
+
+}  // namespace
+
+void config_changed() {
+    save_opus_params();
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_cfg_stamp++;
+    s_cfg_burst_left = 2;
+    s_cfg_next_ms = board_io::now_ms() + 400;
+    xSemaphoreGive(s_mtx);
+    save_cfg_stamp();
+    send_config();
+}
+
+void init(uint8_t primary_ch, uint8_t backup_ch) {
+    s_mtx = xSemaphoreCreateMutex();
+    size_t stamp_len = sizeof(s_cfg_stamp);
+    board_io::nvs_get_blob("cfgstamp", &s_cfg_stamp, &stamp_len);
+    if (stamp_len != sizeof(s_cfg_stamp)) s_cfg_stamp = 0;
+    s_primary_ch = primary_ch;
+    s_backup_ch = backup_ch;
+    s_debug_audio = (board_io::nvs_u8("dbg", 0) != 0);
+    s_repeater_mode = (board_io::nvs_u8("rep", 0) != 0);
+    radio::set_repeater_mode(s_repeater_mode);
+    if (s_repeater_mode) {
+        ESP_LOGI(TAG, "Mode: ACTIVE REPEATER (Fast mesh range extender)");
+    }
+}
+
+bool ptt_mode() { return s_ptt_mode; }
+bool ptt_active() { return s_ptt_active; }
+void set_ptt_active(bool on) {
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_ptt_active = on;
+    if (!on) s_last_ptt_ended_ms = board_io::now_ms();
+    audio::set_ptt_active(on);
+    audio::set_talking(on);
+    xSemaphoreGive(s_mtx);
+}
+bool repeater_mode() { return s_repeater_mode; }
+void set_repeater_mode(bool on) {
+    s_repeater_mode = on;
+    radio::set_repeater_mode(on);
+    board_io::nvs_put_u8("rep", on ? 1 : 0);
+}
+bool debug_audio() { return s_debug_audio; }
+void set_debug_audio(bool on) {
+    s_debug_audio = on;
+    board_io::nvs_put_u8("dbg", on ? 1 : 0);
+}
+bool adaptive_rate() { return s_adaptive_rate; }
+void set_adaptive_rate(bool on) { s_adaptive_rate = on; }
+uint8_t primary_channel() { return s_primary_ch; }
+uint8_t backup_channel() { return s_backup_ch; }
+void set_backup_channel(uint8_t ch) {
+    s_backup_ch = ch;
+    board_io::nvs_put_u8("backup_ch", ch);
+}
+
+void broadcast_state() {
+    wt::PiggybackBeacon pb;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    build_piggyback_beacon(pb);
+    xSemaphoreGive(s_mtx);
+    radio::send((pb.flags & 0x01) ? wt::MSG_JOIN : wt::MSG_LEAVE,
+                reinterpret_cast<const uint8_t*>(&pb), sizeof(pb));
+}
+
+void toggle_talk() {
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    bool on = !audio::talking();
+    audio::set_talking(on);
+    xSemaphoreGive(s_mtx);
+    board_io::nvs_put_u8("mic", on ? 1 : 0);
+    audio::prompt_clear();
+    audio::prompt(on ? wt::PROMPT_MIC_ON : wt::PROMPT_MIC_OFF);
+    broadcast_state();
+    ESP_LOGI(TAG, "mic %s (saved to NVS)", on ? "OPEN" : "muted");
+}
+
+void toggle_ptt() {
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_ptt_active = !s_ptt_active;
+    bool on = s_ptt_active;
+    audio::set_ptt_active(on);
+    audio::set_talking(on);
+    xSemaphoreGive(s_mtx);
+    broadcast_state();
+    if (on) {
+        audio::tone(880, 25, 350);
+        ESP_LOGI(TAG, "PTT: TX ON");
+    } else {
+        audio::tone(587, 25, 300);
+        audio::tone(0, 10);
+        audio::tone(880, 35, 300);
+        s_last_ptt_ended_ms = board_io::now_ms();
+        ESP_LOGI(TAG, "PTT: TX OFF");
+    }
+}
+
+void send_ping() {
+    uint32_t tok = static_cast<uint32_t>(esp_timer_get_time());
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_ping_token = tok;
+    s_ping_ms = board_io::now_ms();
+    xSemaphoreGive(s_mtx);
+    radio::send(wt::MSG_PING, reinterpret_cast<uint8_t*>(&tok), 4);
+    audio::tone(650, 30, 400);
+    printf("ping sent\n");
+}
+
+void volume_step(int delta) {
+    int v = audio::volume() + delta;
+    bool limit = v < 0 || v > 100;
+    v = v < 0 ? 0 : (v > 100 ? 100 : v);
+    audio::set_volume(static_cast<uint8_t>(v));
+    board_io::nvs_put_u8("vol", static_cast<uint8_t>(v));
+    printf("Volume: %d%%\n", v);
+    uint16_t freq = limit ? (delta > 0 ? 650 : 350) : (delta > 0 ? 550 : 420);
+    audio::tone(freq, 25, 350);
+}
+
+void sync_channel_to_mesh(uint8_t primary_ch, uint8_t backup_ch, bool quiet) {
+    wt::ChannelSwitchPayload csp;
+    csp.sender = radio::self_id();
+    csp.target_channel = primary_ch;
+    csp.backup_channel = backup_ch;
+    csp.seq = esp_random();
+
+    for (int i = 0; i < 5; i++) {
+        radio::send(wt::MSG_CHANNEL_SWITCH, reinterpret_cast<const uint8_t*>(&csp), sizeof(csp));
+        vTaskDelay(pdMS_TO_TICKS(15));
+    }
+    radio::set_channel(primary_ch);
+    s_primary_ch = primary_ch;
+    s_backup_ch = backup_ch;
+    board_io::nvs_put_u8("ch", primary_ch);
+    board_io::nvs_put_u8("backup_ch", backup_ch);
+
+    for (int i = 0; i < 3; i++) {
+        radio::send(wt::MSG_CHANNEL_SWITCH, reinterpret_cast<const uint8_t*>(&csp), sizeof(csp));
+        vTaskDelay(pdMS_TO_TICKS(15));
+    }
+    if (!quiet && s_debug_audio) {
+        audio::prompt_clear();
+        audio::prompt(wt::PROMPT_CHANGED_TO_CHANNEL);
+        audio::prompt(static_cast<wt::PromptId>(wt::PROMPT_NUM_1 + (primary_ch - 1)));
+    } else {
+        audio::tone(500, 20, 80);
+        audio::tone(0, 10);
+        audio::tone(750, 20, 100);
+    }
+    led::flash(led::Color::Green, 200);
+}
+
+void notify_connected(bool force_voice) {
+    uint32_t now = board_io::now_ms();
+    if ((force_voice || s_debug_audio) && (now - s_last_connect_prompt_ms >= 30000)) {
+        s_last_connect_prompt_ms = now;
+        audio::prompt_clear();
+        audio::prompt(wt::PROMPT_CONNECTED);
+    } else {
+        audio::tone(700, 18, 90);
+        audio::tone(0, 10);
+        audio::tone(950, 22, 110);
+    }
+}
+
+void notify_disconnected(bool force_voice) {
+    uint32_t now = board_io::now_ms();
+    if ((force_voice || s_debug_audio) && (now - s_last_disconnect_prompt_ms >= 30000)) {
+        s_last_disconnect_prompt_ms = now;
+        audio::prompt_clear();
+        audio::prompt(wt::PROMPT_DISCONNECTED);
+    } else {
+        audio::tone(250, 25, 180);
+    }
+}
+
+void on_rx(const radio::Rx& rx) {
+    s_last_peer_rx_ms = board_io::now_ms();
+    s_last_peer_seq = rx.hdr.seq;
+    s_last_peer_rssi = rx.rssi;
+    const uint32_t id = rx.hdr.sender;
+
+    switch (rx.hdr.type) {
+        case wt::MSG_AUDIO: {
+            wt::AudioPayload a;
+            if (wt::read_audio(rx.plain, rx.len, a)) audio::on_audio(id, a);
+            break;
+        }
+        case wt::MSG_AUDIO_OPUS: {
+            wt::OpusPayload op;
+            if (wt::read_opus(rx.plain, rx.len, op)) audio::on_opus_audio(id, op);
+            break;
+        }
+        case wt::MSG_AUDIO_FEC: {
+            wt::AudioFecPayload f;
+            if (wt::read_audio_fec(rx.plain, rx.len, f)) audio::on_fec(id, f);
+            break;
+        }
+        case wt::MSG_BEACON:
+        case wt::MSG_JOIN:
+        case wt::MSG_LEAVE:
+            handle_beacon_or_state(rx);
+            break;
+        case wt::MSG_PING:
+            if (rx.len >= 4) radio::send_to(wt::MSG_PONG, rx.mac, rx.plain, 4);
+            led::flash(led::Color::Cyan, 150);
+            break;
+        case wt::MSG_PONG:
+            handle_pong(rx);
+            break;
+        case wt::MSG_RANGE_REQ:
+            range_walk::on_rx_req(rx);
+            break;
+        case wt::MSG_RANGE_RESP:
+            range_walk::on_rx_resp(rx);
+            break;
+        case wt::MSG_DISTRESS:
+            distress::on_rx_packet(rx.plain, rx.len, rx.rssi);
+            break;
+        case wt::MSG_VOICEMAIL:
+            voicemail::on_rx_packet(rx.plain, rx.len);
+            break;
+        case wt::MSG_PAIR_BEACON:
+            pairing::on_rx_beacon(rx.plain, rx.len);
+            break;
+        case wt::MSG_PAIR_ACK:
+            pairing::on_rx_ack(rx.plain, rx.len);
+            break;
+        case wt::MSG_CONFIG:
+            handle_config(rx);
+            break;
+        default:
+            break;
+    }
+}
+
+void tick(uint32_t now) {
+    static uint32_t last_rate_check = 0;
+    if (now - last_rate_check >= 200) {
+        last_rate_check = now;
+        update_adaptive_rate(now);
+    }
+
+    static uint32_t talk_since = 0;
+    if (cfg::kMaxTalkMs > 0 && audio::talking()) {
+        if (!talk_since) talk_since = now;
+        if (now - talk_since > cfg::kMaxTalkMs) {
+            ESP_LOGW(TAG, "mic open for %lus, muting", (unsigned long)(cfg::kMaxTalkMs / 1000));
+            toggle_talk();
+        }
+    } else {
+        talk_since = 0;
+    }
+
+    bool active_voice = audio::talking() || audio::sending() || audio::receiving();
+
+    // Group config: a few quick repeats after a change, then a slow refresh so late joiners
+    // and nodes that missed it converge. Never during voice.
+    if (!active_voice) {
+        bool burst = false;
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        if (s_cfg_burst_left > 0 && now >= s_cfg_next_ms) {
+            s_cfg_burst_left--;
+            s_cfg_next_ms = now + 1200;
+            burst = true;
+        }
+        bool have_cfg = s_cfg_stamp > 0;
+        xSemaphoreGive(s_mtx);
+        if (burst || (have_cfg && now - s_cfg_last_sent_ms >= 30000)) {
+            s_cfg_last_sent_ms = now;
+            send_config();
+        }
+    }
+    uint32_t beacon_interval = cfg::kBeaconMs;
+    radio::peers_lock();
+    int pc = radio::peers().count();
+    radio::peers_unlock();
+
+    if (pc == 0) beacon_interval = 8000;
+    else if (pairing::all_paired_healthy(now)) beacon_interval = 10000;
+    else if (s_last_peer_rx_ms != 0 && now - s_last_peer_rx_ms < 10000) beacon_interval = 3000;
+
+    static uint32_t last_beacon = 0;
+    if (now - last_beacon >= beacon_interval) {
+        last_beacon = now;
+        if (!active_voice) {
+            wt::PiggybackBeacon pb;
+            xSemaphoreTake(s_mtx, portMAX_DELAY);
+            build_piggyback_beacon(pb);
+            xSemaphoreGive(s_mtx);
+            radio::send(wt::MSG_BEACON, reinterpret_cast<const uint8_t*>(&pb), sizeof(pb));
+        }
+        radio::peers_lock();
+        radio::peers().prune(now);
+        radio::peers_unlock();
+    }
+
+    static bool s_peer_lost_alerted = false;
+    if (pairing::count() > 0 && s_last_peer_rx_ms != 0) {
+        if (pairing::any_paired_alive(now, 20000)) {
+            s_peer_lost_alerted = false;
+        } else if (!s_peer_lost_alerted && (now - s_last_peer_rx_ms > 20000)) {
+            s_peer_lost_alerted = true;
+            if (!active_voice) {
+                audio::tone(392, 60, 350);
+                audio::tone(0, 30);
+                audio::tone(262, 100, 350);
+            }
+            ESP_LOGW(TAG, "Paired peer lost (>20s silence)");
+        }
+    }
+}
+
+}  // namespace net_ctrl

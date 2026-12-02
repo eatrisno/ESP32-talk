@@ -49,6 +49,11 @@ enum CodecMode : uint8_t {
 };
 void set_codec_mode(uint8_t mode);
 uint8_t codec_mode();
+// Opus encoder tuning (sender side). Applied on the next frame. bps 5000..24000, complexity 0..10.
+constexpr uint16_t kOpusMinBps = 5000, kOpusMaxBps = 24000, kOpusDefaultBps = 9600;
+void set_opus_params(uint16_t bps, uint8_t complexity);
+uint16_t opus_bps();
+uint8_t opus_complexity();
 
 // From the radio task.
 void on_audio(uint32_t sender, const wt::AudioPayload& a);
@@ -62,6 +67,8 @@ struct Stats {
     float agc_gain, noise_floor;
     int16_t mic_peak;   // largest raw mic sample in the last second (0 = digital silence)
     int talkers;
+    uint16_t opus_last_bytes;   // size of the last Opus frame sent
+    float opus_avg_bytes;       // moving average of Opus frame size (VBR)
 };
 Stats stats();
 

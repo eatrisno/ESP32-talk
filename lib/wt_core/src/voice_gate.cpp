@@ -39,20 +39,20 @@ bool VoiceGate::update(const int16_t* x, size_t n) {
 }
 
 float pipeline_selftest(uint32_t mic_rate, uint32_t spk_rate) {
-    // Streams one second of a 1 kHz tone through the path and fits the output on the fly,
-    // so it needs only a few KB (it also runs on the device).
-    static int16_t mic[960], v8[400], pending[kFrameSamples], frame[kFrameSamples];
-    static int16_t up[kFrameSamples * 13];
+    // Streams one second of a 1 kHz tone through the path and fits the output on the fly.
+    // Heap-allocated on demand so ~16 KB of buffers are freed immediately after the test.
+    struct SelfTestBuf {
+        int16_t mic[960], v8[400], pending[kFrameSamples], frame[kFrameSamples];
+        int16_t up[kFrameSamples * 13];
+        Resampler down, upr;
+        JitterBuffer jb;
+    };
+    SelfTestBuf* buf = new SelfTestBuf();
+    if (!buf) return -1.f;
     const double kHz = 1000.0, kAmp = 12000.0;
-    // Static (~12 KB), not on-stack: the console task has 8 KB and JitterBuffer alone is ~11 KB.
-    // Trade-off: this permanently occupies RAM. An alternative is malloc/free around the call, but
-    // the self-test runs once at boot so the persistent cost is accepted to keep the code simple.
-    // Not reentrant (only one self-test at a time is expected).
-    static Resampler down, upr;
-    static JitterBuffer jb;
-    down.init(mic_rate, kVoiceRate);
-    upr.init(kVoiceRate, spk_rate);
-    jb.reset();
+    buf->down.init(mic_rate, kVoiceRate);
+    buf->upr.init(kVoiceRate, spk_rate);
+    buf->jb.reset();
     AdpcmState enc;
     size_t acc = 0, out_i = 0;
     uint16_t fno = 0;
@@ -65,10 +65,10 @@ float pipeline_selftest(uint32_t mic_rate, uint32_t spk_rate) {
     const size_t block = 37;
     for (uint64_t total = 0; total < mic_rate; total += block) {
         for (size_t i = 0; i < block; i++, t++)
-            mic[i] = static_cast<int16_t>(kAmp * sin(2 * M_PI * kHz * static_cast<double>(t % mic_rate) / mic_rate));
-        size_t m = down.process(mic, block, v8, 400);
+            buf->mic[i] = static_cast<int16_t>(kAmp * sin(2 * M_PI * kHz * static_cast<double>(t % mic_rate) / mic_rate));
+        size_t m = buf->down.process(buf->mic, block, buf->v8, 400);
         for (size_t i = 0; i < m; i++) {
-            pending[acc++] = v8[i];
+            buf->pending[acc++] = buf->v8[i];
             if (acc < kFrameSamples) continue;
             acc = 0;
             AudioPayload a;
@@ -77,20 +77,21 @@ float pipeline_selftest(uint32_t mic_rate, uint32_t spk_rate) {
             a.frame_no = fno++;
             a.adpcm_pred = enc.predictor;
             a.adpcm_index = static_cast<uint8_t>(enc.index);
-            a.data_len = adpcm_encode(pending, kFrameSamples, bytes, enc);
+            a.data_len = adpcm_encode(buf->pending, kFrameSamples, bytes, enc);
             a.data = bytes;
-            jb.put(a);
-            if (!jb.pop(frame)) continue;
-            size_t n = upr.process(frame, kFrameSamples, up, sizeof(up) / sizeof(up[0]));
+            buf->jb.put(a);
+            if (!buf->jb.pop(buf->frame)) continue;
+            size_t n = buf->upr.process(buf->frame, kFrameSamples, buf->up, sizeof(buf->up) / sizeof(buf->up[0]));
             for (size_t k = 0; k < n; k++, out_i++) {
                 if (out_i < skip) continue;
                 double w = 2 * M_PI * kHz * static_cast<double>(out_i) / spk_rate;
-                double s = sin(w), c = cos(w), x = up[k];
+                double s = sin(w), c = cos(w), x = buf->up[k];
                 ss += s * s; cc += c * c; sc += s * c;
                 xs += x * s; xc += x * c; xx += x * x;
             }
         }
     }
+    delete buf;
     if (out_i <= skip + spk_rate / 10) return -1.f;
     double det = ss * cc - sc * sc;
     double A = (xs * cc - xc * sc) / det, B = (xc * ss - xs * sc) / det;

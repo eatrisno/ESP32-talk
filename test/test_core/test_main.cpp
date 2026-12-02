@@ -3,11 +3,14 @@
 // speaker rate) and measure the output against a known test tone.
 #include <unity.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
 #include "adpcm.hpp"
+#include "airtime.hpp"
 #include "button.hpp"
 #include "dsp.hpp"
 #include "format.hpp"
@@ -1523,6 +1526,45 @@ void test_opus_serialization_and_jitter_buffer() {
     TEST_ASSERT_EQUAL_INT16(100 + 48 + 0xA0, out[0]);
 }
 
+void test_airtime_model_and_config_payload() {
+    // ADPCM frame at LR 250k: (16 hdr + 166 plain + 4 tag + 43 air overhead) B * 32 us + 192 us preamble.
+    TEST_ASSERT_EQUAL_UINT32(7520, airtime_us(kAudioHdr + kAdpcmBytes, 250));
+    TEST_ASSERT_EQUAL_UINT32(3856, airtime_us(kAudioHdr + kAdpcmBytes, 500));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.188f, airtime_duty(kAudioHdr + kAdpcmBytes, 250));
+    // Opus (~24 B) must cost well under half the ADPCM airtime: that is why Auto prefers it on weak links.
+    TEST_ASSERT_TRUE(airtime_us(kOpusHdr + 24, 250) * 2 < airtime_us(kAudioHdr + kAdpcmBytes, 250));
+    TEST_ASSERT_EQUAL(14, sizeof(ConfigPayload));
+}
+
+void test_silent_tail_makes_end_of_over_concealment_silent() {
+    // Sender: 10 loud frames, then 2 silent tail frames (what mic_task now sends on TX end).
+    JitterBuffer jb;
+    AdpcmState enc;
+    int16_t pcm[kFrameSamples];
+    uint16_t fno = 0;
+    for (int f = 0; f < 12; f++) {
+        for (size_t i = 0; i < kFrameSamples; i++)
+            pcm[i] = f < 10 ? static_cast<int16_t>(12000.f * sinf(2.f * static_cast<float>(M_PI) * 300.f * (f * kFrameSamples + i) / 8000.f)) : 0;
+        uint8_t bytes[kAdpcmBytes];
+        AudioPayload a;
+        a.voice_id = 1;
+        a.frame_no = fno++;
+        a.adpcm_pred = enc.predictor;
+        a.adpcm_index = static_cast<uint8_t>(enc.index);
+        a.data_len = adpcm_encode(pcm, kFrameSamples, bytes, enc);
+        a.data = bytes;
+        jb.put(a);
+    }
+    int16_t out[kFrameSamples];
+    for (int f = 0; f < 12; f++) TEST_ASSERT_TRUE(jb.pop(out));
+    // Stream has ended: the next pop conceals by repeating the last frame. It must be near silence,
+    // not a replay of speech.
+    TEST_ASSERT_TRUE(jb.pop(out));
+    int peak = 0;
+    for (size_t i = 0; i < kFrameSamples; i++) peak = std::max(peak, std::abs(static_cast<int>(out[i])));
+    TEST_ASSERT_LESS_THAN(200, peak);
+}
+
 }  // namespace
 
 void setUp() {}
@@ -1596,5 +1638,7 @@ int main() {
     RUN_TEST(test_peer_table_pinned_survives_eviction_and_prune);
     RUN_TEST(test_peer_table_seed_pinned_and_whitelist);
     RUN_TEST(test_opus_serialization_and_jitter_buffer);
+    RUN_TEST(test_airtime_model_and_config_payload);
+    RUN_TEST(test_silent_tail_makes_end_of_over_concealment_silent);
     return UNITY_END();
 }

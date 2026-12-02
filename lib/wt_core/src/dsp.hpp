@@ -50,6 +50,7 @@ public:
 private:
     static constexpr size_t kChunk = 256;
     uint32_t in_ = kVoiceRate, out_ = kVoiceRate;
+    float inv_out_ = 1.0f / kVoiceRate;
     uint64_t pos_ = 0;   // next output position in input samples * out_; 0 = prev_
     float prev_ = 0;     // last (filtered) input sample of the previous block
     float buf_[kChunk + 1];

@@ -1,0 +1,64 @@
+# Architecture Overview
+
+ESP32-S3 mesh walkie-talkie using ESP-IDF + FreeRTOS, USB Audio Class (UAC) + HID headset, and AES-128-CCM authenticated ESP-NOW.
+
+## Directory & Module Map
+
+### Pure Portable Core (`lib/wt_core/src/`)
+Host-testable C++17 (no ESP-IDF or FreeRTOS dependencies):
+- `adpcm.hpp/.cpp` — IMA ADPCM 32 kbps codec (160 B / 40 ms frame)
+- `dsp.hpp/.cpp` — `Resampler` (with precomputed `inv_out_`), `Biquad`, `LowPass8`, `DcBlocker`, `Agc`, `soft_limit`, `ToneQueue`
+- `jitter.hpp/.cpp` — Per-talker `JitterBuffer` (40–160 ms adaptive depth, deferred decode, PLC)
+- `voice_gate.hpp/.cpp` — Adaptive noise-floor `VoiceGate` + `pipeline_selftest`
+- `protocol.hpp/.cpp` — Wire packet headers, CCM nonce/AAD, `ReplayWindow`, payload serializers
+- `mesh.hpp/.cpp` — `PeerTable` (LRU + pinned paired peers) & `RelayQueue`
+- `format.hpp/.cpp` — USB audio format selection & PCM-to-mono/mono-to-PCM converters
+- `button.hpp/.cpp`, `hid_buttons.hpp/.cpp` — Debounced GPIO button & USB HID report parser
+- `range_test.hpp` — Range test statistics & link margin helpers
+
+### Firmware Application (`src/`)
+- `main.cpp` (~95 lines) — Composition root: `app_main()` initialization + 10 ms `tick(now)` loop
+- `config.hpp` — Hardware pins, radio defaults (Ch 13, 20 dBm, LR 250k), network key
+- `audio.hpp/.cpp` — `mic_task` & `spk_task` (Core 1), ADPCM/Opus encoding/decoding, mixer
+- `radio.hpp/.cpp` — ESP-NOW transport, AES-128-CCM seal/open, broadcast audio, selective flood relay
+- `usb_headset.hpp/.cpp` — USB Host UAC audio streams + HID headset buttons
+- `net_ctrl.hpp/.cpp` — PTT/VOX state, adaptive PHY rate, adaptive beacons, `on_rx()` packet router
+- `input.hpp/.cpp` — Physical GPIO + USB HID button dispatch + GPIO 4 momentary PTT
+- `board_io.hpp/.cpp` — NVS persistence (deferred 2 s commit), node name, ADC voltage, temp sensor, LED
+- `pairing.hpp/.cpp` — 2–5 node static group pairing & Zero-Scan whitelist
+- `range_walk.hpp/.cpp` — 1 Hz Walk Mode acoustic probe + interactive `range` test
+- `distress.hpp/.cpp` — Emergency SOS beacon & alert chimes
+- `voicemail.hpp/.cpp` — 10 s voice note recording, outbox auto-flush, 3-slot inbox playback
+- `menu.hpp/.cpp` — Voice-prompted settings menu (BOOT button)
+- `console.hpp/.cpp` — UART interactive CLI (`s`, `telem`, `sig`, `selftest`, `rate`, `codec`, etc.)
+- `led.hpp/.cpp`, `voice_prompts.hpp/.cpp` — WS2812 status LED & embedded 8 kHz voice prompts
+
+## FreeRTOS Tasks, Cores & Stack Sizes
+
+| Task | Core | Priority | Stack (B) | Role |
+| :--- | :--- | :--- | :--- | :--- |
+| `mic` | 1 | 8 | 32768 | USB mic read, resample, HPF/DC/AGC, ADPCM/Opus encode |
+| `spk` | 1 | 9 | 24576 | Jitter buffer pop/decode, mix, tones/prompts, resample, USB spk write |
+| `radio` | 0 | 7 | 12288 | ESP-NOW RX decrypt/dispatch, TX encrypt/broadcast, flood relay |
+| `usb_lib` | 0 | 10 | 4096 | `usb_host_lib_handle_events` |
+| `uac_host` | 0 | 9 | 4096 | UAC isochronous USB transfers |
+| `usb_ev` | 0 | 6 | 6144 | UAC/HID open, close, error recovery |
+| `hid_host` | 0 | 5 | 4096 | USB HID interrupt reports |
+| `console` | 0 | 3 | 8192 | UART CLI input & status printing |
+| `vm_send` / `vm_play` | any | 4 | 4096 | Transient voicemail TX / inbox playback workers |
+
+## Mutex Lock Ordering (Never Reverse)
+1. `audio.cpp`: `s_mtx` → `s_opus_mtx` (never acquire `s_mtx` while holding `s_opus_mtx`).
+2. `radio.cpp`: `s_peers_mtx` is a leaf lock (never call `audio::` or `net_ctrl` locks inside `peers_lock()`).
+3. `board_io.cpp` / `net_ctrl.cpp`: leaf locks (`s_mtx`) around NVS/name/ping state only.
+
+## Build & Test
+- **Host unit tests (no hardware needed)**:
+  ```bash
+  pio test -e native
+  ```
+- **ESP32-S3 firmware build**:
+  ```bash
+  pio run -e esp32s3
+  ```
+  *(Note: ESP-IDF CMake rejects spaces in the workspace path; if your path contains spaces, build through a space-free symlink.)*

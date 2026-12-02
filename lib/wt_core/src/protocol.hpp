@@ -53,9 +53,22 @@ enum MsgType : uint8_t {
     MSG_PAIR_ACK        = 15,
     MSG_AUDIO_FEC   = 16,  // XOR parity of 2 consecutive audio frames
     MSG_AUDIO_OPUS  = 17,  // Opus-encoded audio frame (Mode 2)
+    MSG_CONFIG      = 18,  // group-wide settings (codec, PHY rate) set from any node
 };
 
 #pragma pack(push, 1)
+// Shared group settings. `stamp` is a version counter: the highest stamp wins, so the most
+// recent change made on any node is the one every node converges to.
+struct ConfigPayload {
+    uint32_t sender;
+    uint32_t stamp;
+    uint8_t  codec;      // 1 = ADPCM, 2 = Opus
+    uint8_t  rate;       // radio::RateMode value
+    uint8_t  adaptive;   // 1 = adaptive PHY rate
+    uint16_t opus_bps;   // Opus target bitrate (bit/s)
+    uint8_t  opus_cx;    // Opus complexity 0..10
+};
+
 struct PairPayload {
     uint32_t sender;
     uint8_t  mac[6];

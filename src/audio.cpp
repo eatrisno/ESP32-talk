@@ -54,6 +54,8 @@ std::atomic<bool> s_recording_vm{false};
 VoicemailRecordCb s_vm_cb = nullptr;
 std::atomic<uint8_t> s_volume{70};
 std::atomic<uint8_t> s_codec_mode{CODEC_ADPCM};
+std::atomic<uint16_t> s_opus_bps{kOpusDefaultBps};
+std::atomic<uint8_t> s_opus_cx{0};
 std::atomic<float> s_cached_gain{0.49f};  // precomputed gain for default volume 70
 Stats s_stats;
 
@@ -86,6 +88,8 @@ void mic_task(void*) {
     uint8_t voice_id = static_cast<uint8_t>(esp_random());
     uint16_t frame_no = 0;
     bool was_sending = false;
+    constexpr int kTailFrames = 2;    // silent frames sent after TX ends (80 ms)
+    int tail_frames_left = 0;
     bool was_ptt_active = false;      // task-local: resets on task restart (B4)
     int ptt_lead_mute_frames = 0;     // task-local: resets on task restart (B4)
     for (;;) {
@@ -109,7 +113,7 @@ void mic_task(void*) {
             pick = wt::StereoPick();
             gate = wt::VoiceGate();
             dc = wt::DcBlocker();
-            hp.highpass(wt::kVoiceRate, 300.f);  // strip wind/engine rumble below speech band
+            hp.highpass(wt::kVoiceRate, 110.f);  // strip wind/engine rumble without cutting speech fundamentals
         }
         // About 10 ms per read, whole frames only.
         size_t want = f.frame_bytes() * (f.rate / 100);
@@ -147,8 +151,17 @@ void mic_task(void*) {
             // Gate first, on the frame before gain, so a gain change never opens or closes it.
             bool voice = gate.update(frame, wt::kFrameSamples);  // learns the noise floor even when muted
             agc.process(frame, wt::kFrameSamples, gate.speech_now());
-            if (!active) continue;
-            if (ptt && ptt_lead_mute_frames > 0) {
+            bool flushing = false;
+            if (!active) {
+                // TX just ended: instead of cutting the stream mid-signal (the receiver would
+                // then conceal by replaying the last 40 ms of speech, heard as a buzz at the
+                // end of every over), send a few silent frames so the decoder settles to zero.
+                if (!was_sending || tail_frames_left <= 0) continue;
+                flushing = true;
+                tail_frames_left--;
+                memset(frame, 0, sizeof frame);
+            }
+            if (!flushing && ptt && ptt_lead_mute_frames > 0) {
                 ptt_lead_mute_frames--;
                 continue;
             }
@@ -164,20 +177,23 @@ void mic_task(void*) {
                 if (s_vm_cb) s_vm_cb(a);
                 continue;
             }
-            bool should_gate = !cfg::kContinuousStream;
-            if (should_gate && (!voice || s_prompts.busy()) && !s_loopback) {
+            // In PTT mode, stream continuously while PTT is active so syllables are never clipped;
+            // in VOX mode, gate silence to save airtime and battery.
+            bool should_gate = !cfg::kContinuousStream && !ptt;
+            if (!flushing && should_gate && (!voice || s_prompts.busy()) && !s_loopback) {
                 s_stats.frames_gated++;
                 if (was_sending) {
                     was_sending = false;
                     s_sending = false;
-                    voice_id++;              // next burst starts a new over at the receiver
-                    enc = wt::AdpcmState();
+                    // Keep voice_id and enc intact across brief VOX pauses so the receiver's
+                    // jitter buffer doesn't wipe and re-prebuffer 80 ms on every word.
                     fec_have = false;
                 }
                 continue;
             }
             was_sending = true;
             s_sending = true;
+            if (!flushing) tail_frames_left = kTailFrames;
             uint8_t mode = s_codec_mode.load(std::memory_order_relaxed);
             if (mode == CODEC_OPUS && !s_loopback) {
                 static OpusEncoder* s_opus_enc = nullptr;
@@ -194,9 +210,19 @@ void mic_task(void*) {
                 }
                 if (s_opus_enc) {
                     uint8_t obuf[wt::kAdpcmBytes];
+                    static uint16_t applied_bps = kOpusDefaultBps;
+                    static uint8_t applied_cx = 0;
                     if (s_opus_mtx) xSemaphoreTake(s_opus_mtx, portMAX_DELAY);
+                    uint16_t want_bps = s_opus_bps.load(std::memory_order_relaxed);
+                    uint8_t want_cx = s_opus_cx.load(std::memory_order_relaxed);
+                    if (want_bps != applied_bps) { opus_encoder_ctl(s_opus_enc, OPUS_SET_BITRATE(want_bps)); applied_bps = want_bps; }
+                    if (want_cx != applied_cx) { opus_encoder_ctl(s_opus_enc, OPUS_SET_COMPLEXITY(want_cx)); applied_cx = want_cx; }
                     int olen = opus_encode(s_opus_enc, frame, wt::kFrameSamples, obuf, sizeof(obuf));
                     if (s_opus_mtx) xSemaphoreGive(s_opus_mtx);
+                    if (olen > 0) {
+                        s_stats.opus_last_bytes = static_cast<uint16_t>(olen);
+                        s_stats.opus_avg_bytes += (static_cast<float>(olen) - s_stats.opus_avg_bytes) * 0.05f;
+                    }
                     if (olen > 0 && olen <= static_cast<int>(wt::kAdpcmBytes)) {
                         wt::OpusPayload op;
                         op.voice_id = voice_id;
@@ -260,15 +286,20 @@ void mic_task(void*) {
                 fec_have = false;
             }
         }
-        if (!active && was_sending) {
+        if (!active && was_sending && tail_frames_left <= 0) {
             was_sending = false;
             s_sending = false;
+            tail_frames_left = 0;
             voice_id++;
             enc = wt::AdpcmState();
             fec_have = false;
         }
         s_stats.agc_gain = agc.gain();
         s_stats.noise_floor = gate.noise_floor();
+        if (m > 0 && fill == 0) {
+            // Yield 1 ms after a full 40 ms frame so IDLE1 on Core 1 resets the Task Watchdog.
+            vTaskDelay(1);
+        }
     }
 }
 
@@ -307,10 +338,11 @@ void spk_task(void*) {
                 s_stats.lost += t.jb.lost();
                 s_stats.late += t.jb.late();
                 t.jb.reset();
-                t.jb.set_opus_decoder(nullptr, nullptr);
+                // Keep t.opus_dec allocated to avoid internal SRAM fragmentation; just reset its state.
                 if (t.opus_dec) {
-                    opus_decoder_destroy(t.opus_dec);
-                    t.opus_dec = nullptr;
+                    if (s_opus_mtx) xSemaphoreTake(s_opus_mtx, portMAX_DELAY);
+                    opus_decoder_ctl(t.opus_dec, OPUS_RESET_STATE);
+                    if (s_opus_mtx) xSemaphoreGive(s_opus_mtx);
                 }
                 t.used = false;  // not `t = Talker()`: that builds an 11 KB temporary on this stack
             }
@@ -338,9 +370,13 @@ void spk_task(void*) {
         // from the ESP32) paces playback and latency stays bounded. ponytail: no feedback
         // endpoint support in the driver, so an asynchronous headset whose DAC clock differs
         // from USB timing will slip a sample now and then (a faint click every few minutes).
+        int64_t t0 = esp_timer_get_time();
         if (!usb_headset::spk_write(raw, bytes, 80)) {
             s_stats.spk_underrun++;
             vTaskDelay(pdMS_TO_TICKS(10));
+        } else if (esp_timer_get_time() - t0 < 2000) {
+            // Buffer wasn't full so spk_write didn't block: yield 1 ms to keep IDLE1 fed.
+            vTaskDelay(1);
         }
     }
 }
@@ -351,14 +387,24 @@ void start() {
     s_mtx = xSemaphoreCreateMutex();
     s_opus_mtx = xSemaphoreCreateMutex();
     // Core 1: audio only. Radio and USB host run on core 0.
+    // Opus encode/decode requires ~20+ KB stack headroom even with pseudostack.
     xTaskCreatePinnedToCore(mic_task, "mic", 32768, nullptr, 8, nullptr, 1);
-    xTaskCreatePinnedToCore(spk_task, "spk", 32768, nullptr, 9, nullptr, 1);
+    xTaskCreatePinnedToCore(spk_task, "spk", 24576, nullptr, 9, nullptr, 1);
 }
 
 void set_codec_mode(uint8_t mode) {
     s_codec_mode.store(mode == CODEC_OPUS ? CODEC_OPUS : CODEC_ADPCM, std::memory_order_relaxed);
 }
 uint8_t codec_mode() { return s_codec_mode.load(std::memory_order_relaxed); }
+void set_opus_params(uint16_t bps, uint8_t complexity) {
+    if (bps < kOpusMinBps) bps = kOpusMinBps;
+    if (bps > kOpusMaxBps) bps = kOpusMaxBps;
+    if (complexity > 10) complexity = 10;
+    s_opus_bps.store(bps, std::memory_order_relaxed);
+    s_opus_cx.store(complexity, std::memory_order_relaxed);
+}
+uint16_t opus_bps() { return s_opus_bps.load(std::memory_order_relaxed); }
+uint8_t opus_complexity() { return s_opus_cx.load(std::memory_order_relaxed); }
 
 void set_talking(bool on) { s_talking.store(on, std::memory_order_relaxed); }
 bool talking() { return s_talking.load(std::memory_order_relaxed); }
@@ -504,10 +550,10 @@ void clear_talker(uint32_t sender) {
     for (auto& x : s_talkers) {
         if (x.used && x.sender == sender) {
             x.jb.reset();
-            x.jb.set_opus_decoder(nullptr, nullptr);
             if (x.opus_dec) {
-                opus_decoder_destroy(x.opus_dec);
-                x.opus_dec = nullptr;
+                if (s_opus_mtx) xSemaphoreTake(s_opus_mtx, portMAX_DELAY);
+                opus_decoder_ctl(x.opus_dec, OPUS_RESET_STATE);
+                if (s_opus_mtx) xSemaphoreGive(s_opus_mtx);
             }
             x.used = false;
         }

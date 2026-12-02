@@ -204,11 +204,12 @@ bool transmit(const uint8_t* frame, size_t len, bool force_broadcast = false) {
 
     wt::Header h;
     bool has_hdr = wt::read_header(frame, len, h);
-    bool is_audio = has_hdr && (h.type == wt::MSG_AUDIO || h.type == wt::MSG_AUDIO_OPUS);
+    bool is_audio = has_hdr && (h.type == wt::MSG_AUDIO || h.type == wt::MSG_AUDIO_OPUS || h.type == wt::MSG_AUDIO_FEC);
     bool is_bcast_type = has_hdr &&
         (h.type == wt::MSG_BEACON || h.type == wt::MSG_DISTRESS || h.type == wt::MSG_PAIR_BEACON);
-    // Group audio (2+ direct peers) uses broadcast so 1 frame serves all peers without 2*N unicast retries.
-    if (is_bcast_type || (is_audio && n_direct > 1)) force_broadcast = true;
+    // Real-time audio always uses broadcast (zero hardware retries/ACK stalls) so a missed
+    // packet never triggers 7-15x 250kbps retries and backs up the TX queue.
+    if (is_bcast_type || is_audio) force_broadcast = true;
 
     bool allow_retry = !is_audio;
     if (n_direct == 1 && !force_broadcast) {
@@ -303,8 +304,9 @@ void task(void*) {
     for (;;) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2));
         while (xQueueReceive(s_rxq, &r, 0) == pdTRUE) handle_raw(r);
-        while (xQueueReceive(s_txq, &t, 0) == pdTRUE) {
-            while (xQueueReceive(s_rxq, &r, 0) == pdTRUE) handle_raw(r);
+        int tx_batch = 0;
+        while (tx_batch < 2 && xQueueReceive(s_txq, &t, 0) == pdTRUE) {
+            tx_batch++;
             wt::Header h;
             h.type = t.type;
             h.ttl = wt::kDefaultTtl;
@@ -320,9 +322,6 @@ void task(void*) {
                 } else {
                     bool force_bcast = (t.type == wt::MSG_BEACON || t.type == wt::MSG_DISTRESS);
                     bool ok = transmit(frame, n, force_bcast);
-                    // Adaptive 2x Audio Redundancy:
-                    // - Legacy Mode 1 (ADPCM) when FEC is disabled and kDuplicateAudioFrames is set.
-                    // - Mode 2 (Opus) when kUseFEC is active (Opus uses no separate XOR FEC packet).
                     bool allow_dup = (t.type == wt::MSG_AUDIO && cfg::kDuplicateAudioFrames && !cfg::kUseFEC) ||
                                      (t.type == wt::MSG_AUDIO_OPUS && cfg::kUseFEC);
                     if (allow_dup && ok && uxQueueMessagesWaiting(s_txq) <= 1) {
@@ -330,9 +329,7 @@ void task(void*) {
                         bool need_dup = s_peers.has_weak_or_remote_peer(now_ms(), -78);
                         xSemaphoreGive(s_peers_mtx);
                         if (need_dup) {
-                            vTaskDelay(pdMS_TO_TICKS(1));
-                            while (xQueueReceive(s_rxq, &r, 0) == pdTRUE) handle_raw(r);
-                            transmit(frame, n, false);
+                            transmit(frame, n, true);
                         }
                     }
                 }
@@ -342,6 +339,9 @@ void task(void*) {
         size_t n;
         while ((n = s_relay.pop_due(now, frame)) > 0) {
             if (transmit(frame, n, true)) s_stats.relayed++;
+        }
+        if (uxQueueMessagesWaiting(s_txq) > 0 || uxQueueMessagesWaiting(s_rxq) > 0) {
+            xTaskNotifyGive(s_task);
         }
     }
 }
@@ -391,7 +391,7 @@ bool start(uint8_t ch, uint32_t session, RxHandler on_rx) {
     s_txq = xQueueCreate(8, sizeof(Tx));
     s_peers_mtx = xSemaphoreCreateMutex();
     // The task must exist before on_recv can be called: it notifies s_task.
-    xTaskCreatePinnedToCore(task, "radio", 6144, nullptr, 7, &s_task, 0);
+    xTaskCreatePinnedToCore(task, "radio", 12288, nullptr, 7, &s_task, 0);
 
     wifi_init_config_t wc = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&wc));
