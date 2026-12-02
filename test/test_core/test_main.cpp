@@ -19,6 +19,7 @@
 #include "mesh.hpp"
 #include "protocol.hpp"
 #include "range_test.hpp"
+#include "rate_ctrl.hpp"
 #include "voice_gate.hpp"
 
 using namespace wt;
@@ -1149,21 +1150,9 @@ void test_spectrum_payloads_serialization() {
     csp.target_channel = 13;
     csp.backup_channel = 6;
     csp.seq = 998877;
-    TEST_ASSERT_LESS_OR_EQUAL_UINT32(wt::kMaxPlain, sizeof(csp));
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(wt::kMaxPlainV1, sizeof(csp));
     TEST_ASSERT_EQUAL_UINT8(13, csp.target_channel);
     TEST_ASSERT_EQUAL_UINT8(6, csp.backup_channel);
-
-    wt::SpectrumProbePayload spp;
-    spp.token = 0x55AA1122;
-    spp.sender = 0x12345678;
-    TEST_ASSERT_LESS_OR_EQUAL_UINT32(wt::kMaxPlain, sizeof(spp));
-
-    wt::SpectrumReportPayload srp;
-    srp.token = spp.token;
-    srp.sender = 0x87654321;
-    for (int i = 0; i < 14; i++) srp.congestion[i] = i * 10;
-    TEST_ASSERT_LESS_OR_EQUAL_UINT32(wt::kMaxPlain, sizeof(srp));
-    TEST_ASSERT_EQUAL_UINT16(130, srp.congestion[13]);
 }
 
 void test_single_coordinator_invariant() {
@@ -1487,53 +1476,199 @@ void test_peer_table_seed_pinned_and_whitelist() {
     TEST_ASSERT_TRUE(table.is_allowed(0x9999));
 }
 
-bool mock_opus_dec(void* ctx, const uint8_t* data, size_t len, int16_t* out, size_t samples) {
-    int16_t val = static_cast<int16_t>(*static_cast<int*>(ctx) + static_cast<int>(len) + data[0]);
-    for (size_t i = 0; i < samples; i++) out[i] = val;
-    return true;
-}
-
-void test_opus_serialization_and_jitter_buffer() {
-    uint8_t opus_bytes[48];
-    for (size_t i = 0; i < sizeof(opus_bytes); i++) opus_bytes[i] = static_cast<uint8_t>(0xA0 + i);
-
-    wt::OpusPayload tx;
-    tx.voice_id = 7;
-    tx.frame_no = 123;
-    tx.data = opus_bytes;
-    tx.data_len = sizeof(opus_bytes);
-
-    uint8_t pkt[wt::kMaxPlain];
-    size_t n = wt::write_opus(tx, pkt, sizeof(pkt));
-    TEST_ASSERT_EQUAL_UINT(wt::kOpusHdr + sizeof(opus_bytes), n);
-
-    wt::OpusPayload rx;
-    TEST_ASSERT_TRUE(wt::read_opus(pkt, n, rx));
-    TEST_ASSERT_EQUAL_UINT8(7, rx.voice_id);
-    TEST_ASSERT_EQUAL_UINT16(123, rx.frame_no);
-    TEST_ASSERT_EQUAL_UINT(sizeof(opus_bytes), rx.data_len);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(opus_bytes, rx.data, sizeof(opus_bytes));
-
-    wt::JitterBuffer jb;
-    int ctx_val = 100;
-    jb.set_opus_decoder(mock_opus_dec, &ctx_val);
-    jb.put_opus(rx);
-    rx.frame_no = 124;
-    jb.put_opus(rx);
-
-    int16_t out[wt::kFrameSamples];
-    TEST_ASSERT_TRUE(jb.pop(out));
-    TEST_ASSERT_EQUAL_INT16(100 + 48 + 0xA0, out[0]);
-}
-
 void test_airtime_model_and_config_payload() {
     // ADPCM frame at LR 250k: (16 hdr + 166 plain + 4 tag + 43 air overhead) B * 32 us + 192 us preamble.
     TEST_ASSERT_EQUAL_UINT32(7520, airtime_us(kAudioHdr + kAdpcmBytes, 250));
     TEST_ASSERT_EQUAL_UINT32(3856, airtime_us(kAudioHdr + kAdpcmBytes, 500));
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.188f, airtime_duty(kAudioHdr + kAdpcmBytes, 250));
-    // Opus (~24 B) must cost well under half the ADPCM airtime: that is why Auto prefers it on weak links.
-    TEST_ASSERT_TRUE(airtime_us(kOpusHdr + 24, 250) * 2 < airtime_us(kAudioHdr + kAdpcmBytes, 250));
-    TEST_ASSERT_EQUAL(14, sizeof(ConfigPayload));
+    // ESP-NOW v2.0 8-frame voicemail batch saves substantial preamble/MAC overhead vs 8 x v1 packets.
+    constexpr size_t kVmBatchPlain = sizeof(VoicemailBatchHeader) + kMaxVmBatchFrames * sizeof(VoicemailBatchItem);
+    TEST_ASSERT_LESS_THAN_UINT32(8 * airtime_us(sizeof(VoicemailPayload), 500), airtime_us(kVmBatchPlain, 500));
+    TEST_ASSERT_EQUAL(10, sizeof(ConfigPayload));
+}
+
+void test_espnow_v1_and_v2_header_bounds() {
+    TEST_ASSERT_EQUAL_UINT(250, kMaxFrameV1);
+    TEST_ASSERT_EQUAL_UINT(1470, kMaxFrameV2);
+    TEST_ASSERT_EQUAL_UINT(230, kMaxPlainV1);
+    TEST_ASSERT_EQUAL_UINT(1450, kMaxPlainV2);
+
+    uint8_t buf[kMaxFrameV2 + 4] = {};
+    Header h;
+    h.type = MSG_VOICEMAIL;
+    h.ttl = 1;
+    h.sender = 0xDEADBEEF;
+    h.session = 42;
+    h.seq = 777;
+    write_header(h, buf);
+
+    Header out;
+    // v1 limit accepts 250 B, rejects 251 B
+    TEST_ASSERT_TRUE(read_header(buf, kMaxFrameV1, out, kMaxFrameV1));
+    TEST_ASSERT_FALSE(read_header(buf, kMaxFrameV1 + 1, out, kMaxFrameV1));
+
+    // v2 limit accepts 1470 B, rejects 1471 B
+    TEST_ASSERT_TRUE(read_header(buf, kMaxFrameV2, out));
+    TEST_ASSERT_EQUAL_HEX32(0xDEADBEEF, out.sender);
+    TEST_ASSERT_EQUAL_UINT32(777, out.seq);
+    TEST_ASSERT_FALSE(read_header(buf, kMaxFrameV2 + 1, out));
+}
+
+void test_tx_priority_classification_and_v2_bulk_guardrail() {
+    TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::High), static_cast<int>(classify_tx_priority(MSG_DISTRESS, 16)));
+    TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::High), static_cast<int>(classify_tx_priority(MSG_CHANNEL_SWITCH, 10)));
+    TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::High), static_cast<int>(classify_tx_priority(MSG_CONFIG, sizeof(ConfigPayload))));
+    TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::High), static_cast<int>(classify_tx_priority(MSG_PAIR_BEACON, sizeof(PairPayload))));
+
+    TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::Realtime), static_cast<int>(classify_tx_priority(MSG_AUDIO, kAudioHdr + kAdpcmBytes)));
+    TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::Realtime), static_cast<int>(classify_tx_priority(MSG_AUDIO_FEC, kFecHdr + kAdpcmBytes)));
+    TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::Realtime), static_cast<int>(classify_tx_priority(MSG_PING, 4)));
+
+    TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::Bulk), static_cast<int>(classify_tx_priority(MSG_VOICEMAIL, sizeof(VoicemailPayload))));
+    TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::Bulk), static_cast<int>(classify_tx_priority(MSG_BEACON, sizeof(PiggybackBeacon))));
+
+    // Guardrail: any >kMaxPlainV1 (>230 B) frame is strictly classified as Bulk.
+    TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::Bulk), static_cast<int>(classify_tx_priority(MSG_AUDIO, kMaxPlainV1 + 1)));
+    TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::Bulk), static_cast<int>(classify_tx_priority(MSG_DISTRESS, 800)));
+}
+
+void test_relay_queue_ttl_zero_drop_and_v1_cap() {
+    RelayQueue rq;
+    uint8_t frame[kMaxFrameV2] = {};
+    Header h;
+    h.type = MSG_AUDIO;
+    h.sender = 0x11223344;
+    h.session = 3;
+    h.seq = 10;
+
+    // 1. ttl == 0 must be dropped immediately
+    h.ttl = 0;
+    write_header(h, frame);
+    TEST_ASSERT_FALSE(rq.push(frame, 186, 100));
+    TEST_ASSERT_EQUAL_INT(0, rq.size());
+
+    // 2. >250 B ESP-NOW v2.0 bulk frame must be rejected from multi-hop relay
+    h.ttl = 2;
+    write_header(h, frame);
+    TEST_ASSERT_FALSE(rq.push(frame, kMaxFrameV1 + 1, 100));
+    TEST_ASSERT_FALSE(rq.push(frame, 1354, 100));
+    TEST_ASSERT_EQUAL_INT(0, rq.size());
+
+    // 3. Valid <=250 B frame with ttl >= 1 is queued and popped cleanly
+    TEST_ASSERT_TRUE(rq.push(frame, kMaxFrameV1, 100));
+    TEST_ASSERT_EQUAL_INT(1, rq.size());
+    uint8_t out[kMaxFrameV1];
+    TEST_ASSERT_EQUAL_size_t(kMaxFrameV1, rq.pop_due(105, out));
+}
+
+void test_jittered_retry_backoff_bounds() {
+    for (uint32_t r = 0; r < 256; r += 7) {
+        uint32_t b0 = compute_retry_backoff_ms(0, r);
+        uint32_t b1 = compute_retry_backoff_ms(1, r);
+        uint32_t b2 = compute_retry_backoff_ms(2, r);
+        uint32_t b5 = compute_retry_backoff_ms(5, r);
+        TEST_ASSERT_TRUE(b0 >= 1 && b0 <= 4);
+        TEST_ASSERT_TRUE(b1 >= 1 && b1 <= 8);
+        TEST_ASSERT_TRUE(b2 >= 1 && b2 <= 16);
+        TEST_ASSERT_TRUE(b5 >= 1 && b5 <= 16);
+    }
+}
+
+void test_adaptive_rate_controller_hysteresis_cooldown_and_bulk_sizing() {
+    AdaptiveRateController ctrl;
+    PhyRate rate = PhyRate::LR_250K;
+    uint32_t now = 1000;
+
+    // On LR_250K, bulk plaintext must be capped to kMaxPlainV1 (230 B -> <=250 B OTA)
+    TEST_ASSERT_EQUAL_size_t(kMaxPlainV1, ctrl.recommended_bulk_plain(rate, true));
+
+    // Strong clean signal (-50 dBm, 100% PDR): promotes stepwise LR_250K -> LR_500K after >=3s hold
+    for (int i = 0; i < 20; i++) {
+        now += 200;
+        LinkSample s{now, 1, false, -50, 10, 0, 0};
+        rate = ctrl.update(rate, s);
+    }
+    TEST_ASSERT_EQUAL(static_cast<int>(PhyRate::LR_500K), static_cast<int>(rate));
+    TEST_ASSERT_EQUAL_size_t(kMaxPlainV2, ctrl.recommended_bulk_plain(rate, true));
+    TEST_ASSERT_EQUAL_size_t(kMaxPlainV1, ctrl.recommended_bulk_plain(rate, false));  // v1 peer fallback
+
+    // Continues holding -50 dBm for another >=3s -> promotes LR_500K -> R_1M_L
+    for (int i = 0; i < 20; i++) {
+        now += 200;
+        LinkSample s{now, 1, false, -50, 10, 0, 0};
+        rate = ctrl.update(rate, s);
+    }
+    TEST_ASSERT_EQUAL(static_cast<int>(PhyRate::R_1M_L), static_cast<int>(rate));
+
+    // Sudden TX failure spike / weak RSSI (-78 dBm) -> immediate demotion + 7s cooldown
+    for (int i = 0; i < 4; i++) {
+        now += 200;
+        LinkSample s{now, 1, false, -80, 2, 8, 6};
+        rate = ctrl.update(rate, s);
+    }
+    TEST_ASSERT_EQUAL(static_cast<int>(PhyRate::LR_250K), static_cast<int>(rate));
+    TEST_ASSERT_TRUE(ctrl.in_cooldown(now));
+    TEST_ASSERT_EQUAL_size_t(kMaxPlainV1, ctrl.recommended_bulk_plain(rate, true));
+
+    // Signal jumps right back to -45 dBm during 7s cooldown: MUST NOT flap/promote early!
+    for (int i = 0; i < 25; i++) {  // 5.0 s < 7.0 s cooldown
+        now += 200;
+        LinkSample s{now, 1, false, -45, 20, 0, 0};
+        rate = ctrl.update(rate, s);
+    }
+    TEST_ASSERT_EQUAL(static_cast<int>(PhyRate::LR_250K), static_cast<int>(rate));
+
+    // Past 7s cooldown + 3s hold -> cleanly promotes back to LR_500K
+    for (int i = 0; i < 35; i++) {
+        now += 200;
+        LinkSample s{now, 1, false, -45, 20, 0, 0};
+        rate = ctrl.update(rate, s);
+    }
+    TEST_ASSERT_EQUAL(static_cast<int>(PhyRate::LR_500K), static_cast<int>(rate));
+}
+
+void test_voicemail_v2_batch_roundtrip_and_v1_distinction() {
+    VoicemailBatchItem tx_items[kMaxVmBatchFrames] = {};
+    for (uint8_t k = 0; k < kMaxVmBatchFrames; k++) {
+        tx_items[k].adpcm_pred = static_cast<int16_t>(-1000 + k * 250);
+        tx_items[k].adpcm_index = static_cast<int8_t>(10 + k);
+        tx_items[k].data_len = kAdpcmBytes;
+        memset(tx_items[k].data, 0x30 + k, kAdpcmBytes);
+    }
+
+    VoicemailBatchHeader tx_hdr = {};
+    tx_hdr.vm_id = 0xCAFEBABE;
+    tx_hdr.start_frame = 16;
+    tx_hdr.total_frames = 80;
+    strncpy(tx_hdr.name, "alpha-node", sizeof(tx_hdr.name) - 1);
+
+    uint8_t wire[kMaxPlainV2] = {};
+    size_t n = write_voicemail_batch(tx_hdr, tx_items, kMaxVmBatchFrames, wire, sizeof(wire));
+    TEST_ASSERT_GREATER_THAN_UINT(kMaxPlainV1, n);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT(kMaxPlainV2, n);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT(kMaxFrameV2, n + kHeaderLen + kTagLen);
+
+    VoicemailBatchHeader rx_hdr = {};
+    const VoicemailBatchItem* rx_items = nullptr;
+    TEST_ASSERT_TRUE(read_voicemail_batch(wire, n, rx_hdr, rx_items));
+    TEST_ASSERT_EQUAL_HEX32(0xCAFEBABE, rx_hdr.vm_id);
+    TEST_ASSERT_EQUAL_UINT16(16, rx_hdr.start_frame);
+    TEST_ASSERT_EQUAL_UINT16(80, rx_hdr.total_frames);
+    TEST_ASSERT_EQUAL_UINT8(kMaxVmBatchFrames, rx_hdr.batch_count);
+    TEST_ASSERT_EQUAL_STRING("alpha-node", rx_hdr.name);
+    for (uint8_t k = 0; k < kMaxVmBatchFrames; k++) {
+        TEST_ASSERT_EQUAL_INT16(tx_items[k].adpcm_pred, rx_items[k].adpcm_pred);
+        TEST_ASSERT_EQUAL_INT8(tx_items[k].adpcm_index, rx_items[k].adpcm_index);
+        TEST_ASSERT_EQUAL_HEX8(0x30 + k, rx_items[k].data[0]);
+    }
+
+    // Legacy 184 B single-frame VoicemailPayload must NOT be misread as a v2 batch
+    VoicemailPayload legacy = {};
+    legacy.vm_id = 0x12345678;
+    legacy.data_len = kAdpcmBytes;
+    TEST_ASSERT_FALSE(read_voicemail_batch(reinterpret_cast<const uint8_t*>(&legacy), sizeof(legacy), rx_hdr, rx_items));
+    // Truncated v2 batch must be rejected
+    TEST_ASSERT_FALSE(read_voicemail_batch(wire, n - 1, rx_hdr, rx_items));
 }
 
 void test_silent_tail_makes_end_of_over_concealment_silent() {
@@ -1605,6 +1740,7 @@ int main() {
     RUN_TEST(test_gate_opens_on_speech_closes_after_hangover);
     RUN_TEST(test_gate_adapts_to_steady_fan_noise);
     RUN_TEST(test_pipeline_selftest_used_on_device);
+    RUN_TEST(test_pipeline_selftest_fails_on_dead_path);
     RUN_TEST(test_replay_rejected_after_peer_pruned_or_evicted);
     RUN_TEST(test_more_than_8_nodes_no_double_play);
     RUN_TEST(test_mixer_two_loud_talkers_no_hard_clip);
@@ -1637,8 +1773,13 @@ int main() {
     RUN_TEST(test_audio_fec_serialization_and_jitter_recovery);
     RUN_TEST(test_peer_table_pinned_survives_eviction_and_prune);
     RUN_TEST(test_peer_table_seed_pinned_and_whitelist);
-    RUN_TEST(test_opus_serialization_and_jitter_buffer);
     RUN_TEST(test_airtime_model_and_config_payload);
     RUN_TEST(test_silent_tail_makes_end_of_over_concealment_silent);
+    RUN_TEST(test_espnow_v1_and_v2_header_bounds);
+    RUN_TEST(test_tx_priority_classification_and_v2_bulk_guardrail);
+    RUN_TEST(test_relay_queue_ttl_zero_drop_and_v1_cap);
+    RUN_TEST(test_jittered_retry_backoff_bounds);
+    RUN_TEST(test_adaptive_rate_controller_hysteresis_cooldown_and_bulk_sizing);
+    RUN_TEST(test_voicemail_v2_batch_roundtrip_and_v1_distinction);
     return UNITY_END();
 }

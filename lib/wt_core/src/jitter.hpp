@@ -8,7 +8,9 @@
 #include "adpcm.hpp"
 #include "protocol.hpp"
 
-#ifndef IRAM_ATTR
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#elif !defined(IRAM_ATTR)
 #define IRAM_ATTR
 #endif
 
@@ -46,8 +48,8 @@ private:
         uint8_t    adpcm[kAdpcmBytes];
         AdpcmState enc_state;  // predictor + step index at frame start
     };
-    bool IRAM_ATTR pop_slot(Slot& s, int16_t* out);
-    void IRAM_ATTR conceal(int16_t* out);
+    bool pop_slot(Slot& s, int16_t* out);
+    void conceal(int16_t* out);
     Slot     slots_[kSlots];
     bool     started_ = false;
     bool     have_any_ = false;

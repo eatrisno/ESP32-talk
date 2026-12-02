@@ -579,7 +579,6 @@ bool start(uint8_t ch, uint32_t session, RxHandler on_rx) {
 
     esp_now_rate_config_t rc;
     fill_rate_config(s_rate_mode, rc);
-    esp_wifi_config_espnow_rate(WIFI_IF_STA, rc.rate);
 
     esp_now_peer_info_t p = {};
     memcpy(p.peer_addr, kBroadcast, 6);
@@ -768,7 +767,6 @@ bool set_rate_mode(RateMode mode) {
         ESP_LOGE(TAG, "failed to set broadcast rate config: %s", esp_err_to_name(err));
         return false;
     }
-    esp_wifi_config_espnow_rate(WIFI_IF_STA, rc.rate);
 
     xSemaphoreTake(s_peers_mtx, portMAX_DELAY);
     for (const wt::Peer* p = s_peers.begin(); p != s_peers.end(); ++p) {
