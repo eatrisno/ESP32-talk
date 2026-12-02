@@ -13,7 +13,7 @@
 //   8    4     session (sender boot counter, random start)
 //   12   4     seq (per session, strictly increasing)
 //   16   n     ciphertext
-//   16+n 8     CCM tag
+//   16+n 4     CCM tag
 //
 // Audio payload (plaintext): voice_id(1) frame_no(2) adpcm_pred(2) adpcm_index(1) data(N)
 #include <cstddef>
@@ -24,16 +24,20 @@ namespace wt {
 constexpr uint8_t kMagic = 'W';
 constexpr uint8_t kProtoVersion = 3;
 constexpr size_t  kHeaderLen = 16;
-constexpr size_t  kTagLen = 4;      // was 8; 2^32 forgery resistance adequate for voice
+constexpr size_t  kTagLen = 4;      // 2^32 forgery resistance adequate for real-time voice
 constexpr size_t  kNonceLen = 12;
-constexpr size_t  kMaxFrame = 250;  // ESP-NOW v1 payload limit
-constexpr size_t  kMaxPlain = kMaxFrame - kHeaderLen - kTagLen;  // 226
+constexpr size_t  kMaxFrameV1 = 250;   // ESP-NOW v1.0 payload limit (all live voice, control & relays)
+constexpr size_t  kMaxFrameV2 = 1470;  // ESP-NOW v2.0 payload limit (ESP_NOW_MAX_DATA_LEN_V2, bulk voicemail)
+constexpr size_t  kMaxFrame   = kMaxFrameV2;
+constexpr size_t  kMaxPlainV1 = kMaxFrameV1 - kHeaderLen - kTagLen;  // 230
+constexpr size_t  kMaxPlainV2 = kMaxFrameV2 - kHeaderLen - kTagLen;  // 1450
+constexpr size_t  kMaxPlain   = kMaxPlainV2;
 
 constexpr uint32_t kFrameMs = 40;                              // voice frame length
 constexpr size_t   kFrameSamples = 8000 * kFrameMs / 1000;     // 320 @ 8 kHz
 constexpr size_t   kAdpcmBytes = kFrameSamples / 2;            // 160
 constexpr size_t   kAudioHdr = 6;
-static_assert(kAudioHdr + kAdpcmBytes <= kMaxPlain, "audio frame does not fit");
+static_assert(kAudioHdr + kAdpcmBytes <= kMaxPlainV1, "real-time audio frame must fit in v1 frame");
 
 enum MsgType : uint8_t {
     MSG_BEACON = 1,   // presence + name, every few seconds
@@ -46,27 +50,20 @@ enum MsgType : uint8_t {
     MSG_RANGE_RESP = 8,
     MSG_DISTRESS   = 9,
     MSG_VOICEMAIL  = 10,
-    MSG_CHANNEL_SWITCH  = 11,
-    MSG_SPECTRUM_PROBE  = 12,
-    MSG_SPECTRUM_REPORT = 13,
-    MSG_PAIR_BEACON     = 14,
-    MSG_PAIR_ACK        = 15,
-    MSG_AUDIO_FEC   = 16,  // XOR parity of 2 consecutive audio frames
-    MSG_AUDIO_OPUS  = 17,  // Opus-encoded audio frame (Mode 2)
-    MSG_CONFIG      = 18,  // group-wide settings (codec, PHY rate) set from any node
+    MSG_CHANNEL_SWITCH = 11,
+    MSG_PAIR_BEACON    = 14,
+    MSG_PAIR_ACK       = 15,
+    MSG_AUDIO_FEC  = 16,  // XOR parity of 2 consecutive audio frames
+    MSG_CONFIG     = 18,  // group-wide PHY rate settings set from any node
 };
 
 #pragma pack(push, 1)
-// Shared group settings. `stamp` is a version counter: the highest stamp wins, so the most
-// recent change made on any node is the one every node converges to.
+// Shared group settings. `stamp` is a version counter: highest stamp wins across the group.
 struct ConfigPayload {
     uint32_t sender;
     uint32_t stamp;
-    uint8_t  codec;      // 1 = ADPCM, 2 = Opus
     uint8_t  rate;       // radio::RateMode value
     uint8_t  adaptive;   // 1 = adaptive PHY rate
-    uint16_t opus_bps;   // Opus target bitrate (bit/s)
-    uint8_t  opus_cx;    // Opus complexity 0..10
 };
 
 struct PairPayload {
@@ -75,25 +72,12 @@ struct PairPayload {
     char     name[16];
     uint8_t  expected_group;
 };
-#pragma pack(pop)
 
-#pragma pack(push, 1)
 struct ChannelSwitchPayload {
     uint32_t sender;
     uint8_t  target_channel;
     uint8_t  backup_channel; // 0 if none, or 1..13
     uint32_t seq;
-};
-
-struct SpectrumProbePayload {
-    uint32_t token;
-    uint32_t sender;
-};
-
-struct SpectrumReportPayload {
-    uint32_t token;
-    uint32_t sender;
-    uint16_t congestion[14]; // congestion scores for channels 1..13
 };
 
 struct DistressPayload {
@@ -124,6 +108,24 @@ struct VoicemailContPayload {
     uint8_t  data[kAdpcmBytes];
 };
 
+// Multi-frame ESP-NOW v2.0 voicemail batch (up to 8 x 40ms ADPCM frames in one <=1,470 B packet).
+constexpr uint8_t kVmBatchMagic = 0xB2;
+constexpr size_t  kMaxVmBatchFrames = 8;
+struct VoicemailBatchItem {
+    int16_t adpcm_pred;
+    int8_t  adpcm_index;
+    uint8_t data_len;
+    uint8_t data[kAdpcmBytes];
+};
+struct VoicemailBatchHeader {
+    uint8_t  magic;        // kVmBatchMagic (distinguishes v2 batch from legacy 184 B VoicemailPayload)
+    uint8_t  batch_count;  // 1 .. kMaxVmBatchFrames
+    uint32_t vm_id;
+    uint16_t start_frame;
+    uint16_t total_frames;
+    char     name[12];
+};
+
 struct PiggybackBeacon {
     uint8_t  flags;          // Bit 0: talking/PTT, Bit 1: SOS, Bit 2: Voicemail inbox
     uint8_t  primary_ch;     // Consensus primary channel
@@ -135,11 +137,14 @@ struct PiggybackBeacon {
     uint16_t voltage_mv;     // Supply/battery voltage in mV (0 = not wired / N/A)
 };
 #pragma pack(pop)
-// VoicemailPayload is currently 184 B; kMaxPlain is 226 B — 42 B headroom.
-// Assert fires when headroom drops below 10 B so we notice before hitting the actual limit.
-static_assert(sizeof(VoicemailPayload) + 10 <= kMaxPlain, "VoicemailPayload within 10 B of frame limit — check payload size");
-static_assert(sizeof(VoicemailContPayload) + 10 <= kMaxPlain, "VoicemailContPayload within 10 B of frame limit — check payload size");
-static_assert(sizeof(PiggybackBeacon) <= kMaxPlain, "PiggybackBeacon exceeds max plain size");
+
+// Single-frame payloads must always fit within ESP-NOW v1.0 (kMaxPlainV1 = 230 B).
+static_assert(sizeof(VoicemailPayload) + 10 <= kMaxPlainV1, "VoicemailPayload within 10 B of v1 frame limit");
+static_assert(sizeof(VoicemailContPayload) + 10 <= kMaxPlainV1, "VoicemailContPayload within 10 B of v1 frame limit");
+static_assert(sizeof(PiggybackBeacon) <= kMaxPlainV1, "PiggybackBeacon exceeds v1 plain size");
+static_assert(sizeof(VoicemailBatchHeader) != sizeof(VoicemailPayload), "batch header size distinct");
+static_assert(sizeof(VoicemailBatchHeader) + kMaxVmBatchFrames * sizeof(VoicemailBatchItem) <= kMaxPlainV2,
+              "Voicemail v2 batch must fit in ESP-NOW v2.0 plaintext");
 
 struct Header {
     uint8_t  type = 0;
@@ -150,11 +155,16 @@ struct Header {
 };
 
 void   write_header(const Header& h, uint8_t* out);
-// Returns false on bad magic/version/length.
-bool   read_header(const uint8_t* in, size_t len, Header& h);
+// Returns false on bad magic/version/length (bounded by max_frame, default kMaxFrameV2).
+bool   read_header(const uint8_t* in, size_t len, Header& h, size_t max_frame = kMaxFrameV2);
 // CCM nonce and associated data for a header.
 void   make_nonce(const Header& h, uint8_t nonce[kNonceLen]);
 void   make_aad(const uint8_t* header, uint8_t aad[kHeaderLen]);
+
+size_t write_voicemail_batch(const VoicemailBatchHeader& hdr, const VoicemailBatchItem* items,
+                             uint8_t count, uint8_t* out, size_t max);
+bool   read_voicemail_batch(const uint8_t* in, size_t len, VoicemailBatchHeader& hdr,
+                            const VoicemailBatchItem*& items);
 
 struct AudioPayload {
     uint8_t  voice_id = 0;
@@ -178,20 +188,10 @@ struct AudioFecPayload {
 };
 
 constexpr size_t kFecHdr = 11;  // voice_id(1) + frame_a(2) + frame_b(2) + pred_a(2) + index_a(1) + pred_b(2) + index_b(1)
-static_assert(kFecHdr + kAdpcmBytes <= kMaxPlain, "FEC payload fits");
+static_assert(kFecHdr + kAdpcmBytes <= kMaxPlainV1, "FEC payload fits in v1 frame");
 
 size_t write_audio_fec(const AudioFecPayload& f, uint8_t* out, size_t max);
 bool   read_audio_fec(const uint8_t* in, size_t len, AudioFecPayload& f);
-
-struct OpusPayload {
-    uint8_t  voice_id = 0;
-    uint16_t frame_no = 0;
-    const uint8_t* data = nullptr;
-    size_t   data_len = 0;
-};
-constexpr size_t kOpusHdr = 3;  // voice_id(1) + frame_no(2)
-size_t write_opus(const OpusPayload& a, uint8_t* out, size_t max);
-bool   read_opus(const uint8_t* in, size_t len, OpusPayload& a);
 
 size_t write_audio(const AudioPayload& a, uint8_t* out, size_t max);
 bool   read_audio(const uint8_t* in, size_t len, AudioPayload& a);

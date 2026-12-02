@@ -1,7 +1,7 @@
 #pragma once
-// Voice engine: mic -> 8 kHz frames -> radio, and radio -> per-talker jitter buffers ->
-// mixer -> speaker. Every node in range is mixed automatically (conference), up to
-// kMaxTalkers at once.
+// Zero-heat voice engine: mic -> 8 kHz IMA ADPCM (40 ms, <=250 B) -> radio,
+// and radio -> per-talker jitter buffers -> mixer -> speaker.
+// Every node in range is mixed automatically (conference), up to kMaxTalkers at once.
 #include <cstddef>
 #include <cstdint>
 
@@ -43,32 +43,17 @@ void prompt(wt::PromptId id);
 void prompt_clear();
 bool prompt_busy();
 
-enum CodecMode : uint8_t {
-    CODEC_ADPCM = 1,  // Mode 1: IMA ADPCM 32 kbps (low CPU, 186 B/pkt)
-    CODEC_OPUS  = 2,  // Mode 2: Opus 12 kbps (compact ~80 B/pkt, best range & wind clarity)
-};
-void set_codec_mode(uint8_t mode);
-uint8_t codec_mode();
-// Opus encoder tuning (sender side). Applied on the next frame. bps 5000..24000, complexity 0..10.
-constexpr uint16_t kOpusMinBps = 5000, kOpusMaxBps = 24000, kOpusDefaultBps = 9600;
-void set_opus_params(uint16_t bps, uint8_t complexity);
-uint16_t opus_bps();
-uint8_t opus_complexity();
-
 // From the radio task.
 void on_audio(uint32_t sender, const wt::AudioPayload& a);
-void on_opus_audio(uint32_t sender, const wt::OpusPayload& a);
 void on_fec(uint32_t sender, const wt::AudioFecPayload& f);
 void clear_talker(uint32_t sender);
 
 struct Stats {
     uint32_t frames_sent, frames_gated, frames_played, lost, late, mic_bytes,
-             spk_underrun, fec_recovered;  // speaker writes that timed out (stream stalled)
+             spk_underrun, fec_recovered;
     float agc_gain, noise_floor;
     int16_t mic_peak;   // largest raw mic sample in the last second (0 = digital silence)
     int talkers;
-    uint16_t opus_last_bytes;   // size of the last Opus frame sent
-    float opus_avg_bytes;       // moving average of Opus frame size (VBR)
 };
 Stats stats();
 

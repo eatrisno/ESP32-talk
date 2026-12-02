@@ -86,10 +86,48 @@ void vm_send_worker(void*) {
         vTaskDelete(nullptr);
         return;
     }
+    static uint8_t s_v2_pkt[wt::kMaxPlainV2];
+    static wt::VoicemailBatchItem s_items[wt::kMaxVmBatchFrames];
+
     uint16_t total = s_storage->total_frames;
-    printf("[Voice Mail] Broadcasting %u frames (%.1fs) to mesh...\n", total, total * 0.04f);
-    for (uint16_t i = 0; i < total; i++) {
-        wt::VoicemailPayload vp;
+    printf("[Voice Mail] Broadcasting %u frames (%.1fs, max bulk %u B) to mesh...\n",
+           total, total * 0.04f, static_cast<unsigned>(radio::max_bulk_plain_bytes()));
+
+    uint16_t i = 0;
+    while (i < total) {
+        size_t max_plain = radio::max_bulk_plain_bytes();
+        constexpr size_t kMinV2BatchPlain = sizeof(wt::VoicemailBatchHeader) + 2 * sizeof(wt::VoicemailBatchItem);
+        if ((total - i) >= 2 && max_plain >= kMinV2BatchPlain) {
+            size_t fit = (max_plain - sizeof(wt::VoicemailBatchHeader)) / sizeof(wt::VoicemailBatchItem);
+            if (fit > wt::kMaxVmBatchFrames) fit = wt::kMaxVmBatchFrames;
+            uint8_t count = static_cast<uint8_t>((total - i) > fit ? fit : (total - i));
+
+            wt::VoicemailBatchHeader vbh = {};
+            vbh.magic = wt::kVmBatchMagic;
+            vbh.batch_count = count;
+            vbh.vm_id = s_storage->vm_id;
+            vbh.start_frame = i;
+            vbh.total_frames = total;
+            memcpy(vbh.name, s_storage->name, sizeof(vbh.name));
+
+            for (uint8_t k = 0; k < count; k++) {
+                const VmFrame& sf = s_storage->frames[i + k];
+                s_items[k] = {};
+                s_items[k].adpcm_pred = sf.adpcm_pred;
+                s_items[k].adpcm_index = sf.adpcm_index;
+                s_items[k].data_len = sf.data_len > wt::kAdpcmBytes ? wt::kAdpcmBytes : sf.data_len;
+                memcpy(s_items[k].data, sf.data, s_items[k].data_len);
+            }
+
+            size_t pkt_len = wt::write_voicemail_batch(vbh, s_items, count, s_v2_pkt, sizeof(s_v2_pkt));
+            if (pkt_len > 0 && radio::send(wt::MSG_VOICEMAIL, s_v2_pkt, pkt_len)) {
+                i = static_cast<uint16_t>(i + count);
+                vTaskDelay(pdMS_TO_TICKS(25));
+                continue;
+            }
+        }
+
+        wt::VoicemailPayload vp = {};
         vp.vm_id = s_storage->vm_id;
         vp.frame_index = i;
         vp.total_frames = total;
@@ -100,6 +138,7 @@ void vm_send_worker(void*) {
         memcpy(vp.data, s_storage->frames[i].data, vp.data_len);
 
         radio::send(wt::MSG_VOICEMAIL, reinterpret_cast<const uint8_t*>(&vp), sizeof(vp));
+        i++;
         vTaskDelay(pdMS_TO_TICKS(15));
     }
     printf("[Voice Mail] Transmission complete.\n");
@@ -180,7 +219,7 @@ void flush_to_mesh() {
     if (s_sending || !s_storage || s_storage->total_frames == 0) return;
     s_sending = true;
     s_outbox_pending = false;
-    if (xTaskCreate(vm_send_worker, "vm_send", 4096, nullptr, 4, nullptr) != pdPASS) {
+    if (xTaskCreate(vm_send_worker, "vm_send", 6144, nullptr, 4, nullptr) != pdPASS) {
         s_sending = false;
     }
 }
@@ -284,22 +323,22 @@ void dismiss_inbox() {
     delete_inbox(s_inbox_idx < s_inbox_count ? s_inbox_idx : 0);
 }
 
-void on_rx_packet(const uint8_t* plain, size_t len) {
-    if (len < sizeof(wt::VoicemailPayload)) return;
-    wt::VoicemailPayload vp;
-    memcpy(&vp, plain, sizeof(vp));
-    vp.name[sizeof(vp.name) - 1] = 0;
+void store_vm_frame(uint32_t vm_id, uint16_t total_frames, const char* raw_name,
+                    uint16_t frame_index, int16_t adpcm_pred, int8_t adpcm_index,
+                    uint8_t data_len, const uint8_t* data) {
+    char name[12] = {};
+    memcpy(name, raw_name, sizeof(name) - 1);
 
     VmStorage* target = nullptr;
     for (uint8_t i = 0; i < s_inbox_count; i++) {
-        if (s_inbox[i] && s_inbox[i]->vm_id == vp.vm_id) {
+        if (s_inbox[i] && s_inbox[i]->vm_id == vm_id) {
             target = s_inbox[i];
             break;
         }
     }
 
-    if (!target && vp.vm_id != s_last_received_vm_id) {
-        s_last_received_vm_id = vp.vm_id;
+    if (!target && vm_id != s_last_received_vm_id) {
+        s_last_received_vm_id = vm_id;
         if (s_inbox_count < kMaxInboxMsgs) {
             target = static_cast<VmStorage*>(malloc(sizeof(VmStorage)));
             if (target) s_inbox[s_inbox_count++] = target;
@@ -313,29 +352,49 @@ void on_rx_packet(const uint8_t* plain, size_t len) {
             s_inbox[s_inbox_count - 1] = target;
         }
         if (target) {
-            target->vm_id = vp.vm_id;
+            target->vm_id = vm_id;
             target->total_frames = 0;
-            memcpy(target->name, vp.name, sizeof(target->name));
+            memcpy(target->name, name, sizeof(target->name));
             s_inbox_has_message = true;
             chime_received();
             led::flash(led::Color::Cyan, 200);
             printf("\n*** [VOICE NOTE %u/%u RECEIVED] from %-11s (%u frames, %.1fs) ***\n",
-                   s_inbox_count, kMaxInboxMsgs, vp.name[0] ? vp.name : "?",
-                   vp.total_frames, vp.total_frames * 0.04f);
+                   s_inbox_count, kMaxInboxMsgs, name[0] ? name : "?",
+                   total_frames, total_frames * 0.04f);
             printf(">>> Open Menu -> Voice note -> Inbox to listen <<<\n\n");
         }
     }
 
-    if (target && vp.frame_index < 250) {
-        VmFrame& f = target->frames[vp.frame_index];
-        f.adpcm_pred = vp.adpcm_pred;
-        f.adpcm_index = vp.adpcm_index;
-        f.data_len = vp.data_len > wt::kAdpcmBytes ? wt::kAdpcmBytes : vp.data_len;
-        memcpy(f.data, vp.data, f.data_len);
-        if (vp.frame_index + 1 > target->total_frames) {
-            target->total_frames = vp.frame_index + 1;
+    if (target && frame_index < 250) {
+        VmFrame& f = target->frames[frame_index];
+        f.adpcm_pred = adpcm_pred;
+        f.adpcm_index = adpcm_index;
+        f.data_len = data_len > wt::kAdpcmBytes ? wt::kAdpcmBytes : data_len;
+        memcpy(f.data, data, f.data_len);
+        if (frame_index + 1 > target->total_frames) {
+            target->total_frames = frame_index + 1;
         }
     }
+}
+
+void on_rx_packet(const uint8_t* plain, size_t len) {
+    wt::VoicemailBatchHeader vbh;
+    const wt::VoicemailBatchItem* items = nullptr;
+    if (wt::read_voicemail_batch(plain, len, vbh, items)) {
+        for (uint8_t k = 0; k < vbh.batch_count; k++) {
+            store_vm_frame(vbh.vm_id, vbh.total_frames, vbh.name,
+                           static_cast<uint16_t>(vbh.start_frame + k),
+                           items[k].adpcm_pred, items[k].adpcm_index,
+                           items[k].data_len, items[k].data);
+        }
+        return;
+    }
+
+    if (len < sizeof(wt::VoicemailPayload)) return;
+    wt::VoicemailPayload vp;
+    memcpy(&vp, plain, sizeof(vp));
+    store_vm_frame(vp.vm_id, vp.total_frames, vp.name, vp.frame_index,
+                   vp.adpcm_pred, vp.adpcm_index, vp.data_len, vp.data);
 }
 
 void tick(uint32_t now) {

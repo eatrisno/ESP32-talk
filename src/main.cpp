@@ -46,13 +46,6 @@ extern "C" void app_main() {
     uint8_t ch = cfg::kDefaultChannel;
     uint8_t backup_ch = cfg::kDefaultBackupChannel;
     audio::set_volume(board_io::nvs_u8("vol", cfg::kDefaultVolume));
-    audio::set_codec_mode(board_io::nvs_u8("codec", audio::CODEC_ADPCM));
-    {
-        uint8_t ob[3] = {};
-        size_t ol = sizeof ob;
-        board_io::nvs_get_blob("opus", ob, &ol);
-        if (ol == sizeof ob && (ob[0] | ob[1])) audio::set_opus_params(static_cast<uint16_t>(ob[0] | (ob[1] << 8)), ob[2]);
-    }
 
     uint32_t session = board_io::next_session();
     if (!session) {

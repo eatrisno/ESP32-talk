@@ -24,8 +24,8 @@ void write_header(const Header& h, uint8_t* out) {
     put32(out + 12, h.seq);
 }
 
-bool read_header(const uint8_t* in, size_t len, Header& h) {
-    if (len < kHeaderLen + kTagLen || len > kMaxFrame) return false;
+bool read_header(const uint8_t* in, size_t len, Header& h, size_t max_frame) {
+    if (!in || len < kHeaderLen + kTagLen || len > max_frame || len > kMaxFrameV2) return false;
     if (in[0] != kMagic || in[1] != kProtoVersion) return false;
     h.type = in[2];
     h.ttl = in[3];
@@ -44,6 +44,33 @@ void make_nonce(const Header& h, uint8_t nonce[kNonceLen]) {
 void make_aad(const uint8_t* header, uint8_t aad[kHeaderLen]) {
     memcpy(aad, header, kHeaderLen);
     aad[3] = 0;  // ttl is the only field a relay changes
+}
+
+size_t write_voicemail_batch(const VoicemailBatchHeader& hdr, const VoicemailBatchItem* items,
+                             uint8_t count, uint8_t* out, size_t max) {
+    if (!out || !items || count == 0 || count > kMaxVmBatchFrames) return 0;
+    size_t need = sizeof(VoicemailBatchHeader) + static_cast<size_t>(count) * sizeof(VoicemailBatchItem);
+    if (need > max || need > kMaxPlainV2) return 0;
+    VoicemailBatchHeader h = hdr;
+    h.magic = kVmBatchMagic;
+    h.batch_count = count;
+    memcpy(out, &h, sizeof(h));
+    memcpy(out + sizeof(h), items, static_cast<size_t>(count) * sizeof(VoicemailBatchItem));
+    return need;
+}
+
+bool read_voicemail_batch(const uint8_t* in, size_t len, VoicemailBatchHeader& hdr,
+                          const VoicemailBatchItem*& items) {
+    if (!in || len < sizeof(VoicemailBatchHeader) + sizeof(VoicemailBatchItem) || len > kMaxPlainV2) {
+        return false;
+    }
+    if (in[0] != kVmBatchMagic) return false;
+    memcpy(&hdr, in, sizeof(hdr));
+    if (hdr.batch_count == 0 || hdr.batch_count > kMaxVmBatchFrames) return false;
+    size_t need = sizeof(VoicemailBatchHeader) + static_cast<size_t>(hdr.batch_count) * sizeof(VoicemailBatchItem);
+    if (len != need) return false;
+    items = reinterpret_cast<const VoicemailBatchItem*>(in + sizeof(VoicemailBatchHeader));
+    return true;
 }
 
 size_t write_audio(const AudioPayload& a, uint8_t* out, size_t max) {
@@ -130,24 +157,6 @@ bool read_audio_fec(const uint8_t* in, size_t len, AudioFecPayload& f) {
     if (f.index_a > 88 || f.index_b > 88) return false;
     f.parity = in + kFecHdr;
     f.parity_len = len - kFecHdr;
-    return true;
-}
-
-size_t write_opus(const OpusPayload& a, uint8_t* out, size_t max) {
-    if (kOpusHdr + a.data_len > max || a.data_len == 0) return 0;
-    out[0] = a.voice_id;
-    out[1] = a.frame_no;
-    out[2] = a.frame_no >> 8;
-    memcpy(out + kOpusHdr, a.data, a.data_len);
-    return kOpusHdr + a.data_len;
-}
-
-bool read_opus(const uint8_t* in, size_t len, OpusPayload& a) {
-    if (len < kOpusHdr + 1) return false;
-    a.voice_id = in[0];
-    a.frame_no = static_cast<uint16_t>(in[1] | (in[2] << 8));
-    a.data = in + kOpusHdr;
-    a.data_len = len - kOpusHdr;
     return true;
 }
 

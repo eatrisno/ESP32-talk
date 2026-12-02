@@ -1,6 +1,7 @@
 #pragma once
-// ESP-NOW transport: authenticated broadcast frames plus flood relay. One task owns the
-// radio; the Wi-Fi receive callback only copies frames into a queue.
+// ESP-NOW v2.0 transport: authenticated frames (<=250 B real-time, <=1470 B bulk),
+// 3-tier strict priority queues, send-callback pacing, jittered backoff, flood relay,
+// and non-blocking structured packet logging.
 #include <cstddef>
 #include <cstdint>
 
@@ -11,12 +12,13 @@ namespace radio {
 
 struct Rx {
     wt::Header hdr;
+    uint64_t   rx_us;         // esp_timer_get_time() captured in Wi-Fi on_recv()
     uint8_t    hops;          // kDefaultTtl - ttl
     int8_t     rssi;
     uint8_t    mac[6];        // 6-byte source MAC of transmitter (direct peer or relay)
     uint32_t   relay_id;      // 0 if direct, or ID of intermediate relay node
     uint8_t    plain[wt::kMaxPlain];
-    size_t     len;
+    uint16_t   len;
 };
 
 // Called from the radio task for every new authenticated frame (never for duplicates).
@@ -28,19 +30,56 @@ enum RateMode {
     RATE_1M_L    = 2
 };
 
+enum class PayloadLock : uint8_t {
+    Auto       = 0,  // <=1470 B on clean 500k/1M links, <=250 B on LR 250k or high retries
+    Fixed250B  = 1,  // baseline lock: cap all frames to <=250 B (v1.0)
+    Fixed1470B = 2,  // baseline lock: allow up to 1470 B (v2.0) when esp_now_version >= 2
+};
+
+enum class LogMode : uint8_t {
+    Off  = 0,
+    Csv  = 1,
+    Json = 2,
+};
+
+struct LogEvent {
+    uint64_t timestamp_us;
+    uint32_t src_id;
+    uint32_t dst_id;       // 0xFFFFFFFF for broadcast, else target/local node ID
+    uint32_t seq_id;
+    uint16_t payload_len;  // OTA frame length in bytes
+    uint16_t lat_us;       // RX callback->task latency (us) or TX air/pacing duration (us)
+    int8_t   rssi;         // dBm on RX, 0 on TX
+    uint8_t  hop_count;    // hops on RX, 0 on origin TX
+    uint8_t  send_status;  // 0 = OK, 1 = FAIL/RETRY_EXHAUSTED
+    uint8_t  rate_mode;    // RateMode value
+    uint8_t  msg_type;     // wt::MsgType
+    uint8_t  direction;    // 0 = TX, 1 = RX, 2 = RELAY
+};
+
 bool start(uint8_t channel, uint32_t session, RxHandler on_rx);
 bool set_channel(uint8_t channel);
 uint8_t channel();
 uint32_t self_id();
+uint32_t espnow_version();
 
 bool set_rate_mode(RateMode mode);
 RateMode rate_mode();
 const char* rate_mode_str(RateMode mode);
 
+void set_payload_lock(PayloadLock lock);
+PayloadLock payload_lock();
+void set_bulk_loss_degraded(bool degraded);
+size_t max_bulk_plain_bytes();
+
+void set_log_mode(LogMode mode);
+LogMode log_mode();
+bool pop_log_event(LogEvent& out);
+
 void set_repeater_mode(bool on);
 bool is_repeater_mode();
 
-// Encrypts and transmits. Safe from any task. Returns false if the queue is full.
+// Encrypts and transmits via High / Real-time / Bulk priority queues. Safe from any task.
 bool send(wt::MsgType type, const uint8_t* plain, size_t len);
 // Targeted unicast delivery with hardware retries and ACKs
 bool send_to(wt::MsgType type, const uint8_t* dest_mac, const uint8_t* plain, size_t len);
@@ -53,7 +92,7 @@ void set_group_whitelist(const uint32_t* ids, int count);
 bool has_weak_or_remote_peer();
 
 struct Stats {
-    uint32_t tx, rx, relayed, auth_fail, dup, rx_drop, tx_fail;
+    uint32_t tx, rx, relayed, auth_fail, dup, rx_drop, tx_fail, tx_retries, log_drop;
 };
 Stats stats();
 

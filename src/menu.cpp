@@ -30,7 +30,7 @@ enum MenuLevel : uint8_t {
 };
 
 enum CfgMenuItem : uint8_t { CFG_AUDIO = 0, CFG_COUNT };
-enum AudioModeItem : uint8_t { AUDIO_MODE_1 = 0, AUDIO_MODE_2, AUDIO_MODE_COUNT };
+enum AudioModeItem : uint8_t { AUDIO_MODE_1 = 0, AUDIO_MODE_COUNT };
 enum VmMenuItem : uint8_t { VM_MENU_RECORD = 0, VM_MENU_INBOX, VM_MENU_DELETE_ALL, VM_MENU_COUNT };
 enum InboxActionItem : uint8_t { INBOX_ACT_DELETE = 0, INBOX_ACT_CANCEL, INBOX_ACT_COUNT };
 
@@ -76,7 +76,7 @@ void announce_current_item() {
             if (s_cfg_item == CFG_AUDIO) audio::prompt(wt::PROMPT_CFG_AUDIO);
             break;
         case MENU_LEVEL_CONFIG_AUDIO:
-            audio::prompt(s_audio_mode == AUDIO_MODE_1 ? wt::PROMPT_AUDIO_MODE1 : wt::PROMPT_AUDIO_MODE2);
+            audio::prompt(wt::PROMPT_AUDIO_MODE1);
             break;
         default:
             break;
@@ -256,21 +256,16 @@ void action() {
         case MENU_LEVEL_CONFIG:
             if (s_cfg_item == CFG_AUDIO) {
                 s_level = MENU_LEVEL_CONFIG_AUDIO;
-                s_audio_mode = (audio::codec_mode() == audio::CODEC_OPUS) ? AUDIO_MODE_2 : AUDIO_MODE_1;
-                printf("[Menu -> Config -> Audio] Current: Mode %u (1: ADPCM, 2: Opus)\n", s_audio_mode + 1);
+                s_audio_mode = AUDIO_MODE_1;
+                printf("[Menu -> Config -> Audio] Mode 1 (IMA ADPCM 32kbps)\n");
                 announce_current_item();
             }
             break;
 
         case MENU_LEVEL_CONFIG_AUDIO: {
-            uint8_t new_mode = (s_audio_mode == AUDIO_MODE_2) ? audio::CODEC_OPUS : audio::CODEC_ADPCM;
-            audio::set_codec_mode(new_mode);
-            board_io::nvs_put_u8("codec", new_mode);
-            net_ctrl::config_changed();  // apply on every node in the group
-            printf("[Config -> Audio] Switched to Mode %u (%s)\n", new_mode,
-                   new_mode == audio::CODEC_OPUS ? "Opus 12kbps" : "ADPCM 32kbps");
+            printf("[Config -> Audio] IMA ADPCM 32kbps active\n");
             audio::prompt_clear();
-            audio::prompt(new_mode == audio::CODEC_OPUS ? wt::PROMPT_AUDIO_MODE2 : wt::PROMPT_AUDIO_MODE1);
+            audio::prompt(wt::PROMPT_AUDIO_MODE1);
             s_active = false;
             s_level = MENU_LEVEL_MAIN;
             break;

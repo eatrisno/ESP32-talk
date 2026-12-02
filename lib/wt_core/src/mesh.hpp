@@ -90,10 +90,13 @@ private:
 };
 
 // Pending relays with cancellation. Owned by the radio task.
+// Relayed frames (voice, SOS, control, beacons) are strictly <= kMaxFrameV1 (250 B)
+// to save ~20 KB of internal SRAM and avoid multi-hop airtime bloat.
 class RelayQueue {
 public:
     static constexpr int kCap = 16;
     // Schedules frame for relay at due_ms. Frame must already have ttl decremented.
+    // Drops frames with ttl == 0 or > kMaxFrameV1.
     bool push(const uint8_t* frame, size_t len, uint32_t due_ms);
     // Someone else already relayed this frame: drop our copy. Only a byte-identical frame
     // (ttl aside) counts, so a forged header cannot cancel relays.
@@ -106,10 +109,23 @@ private:
     struct Item {
         bool used = false;
         uint32_t due = 0, sender = 0, session = 0, seq = 0;
-        uint8_t len = 0;
-        uint8_t data[kMaxFrame];
+        uint16_t len = 0;
+        uint8_t data[kMaxFrameV1];
     };
     Item items_[kCap];
 };
+
+// Strict TX priority classes (High -> Realtime -> Bulk).
+enum class TxPriority : uint8_t {
+    High     = 0,  // SOS, channel switch, group config, pairing
+    Realtime = 1,  // 40 ms live voice (ADPCM + FEC), ping/pong, talk state, range probes
+    Bulk     = 2,  // voicemail (single-frame or >250 B v2.0 batches) and beacons
+};
+
+TxPriority classify_tx_priority(uint8_t msg_type, size_t plain_len);
+
+constexpr uint8_t kMaxTxRetries = 3;
+// Bounded randomized retry backoff in ms: attempt 0 -> 1..4 ms, 1 -> 1..8 ms, 2+ -> 1..16 ms.
+uint32_t compute_retry_backoff_ms(uint8_t attempt, uint32_t rand_val);
 
 }  // namespace wt

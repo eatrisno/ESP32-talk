@@ -206,7 +206,8 @@ bool PeerTable::is_allowed(uint32_t id) const {
 
 bool RelayQueue::push(const uint8_t* frame, size_t len, uint32_t due_ms) {
     Header h;
-    if (!read_header(frame, len, h)) return false;
+    if (!read_header(frame, len, h, kMaxFrameV1)) return false;
+    if (h.ttl == 0) return false;  // exhausted TTL: never relay
     for (auto& it : items_) {
         if (it.used) continue;
         it.used = true;
@@ -214,7 +215,7 @@ bool RelayQueue::push(const uint8_t* frame, size_t len, uint32_t due_ms) {
         it.sender = h.sender;
         it.session = h.session;
         it.seq = h.seq;
-        it.len = static_cast<uint8_t>(len);
+        it.len = static_cast<uint16_t>(len);
         memcpy(it.data, frame, len);
         return true;
     }
@@ -223,7 +224,7 @@ bool RelayQueue::push(const uint8_t* frame, size_t len, uint32_t due_ms) {
 
 void RelayQueue::cancel(const uint8_t* frame, size_t len) {
     Header h;
-    if (!read_header(frame, len, h)) return;
+    if (!read_header(frame, len, h, kMaxFrameV1)) return;
     for (auto& it : items_) {
         if (!it.used || it.sender != h.sender || it.session != h.session || it.seq != h.seq) continue;
         if (it.len != len) continue;
@@ -250,6 +251,39 @@ int RelayQueue::size() const {
     int n = 0;
     for (const auto& it : items_) n += it.used;
     return n;
+}
+
+TxPriority classify_tx_priority(uint8_t msg_type, size_t plain_len) {
+    // Guardrail: >250 B ESP-NOW v2.0 frames are strictly restricted to Bulk priority.
+    if (plain_len > kMaxPlainV1) return TxPriority::Bulk;
+    switch (msg_type) {
+        case MSG_DISTRESS:
+        case MSG_CHANNEL_SWITCH:
+        case MSG_CONFIG:
+        case MSG_PAIR_BEACON:
+        case MSG_PAIR_ACK:
+            return TxPriority::High;
+        case MSG_AUDIO:
+        case MSG_AUDIO_FEC:
+        case MSG_PING:
+        case MSG_PONG:
+        case MSG_JOIN:
+        case MSG_LEAVE:
+        case MSG_RANGE_REQ:
+        case MSG_RANGE_RESP:
+            return TxPriority::Realtime;
+        case MSG_VOICEMAIL:
+        case MSG_BEACON:
+        default:
+            return TxPriority::Bulk;
+    }
+}
+
+uint32_t compute_retry_backoff_ms(uint8_t attempt, uint32_t rand_val) {
+    uint32_t window = 4u;
+    if (attempt == 1) window = 8u;
+    else if (attempt >= 2) window = 16u;
+    return 1u + (rand_val % window);
 }
 
 }  // namespace wt

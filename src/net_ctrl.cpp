@@ -18,6 +18,7 @@
 #include "protocol.hpp"
 #include "range_test.hpp"
 #include "range_walk.hpp"
+#include "rate_ctrl.hpp"
 #include "voicemail.hpp"
 
 namespace net_ctrl {
@@ -32,7 +33,10 @@ uint32_t s_last_ptt_ended_ms = 0;
 bool s_repeater_mode = false;
 bool s_debug_audio = false;
 bool s_adaptive_rate = true;
-uint32_t s_rate_promote_start_ms = 0;
+wt::AdaptiveRateController s_rate_ctrl;
+uint32_t s_prev_tx_ok = 0;
+uint32_t s_prev_tx_fail = 0;
+uint32_t s_prev_tx_retries = 0;
 uint8_t s_primary_ch = cfg::kDefaultChannel;
 uint8_t s_backup_ch = cfg::kDefaultBackupChannel;
 
@@ -73,8 +77,6 @@ void build_piggyback_beacon(wt::PiggybackBeacon& pb) {
 }
 
 void update_adaptive_rate(uint32_t now) {
-    if (!s_adaptive_rate) return;
-
     int active_direct_peers = 0;
     bool has_relayed_peer = false;
     int8_t worst_rssi = 0;
@@ -93,31 +95,26 @@ void update_adaptive_rate(uint32_t now) {
     }
     radio::peers_unlock();
 
-    if (active_direct_peers == 0 || has_relayed_peer) {
-        if (radio::rate_mode() != radio::RATE_LR_250K) radio::set_rate_mode(radio::RATE_LR_250K);
-        s_rate_promote_start_ms = 0;
-        return;
-    }
+    radio::Stats rs = radio::stats();
+    wt::LinkSample sample;
+    sample.now_ms = now;
+    sample.active_direct_peers = active_direct_peers;
+    sample.has_relayed_peer = has_relayed_peer;
+    sample.worst_rssi_dbm = worst_rssi;
+    sample.tx_ok_delta = rs.tx - s_prev_tx_ok;
+    sample.tx_fail_delta = rs.tx_fail - s_prev_tx_fail;
+    sample.tx_retry_delta = rs.tx_retries - s_prev_tx_retries;
+    s_prev_tx_ok = rs.tx;
+    s_prev_tx_fail = rs.tx_fail;
+    s_prev_tx_retries = rs.tx_retries;
 
-    radio::RateMode cur = radio::rate_mode();
-    if (worst_rssi <= -75) {
-        s_rate_promote_start_ms = 0;
-        if (cur != radio::RATE_LR_250K) {
-            radio::set_rate_mode(radio::RATE_LR_250K);
-        }
-    } else if (worst_rssi >= -65) {
-        if (cur != radio::RATE_LR_500K) {
-            if (s_rate_promote_start_ms == 0) {
-                s_rate_promote_start_ms = now;
-            } else if (now - s_rate_promote_start_ms >= 3000) {
-                radio::set_rate_mode(radio::RATE_LR_500K);
-                s_rate_promote_start_ms = 0;
-            }
-        } else {
-            s_rate_promote_start_ms = 0;
-        }
-    } else {
-        s_rate_promote_start_ms = 0;
+    wt::PhyRate cur = static_cast<wt::PhyRate>(radio::rate_mode());
+    wt::PhyRate next = s_rate_ctrl.update(cur, sample);
+    radio::set_bulk_loss_degraded(s_rate_ctrl.bulk_loss_degraded());
+
+    if (!s_adaptive_rate) return;
+    if (next != cur) {
+        radio::set_rate_mode(static_cast<radio::RateMode>(next));
     }
 }
 
@@ -205,12 +202,6 @@ int s_cfg_burst_left = 0;          // extra sends after a local change (broadcas
 uint32_t s_cfg_next_ms = 0;
 uint32_t s_cfg_last_sent_ms = 0;
 
-void save_opus_params() {
-    uint16_t b = audio::opus_bps();
-    uint8_t ob[3] = {static_cast<uint8_t>(b), static_cast<uint8_t>(b >> 8), audio::opus_complexity()};
-    board_io::nvs_save_blob("opus", ob, sizeof ob);
-}
-
 void save_cfg_stamp() { board_io::nvs_save_blob("cfgstamp", &s_cfg_stamp, sizeof(s_cfg_stamp)); }
 
 void send_config() {
@@ -220,10 +211,7 @@ void send_config() {
     cp.adaptive = s_adaptive_rate ? 1 : 0;
     xSemaphoreGive(s_mtx);
     cp.sender = radio::self_id();
-    cp.codec = audio::codec_mode();
     cp.rate = static_cast<uint8_t>(radio::rate_mode());
-    cp.opus_bps = audio::opus_bps();
-    cp.opus_cx = audio::opus_complexity();
     radio::send(wt::MSG_CONFIG, reinterpret_cast<const uint8_t*>(&cp), sizeof(cp));
 }
 
@@ -232,13 +220,10 @@ void handle_config(const radio::Rx& rx) {
     wt::ConfigPayload cp;
     memcpy(&cp, rx.plain, sizeof(cp));
     if (cp.sender != rx.hdr.sender) return;  // payload must match the authenticated header
-    // Only the group we are paired with may change our settings (any node if never paired).
     if (pairing::count() > 0 && !pairing::is_paired_peer(cp.sender)) return;
-    if (cp.codec < audio::CODEC_ADPCM || cp.codec > audio::CODEC_OPUS || cp.rate > radio::RATE_1M_L) return;
+    if (cp.rate > radio::RATE_1M_L) return;
 
-    const bool differs = cp.codec != audio::codec_mode() ||
-                         cp.opus_bps != audio::opus_bps() || cp.opus_cx != audio::opus_complexity() ||
-                         (cp.adaptive != 0) != s_adaptive_rate ||
+    const bool differs = (cp.adaptive != 0) != s_adaptive_rate ||
                          (!cp.adaptive && cp.rate != static_cast<uint8_t>(radio::rate_mode()));
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     bool newer = cp.stamp > s_cfg_stamp ||
@@ -250,14 +235,10 @@ void handle_config(const radio::Rx& rx) {
     xSemaphoreGive(s_mtx);
     if (!newer) return;
 
-    audio::set_codec_mode(cp.codec);
-    board_io::nvs_put_u8("codec", cp.codec);
-    audio::set_opus_params(cp.opus_bps, cp.opus_cx);  // clamps to the valid range
-    save_opus_params();
     if (!cp.adaptive) radio::set_rate_mode(static_cast<radio::RateMode>(cp.rate));
     save_cfg_stamp();
-    ESP_LOGI(TAG, "group config from %08lx: codec %u, rate %s%s (stamp %lu)",
-             (unsigned long)cp.sender, cp.codec,
+    ESP_LOGI(TAG, "group config from %08lx: rate %s%s (stamp %lu)",
+             (unsigned long)cp.sender,
              radio::rate_mode_str(static_cast<radio::RateMode>(cp.rate)),
              cp.adaptive ? " (adaptive)" : "", (unsigned long)cp.stamp);
     audio::tone(660, 25, 250);
@@ -266,7 +247,6 @@ void handle_config(const radio::Rx& rx) {
 }  // namespace
 
 void config_changed() {
-    save_opus_params();
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     s_cfg_stamp++;
     s_cfg_burst_left = 2;
@@ -451,11 +431,6 @@ void on_rx(const radio::Rx& rx) {
         case wt::MSG_AUDIO: {
             wt::AudioPayload a;
             if (wt::read_audio(rx.plain, rx.len, a)) audio::on_audio(id, a);
-            break;
-        }
-        case wt::MSG_AUDIO_OPUS: {
-            wt::OpusPayload op;
-            if (wt::read_opus(rx.plain, rx.len, op)) audio::on_opus_audio(id, op);
             break;
         }
         case wt::MSG_AUDIO_FEC: {

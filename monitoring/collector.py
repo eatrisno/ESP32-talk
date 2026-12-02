@@ -80,12 +80,13 @@ class InfluxWriter:
 
 
 class NodeCollector:
-    def __init__(self, port: str, baud: int, writer: InfluxWriter, label_ref: list[str], poll_s: float):
+    def __init__(self, port: str, baud: int, writer: InfluxWriter, label_ref: list[str], poll_s: float, log_fp=None):
         self.port = port
         self.baud = baud
         self.writer = writer
         self.label_ref = label_ref
         self.poll_s = poll_s
+        self.log_fp = log_fp
         self.ser = None
         self._tx_lock = threading.Lock()
         self.running = False
@@ -145,12 +146,48 @@ class NodeCollector:
         now_ns = time.time_ns()
         label = escape_tag(self.label_ref[0])
 
+        if self.log_fp and (line.startswith("PKT_CSV,") or line.startswith("PKT_JSON ") or line.startswith("TELEM ")):
+            self.log_fp.write(line + "\n")
+            self.log_fp.flush()
+
         if line.startswith("TELEM "):
             try:
                 data = json.loads(line[6:])
                 self._emit_telem(data, now_ns, label)
             except json.JSONDecodeError:
                 pass
+            return
+
+        if line.startswith("PKT_JSON "):
+            try:
+                pkt = json.loads(line[9:])
+                self._emit_pkt_event(pkt, now_ns, label)
+            except json.JSONDecodeError:
+                pass
+            return
+
+        if line.startswith("PKT_CSV,"):
+            if not line.startswith("PKT_CSV,timestamp_us"):
+                parts = line.split(",")
+                if len(parts) >= 13:
+                    try:
+                        pkt = {
+                            "ts_us": int(parts[1]),
+                            "dir": parts[2],
+                            "type": int(parts[3]),
+                            "src": parts[4],
+                            "dst": parts[5],
+                            "seq": int(parts[6]),
+                            "hops": int(parts[7]),
+                            "rssi": int(parts[8]),
+                            "status": int(parts[9]),
+                            "rate": int(parts[10]),
+                            "len": int(parts[11]),
+                            "lat_us": int(parts[12]),
+                        }
+                        self._emit_pkt_event(pkt, now_ns, label)
+                    except ValueError:
+                        pass
             return
 
         # Print non-TELEM lines for operator visibility
@@ -255,6 +292,22 @@ class NodeCollector:
 
         self.writer.write_lines(lines)
 
+    def _emit_pkt_event(self, pkt: dict, now_ns: int, label: str):
+        node_tag = escape_tag(self.node_name)
+        dir_tag = escape_tag(pkt.get("dir", "rx"))
+        src_tag = escape_tag(pkt.get("src", "0"))
+        dst_tag = escape_tag(pkt.get("dst", "ffffffff"))
+        rate_id = int(pkt.get("rate", 0))
+        rate_str = {0: "LR_250k", 1: "LR_500k", 2: "1M_L"}.get(rate_id, str(rate_id))
+        lp = (
+            f"pkt_event,node={node_tag},dir={dir_tag},src={src_tag},dst={dst_tag},"
+            f"rate={escape_tag(rate_str)},msg_type={int(pkt.get('type', 0))},label={label} "
+            f"seq={int(pkt.get('seq', 0))}i,hops={int(pkt.get('hops', 0))}i,"
+            f"rssi={int(pkt.get('rssi', 0))}i,status={int(pkt.get('status', 0))}i,"
+            f"payload_len={int(pkt.get('len', 0))}i,lat_us={int(pkt.get('lat_us', 0))}i {now_ns}"
+        )
+        self.writer.write_lines([lp])
+
 
 def find_ports() -> list[str]:
     return sorted(glob.glob("/dev/cu.usbmodem*") or glob.glob("/dev/ttyACM*"))
@@ -270,6 +323,7 @@ def main():
     ap.add_argument("--token", default="wt-local-dev-token-2026")
     ap.add_argument("--label", default="live", help="Initial test label tag in Grafana (e.g. '15m', 'desk')")
     ap.add_argument("--poll", type=float, default=2.0, help="Seconds between telem polls (0 = disable)")
+    ap.add_argument("--log-file", help="Optional path to append raw PKT_CSV/PKT_JSON/TELEM lines for benchmark.py")
     ap.add_argument("--headless", action="store_true", help="Run without interactive stdin prompt")
     args = ap.parse_args()
 
@@ -282,9 +336,10 @@ def main():
         port = ports[0]
         print(f"Auto-selected port: {port}")
 
+    log_fp = open(args.log_file, "a", encoding="utf-8") if args.log_file else None
     label_ref = [args.label]
     writer = InfluxWriter(args.influx_url, args.org, args.bucket, args.token)
-    col = NodeCollector(port, args.baud, writer, label_ref, args.poll)
+    col = NodeCollector(port, args.baud, writer, label_ref, args.poll, log_fp=log_fp)
     col.start()
     print(f"Streaming telemetry from {port} -> {args.influx_url} (bucket={args.bucket}, label={label_ref[0]})")
     print("Grafana: http://localhost:3030  |  Commands: 'tag <label>', 'walk', 'range 20', 's', 'quit'")
@@ -309,6 +364,8 @@ def main():
         pass
     finally:
         col.stop()
+        if log_fp:
+            log_fp.close()
 
 
 if __name__ == "__main__":
