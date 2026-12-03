@@ -111,8 +111,8 @@ float soft_limit(float y) {
 
 void Agc::process(int16_t* x, size_t n, bool speech) {
     const float kTarget = 0.25f * 32768.f;   // -12 dBFS speech peaks
-    const float kAbsGate = 0.004f * 32768.f; // about -48 dBFS: never adapt below this
-    const float kMax = 8.0f, kMin = 1.0f;
+    const float kAbsGate = 0.006f * 32768.f; // ~ -44 dBFS: never boost quiet hiss/VBUS hum
+    const float kMax = 5.5f, kMin = 1.0f;    // cap max boost to +14.8 dB to avoid RF ripple amplification
     for (size_t i = 0; i < n; i++) {
         float v = static_cast<float>(x[i]);
         float a = fabsf(v);

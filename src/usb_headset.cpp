@@ -132,9 +132,10 @@ void open_uac(const Msg& m) {
         ESP_LOGE(TAG, "%s: no usable format (need PCM, 1-2 ch, 16/24/32-bit)", m.tx ? "speaker" : "mic");
         return;
     }
-    // Speaker: 50 ms (halves output latency while keeping >1 frame margin). Mic: 100 ms, read every 10 ms.
+    // 100 ms ring buffer for both speaker & mic: prevents 25 Hz (40 ms) isochronous micro-starvation
+    // on adaptive USB headsets without an explicit rate-feedback endpoint.
     uint32_t bytes_per_ms = f.rate / 1000 * static_cast<uint32_t>(f.frame_bytes()) + f.frame_bytes();
-    uint32_t buf_ms = m.tx ? 50 : 100;
+    uint32_t buf_ms = 100;
     h = open_dev(m, bytes_per_ms * buf_ms);
     if (!h) {
         ESP_LOGE(TAG, "%s reopen failed (%lu B buffer)", m.tx ? "speaker" : "mic",

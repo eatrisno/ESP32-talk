@@ -37,7 +37,8 @@ wt::JitterBuffer s_loop;           // loopback path
 std::atomic<bool> s_talking{false}, s_ptt_active{false}, s_sending{false}, s_receiving{false}, s_loopback{false};
 std::atomic<bool> s_recording_vm{false};
 VoicemailRecordCb s_vm_cb = nullptr;
-std::atomic<uint8_t> s_volume{70};
+std::atomic<uint8_t> s_volume{cfg::kDefaultVolume};
+std::atomic<uint8_t> s_prompt_volume{cfg::kDefaultPromptVolume};
 std::atomic<float> s_cached_gain{0.49f};  // precomputed gain for default volume 70
 Stats s_stats;
 
@@ -95,7 +96,7 @@ void mic_task(void*) {
             pick = wt::StereoPick();
             gate = wt::VoiceGate();
             dc = wt::DcBlocker();
-            hp.highpass(wt::kVoiceRate, 110.f);  // strip wind/engine rumble without cutting speech fundamentals
+            hp.highpass(wt::kVoiceRate, 175.f);  // strip sub-180 Hz wind buffeting & rumble before VoiceGate/AGC
         }
         size_t want = f.frame_bytes() * (f.rate / 100);
         if (want > sizeof raw) want = sizeof raw - sizeof raw % f.frame_bytes();
@@ -152,15 +153,24 @@ void mic_task(void*) {
                 if (s_vm_cb) s_vm_cb(a);
                 continue;
             }
-            bool should_gate = !cfg::kContinuousStream && !ptt;
+            // Always gate silence and low wind (even when PTT/mic is toggled OPEN) unless
+            // kContinuousStream is explicitly enabled. Flush 2 silent tail frames when the gate
+            // closes so the receiver's jitter buffer settles cleanly to 0 without a 25 Hz buzz.
+            bool should_gate = !cfg::kContinuousStream;
             if (!flushing && should_gate && (!voice || s_prompts.busy()) && !s_loopback) {
-                s_stats.frames_gated++;
-                if (was_sending) {
-                    was_sending = false;
-                    s_sending = false;
-                    fec_have = false;
+                if (was_sending && tail_frames_left > 0) {
+                    flushing = true;
+                    tail_frames_left--;
+                    memset(frame, 0, sizeof frame);
+                } else {
+                    s_stats.frames_gated++;
+                    if (was_sending) {
+                        was_sending = false;
+                        s_sending = false;
+                        fec_have = false;
+                    }
+                    continue;
                 }
-                continue;
             }
             was_sending = true;
             s_sending = true;
@@ -276,16 +286,34 @@ void spk_task(void*) {
         float g = s_cached_gain.load(std::memory_order_relaxed);
         for (size_t i = 0; i < wt::kFrameSamples; i++) mix[i] = wt::clip16(wt::soft_limit(bus[i] * g));
         if (any) s_stats.frames_played++;
-        float tone_vol = 0.3f + 0.7f * g;
+        float tone_vol = (g > 0.001f) ? (0.15f + 0.45f * g) : 0.f;
+        float pvol = s_prompt_volume.load(std::memory_order_relaxed) / 100.f;
+        float prompt_vol = (g > 0.001f) ? (pvol * (0.25f + 0.75f * g)) : 0.f;
         s_tones.render(mix, wt::kFrameSamples, tone_vol);
-        s_prompts.render(mix, wt::kFrameSamples, tone_vol);
+        s_prompts.render(mix, wt::kFrameSamples, prompt_vol);
         xSemaphoreGive(s_mtx);
         s_receiving = talkers > 0;
         s_stats.talkers = talkers;
         size_t n = rs.process(mix, wt::kFrameSamples, up, sizeof up / 2);
         size_t bytes = wt::mono_to_pcm(up, n, f, raw, sizeof raw);
+        // Feed USB speaker in 4 x ~10 ms frame-aligned slices instead of one 40 ms burst
+        // to eliminate 25 Hz (40 ms) isochronous FIFO micro-starvation ("helicopter" flutter).
         int64_t t0 = esp_timer_get_time();
-        if (!usb_headset::spk_write(raw, bytes, 80)) {
+        size_t fb = f.frame_bytes() ? f.frame_bytes() : 2;
+        size_t total_frames = bytes / fb;
+        size_t sent_bytes = 0;
+        bool write_ok = true;
+        for (int slice = 0; slice < 4 && sent_bytes < bytes; slice++) {
+            size_t slice_frames = (slice == 3) ? (total_frames - (sent_bytes / fb)) : (total_frames / 4);
+            size_t chunk = slice_frames * fb;
+            if (chunk == 0) continue;
+            if (!usb_headset::spk_write(raw + sent_bytes, chunk, 30)) {
+                write_ok = false;
+                break;
+            }
+            sent_bytes += chunk;
+        }
+        if (!write_ok) {
             s_stats.spk_underrun++;
             vTaskDelay(pdMS_TO_TICKS(10));
         } else if (esp_timer_get_time() - t0 < 2000) {
@@ -324,6 +352,12 @@ void set_volume(uint8_t p) {
     s_cached_gain.store(wt::volume_gain(p), std::memory_order_relaxed);
 }
 uint8_t volume() { return s_volume.load(std::memory_order_relaxed); }
+
+void set_prompt_volume(uint8_t p) {
+    p = p > 100 ? 100 : p;
+    s_prompt_volume.store(p, std::memory_order_relaxed);
+}
+uint8_t prompt_volume() { return s_prompt_volume.load(std::memory_order_relaxed); }
 
 void set_recording_vm(bool on) { s_recording_vm.store(on, std::memory_order_relaxed); }
 bool recording_vm() { return s_recording_vm.load(std::memory_order_relaxed); }

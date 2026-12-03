@@ -34,6 +34,8 @@ bool loopback();
 
 void set_volume(uint8_t percent);
 uint8_t volume();
+void set_prompt_volume(uint8_t percent);
+uint8_t prompt_volume();
 
 // Feedback beep, mixed into the speaker output.
 void tone(uint16_t freq, uint16_t ms, uint16_t amp = 450);

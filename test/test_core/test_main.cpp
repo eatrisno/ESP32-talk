@@ -1700,6 +1700,56 @@ void test_silent_tail_makes_end_of_over_concealment_silent() {
     TEST_ASSERT_LESS_THAN(200, peak);
 }
 
+void test_voice_gate_rejects_wind_gust_and_opens_on_speech() {
+    VoiceGate g;
+    std::vector<int16_t> quiet(kFrameSamples, 0);
+    uint32_t r = 17;
+    for (int i = 0; i < 30; i++) {
+        for (auto& s : quiet) { r = r * 1103515245 + 12345; s = static_cast<int16_t>(((r >> 16) % 101) - 50); }
+        g.update(quiet.data(), quiet.size());
+    }
+
+    // Sudden loud 85 Hz wind buffeting gust (amp 3500): must be rejected (0 frames opened)
+    auto wind = tone(8000, 85, 3500, kFrameSamples);
+    for (int i = 0; i < 10; i++) {
+        TEST_ASSERT_FALSE(g.update(wind.data(), wind.size()));
+        TEST_ASSERT_TRUE(g.wind_rejected());
+    }
+
+    // Normal human speech at 450 Hz immediately opens the gate
+    auto speech = tone(8000, 450, 4500, kFrameSamples);
+    TEST_ASSERT_TRUE(g.update(speech.data(), speech.size()));
+    TEST_ASSERT_FALSE(g.wind_rejected());
+}
+
+void test_tx_power_backoff_close_mid_far_and_loss_override() {
+    AdaptiveRateController ctrl;
+    PhyRate rate = PhyRate::LR_250K;
+
+    // Close range (-25 dBm), clean link -> backs off to 32 qdBm (8.0 dBm)
+    LinkSample close_s{1000, 1, false, -25, 20, 0, 0};
+    rate = ctrl.update(rate, close_s);
+    TEST_ASSERT_EQUAL_INT8(32, ctrl.recommended_tx_power_qdbm(84, close_s));
+
+    // Mid range (-55 dBm), clean link -> 52 qdBm (13.0 dBm)
+    ctrl.reset();
+    LinkSample mid_s{2000, 1, false, -55, 20, 0, 0};
+    rate = ctrl.update(PhyRate::LR_500K, mid_s);
+    TEST_ASSERT_EQUAL_INT8(52, ctrl.recommended_tx_power_qdbm(84, mid_s));
+
+    // Far range (-72 dBm) -> full 84 qdBm (20.0 dBm)
+    ctrl.reset();
+    LinkSample far_s{3000, 1, false, -72, 20, 0, 0};
+    rate = ctrl.update(PhyRate::LR_250K, far_s);
+    TEST_ASSERT_EQUAL_INT8(84, ctrl.recommended_tx_power_qdbm(84, far_s));
+
+    // Close range (-30 dBm) BUT relayed peer present -> full 84 qdBm
+    ctrl.reset();
+    LinkSample relay_s{4000, 1, true, -30, 20, 0, 0};
+    ctrl.update(PhyRate::LR_250K, relay_s);
+    TEST_ASSERT_EQUAL_INT8(84, ctrl.recommended_tx_power_qdbm(84, relay_s));
+}
+
 }  // namespace
 
 void setUp() {}
@@ -1781,5 +1831,7 @@ int main() {
     RUN_TEST(test_jittered_retry_backoff_bounds);
     RUN_TEST(test_adaptive_rate_controller_hysteresis_cooldown_and_bulk_sizing);
     RUN_TEST(test_voicemail_v2_batch_roundtrip_and_v1_distinction);
+    RUN_TEST(test_voice_gate_rejects_wind_gust_and_opens_on_speech);
+    RUN_TEST(test_tx_power_backoff_close_mid_far_and_loss_override);
     return UNITY_END();
 }

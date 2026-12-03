@@ -10,28 +10,48 @@
 namespace wt {
 
 bool VoiceGate::update(const int16_t* x, size_t n) {
-    // float is sufficient: max 32767²×320 ≈ 3.4e11, well within float precision for relative comparisons.
+    // Compute wideband energy + 1st-difference (high-frequency) energy + zero-crossings in O(N)
+    // to reject sub-200 Hz wind buffeting / mic handling rumble before opening TX.
     float acc = 0.f;
-    for (size_t i = 0; i < n; i++) acc += static_cast<float>(x[i]) * static_cast<float>(x[i]);
+    float hf_acc = 0.f;
+    int zcr = 0;
+    for (size_t i = 0; i < n; i++) {
+        float cur = static_cast<float>(x[i]);
+        acc += cur * cur;
+        if (i > 0) {
+            float prev = static_cast<float>(x[i - 1]);
+            float diff = cur - prev;
+            hf_acc += diff * diff;
+            if ((x[i] >= 0 && x[i - 1] < 0) || (x[i] < 0 && x[i - 1] >= 0)) zcr++;
+        }
+    }
     rms_ = n ? sqrtf(acc / static_cast<float>(n)) : 0.f;
     if (frames_ < 25) {  // first second: take the quietest frame as the floor, send nothing
         floor_ = frames_ == 0 || rms_ < floor_ ? rms_ : floor_;
-        if (floor_ < 30.f) floor_ = 30.f;
+        if (floor_ < 35.f) floor_ = 35.f;
         frames_++;
         speech_now_ = false;
+        wind_rejected_ = false;
         return false;
     }
-    // Noise floor: falls fast. It rises (about 3 dB/s) only while the gate is closed, so
-    // sustained speech or singing cannot lift the floor up to itself and close the gate;
-    // a steady fan or hiss still gets learned within a few seconds of the gate closing.
+
+    // Low-frequency wind / rumble signature: dominant energy below ~200 Hz
+    // (for 300 Hz speech fundamental at 8 kHz, hf_acc/acc >= 0.055 and zcr >= 20;
+    //  for <=140 Hz wind buffeting, hf_acc/acc <= 0.012 and zcr <= 11).
+    bool is_low_wind = (acc > 1.f) && (hf_acc < 0.025f * acc) && (zcr < 15);
+    wind_rejected_ = is_low_wind;
+
+    // Noise floor: falls fast. Rises (~3 dB/s) while gate is closed or during low wind
+    // so steady fan/wind adapts quickly without clipping sustained speech.
     if (rms_ < floor_) floor_ += (rms_ - floor_) * 0.3f;
-    else if (hang_ == 0) floor_ *= 1.0139f;
+    else if (hang_ == 0 || is_low_wind) floor_ *= 1.0139f;
     else if (open_frames_ > kMaxOpenFrames) floor_ *= 1.0139f;  // stuck open on noise
-    if (floor_ < 30.f) floor_ = 30.f;
-    const float kAbsMin = 100.f;              // about -50 dBFS, responsive to softer headset mics
-    float thr = floor_ * 2.0f;                // 6 dB above the floor
+    if (floor_ < 35.f) floor_ = 35.f;
+
+    const float kAbsMin = 160.f;              // ~ -46 dBFS: ignores quiet room/VBUS hiss
+    float thr = floor_ * 2.4f;                // ~7.6 dB above learned noise floor
     if (thr < kAbsMin) thr = kAbsMin;
-    speech_now_ = rms_ > thr;
+    speech_now_ = !is_low_wind && (rms_ > thr);
     if (speech_now_) hang_ = kHangFrames;
     else if (hang_ > 0) hang_--;
     open_frames_ = hang_ > 0 ? open_frames_ + 1 : 0;

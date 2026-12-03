@@ -46,6 +46,7 @@ extern "C" void app_main() {
     uint8_t ch = cfg::kDefaultChannel;
     uint8_t backup_ch = cfg::kDefaultBackupChannel;
     audio::set_volume(board_io::nvs_u8("vol", cfg::kDefaultVolume));
+    audio::set_prompt_volume(board_io::nvs_u8("pvol", cfg::kDefaultPromptVolume));
 
     uint32_t session = board_io::next_session();
     if (!session) {

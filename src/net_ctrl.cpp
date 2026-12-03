@@ -112,6 +112,10 @@ void update_adaptive_rate(uint32_t now) {
     wt::PhyRate next = s_rate_ctrl.update(cur, sample);
     radio::set_bulk_loss_degraded(s_rate_ctrl.bulk_loss_degraded());
 
+    if (cfg::kTxPowerBackoff) {
+        radio::set_tx_power_qdbm(s_rate_ctrl.recommended_tx_power_qdbm(cfg::kTxPowerQdBm, sample));
+    }
+
     if (!s_adaptive_rate) return;
     if (next != cur) {
         radio::set_rate_mode(static_cast<radio::RateMode>(next));
@@ -235,7 +239,11 @@ void handle_config(const radio::Rx& rx) {
     xSemaphoreGive(s_mtx);
     if (!newer) return;
 
-    if (!cp.adaptive) radio::set_rate_mode(static_cast<radio::RateMode>(cp.rate));
+    if (!cp.adaptive) {
+        radio::set_rate_mode(static_cast<radio::RateMode>(cp.rate));
+        board_io::nvs_put_u8("rate_m", cp.rate);
+    }
+    board_io::nvs_put_u8("adap", cp.adaptive ? 1 : 0);
     save_cfg_stamp();
     ESP_LOGI(TAG, "group config from %08lx: rate %s%s (stamp %lu)",
              (unsigned long)cp.sender,
@@ -265,6 +273,17 @@ void init(uint8_t primary_ch, uint8_t backup_ch) {
     s_backup_ch = backup_ch;
     s_debug_audio = (board_io::nvs_u8("dbg", 0) != 0);
     s_repeater_mode = (board_io::nvs_u8("rep", 0) != 0);
+    s_adaptive_rate = (board_io::nvs_u8("adap", 1) != 0);
+    if (!s_adaptive_rate) {
+        uint8_t saved_rate = board_io::nvs_u8("rate_m", static_cast<uint8_t>(radio::RATE_LR_250K));
+        if (saved_rate <= static_cast<uint8_t>(radio::RATE_1M_L)) {
+            radio::set_rate_mode(static_cast<radio::RateMode>(saved_rate));
+        }
+    }
+    uint8_t saved_plock = board_io::nvs_u8("plock", 0);
+    if (saved_plock <= 2) {
+        radio::set_payload_lock(static_cast<radio::PayloadLock>(saved_plock));
+    }
     radio::set_repeater_mode(s_repeater_mode);
     if (s_repeater_mode) {
         ESP_LOGI(TAG, "Mode: ACTIVE REPEATER (Fast mesh range extender)");
@@ -293,7 +312,10 @@ void set_debug_audio(bool on) {
     board_io::nvs_put_u8("dbg", on ? 1 : 0);
 }
 bool adaptive_rate() { return s_adaptive_rate; }
-void set_adaptive_rate(bool on) { s_adaptive_rate = on; }
+void set_adaptive_rate(bool on) {
+    s_adaptive_rate = on;
+    board_io::nvs_put_u8("adap", on ? 1 : 0);
+}
 uint8_t primary_channel() { return s_primary_ch; }
 uint8_t backup_channel() { return s_backup_ch; }
 void set_backup_channel(uint8_t ch) {

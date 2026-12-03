@@ -46,6 +46,10 @@ public:
     // capped to <=230 B (<=250 B OTA) on LR_250K or when retries/loss rise.
     size_t recommended_bulk_plain(PhyRate rate, bool espnow_v2_available) const;
 
+    // Automatic TX power backoff (quarter-dBm: 32 = 8 dBm, 52 = 13 dBm, max_qdbm = 20 dBm)
+    // when all active peers are direct, loss-free, and at close range.
+    int8_t recommended_tx_power_qdbm(int8_t max_qdbm, const LinkSample& s) const;
+
 private:
     bool     rssi_init_ = false;
     float    rssi_ema_ = -80.f;

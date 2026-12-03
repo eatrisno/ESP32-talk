@@ -94,6 +94,7 @@ static Raw s_rx_stage;
 static Tx  s_tx_stage;
 
 static RateMode s_rate_mode = cfg::kLongRange ? RATE_LR_250K : RATE_1M_L;
+static int8_t s_cur_tx_qdbm = cfg::kTxPowerQdBm;
 
 uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
 
@@ -780,6 +781,15 @@ bool set_rate_mode(RateMode mode) {
     s_rate_mode = mode;
     ESP_LOGI(TAG, "PHY rate switched to: %s", rate_mode_str(mode));
     return true;
+}
+
+void set_tx_power_qdbm(int8_t qdbm) {
+    if (qdbm < 8) qdbm = 8;
+    if (qdbm > cfg::kTxPowerQdBm) qdbm = cfg::kTxPowerQdBm;
+    if (qdbm == s_cur_tx_qdbm) return;
+    if (esp_wifi_set_max_tx_power(qdbm) == ESP_OK) {
+        s_cur_tx_qdbm = qdbm;
+    }
 }
 
 }  // namespace radio

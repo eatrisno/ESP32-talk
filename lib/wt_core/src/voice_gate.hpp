@@ -20,6 +20,7 @@ public:
     // This frame itself is above the speech threshold (not just held open by the hangover).
     // The AGC adapts only on these, so the tail of hiss after a word does not raise the gain.
     bool speech_now() const { return speech_now_; }
+    bool wind_rejected() const { return wind_rejected_; }
     float noise_floor() const { return floor_; }
     float last_rms() const { return rms_; }
 
@@ -30,6 +31,7 @@ private:
     int open_frames_ = 0;
     int frames_ = 0;
     bool speech_now_ = false;
+    bool wind_rejected_ = false;
 };
 
 // Runs a 1 kHz test tone through the whole voice path (mic rate -> 8 kHz -> ADPCM -> frame

@@ -66,6 +66,7 @@ uint32_t espnow_version();
 bool set_rate_mode(RateMode mode);
 RateMode rate_mode();
 const char* rate_mode_str(RateMode mode);
+void set_tx_power_qdbm(int8_t qdbm);
 
 void set_payload_lock(PayloadLock lock);
 PayloadLock payload_lock();

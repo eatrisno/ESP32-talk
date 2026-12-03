@@ -110,4 +110,13 @@ size_t AdaptiveRateController::recommended_bulk_plain(PhyRate rate, bool espnow_
     return kMaxPlainV2;
 }
 
+int8_t AdaptiveRateController::recommended_tx_power_qdbm(int8_t max_qdbm, const LinkSample& s) const {
+    if (s.active_direct_peers <= 0 || s.has_relayed_peer || !rssi_init_ || bulk_loss_degraded()) {
+        return max_qdbm;
+    }
+    if (rssi_ema_ >= -45.f) return 32;  // 8.0 dBm (6.3 mW): eliminates close-range USB VBUS RF buzz
+    if (rssi_ema_ >= -60.f) return 52;  // 13.0 dBm (20 mW): clean indoor range
+    return max_qdbm;                    // full 20.0 dBm (100 mW)
+}
+
 }  // namespace wt

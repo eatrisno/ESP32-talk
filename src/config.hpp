@@ -37,6 +37,7 @@ constexpr uint32_t kMaxTalkMs = 0;              // 0 = disabled (never auto-mute
 // When true: stream audio continuously while ON even during complete silence.
 constexpr bool     kContinuousStream = false;
 constexpr uint8_t  kDefaultVolume = 70;
+constexpr uint8_t  kDefaultPromptVolume = 28;   // softer narrative voice prompts (~ -14 dB below full scale)
 
 // Network key: 16 bytes, same on every node. Set WT_NETWORK_KEY_HEX (32 hex chars) as a
 // build flag, see README. The fallback key is public: anyone can join a group using it.

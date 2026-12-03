@@ -106,10 +106,10 @@ void print_status() {
     audio::Stats a = audio::stats();
     char name[12];
     board_io::copy_node_name(name, sizeof name);
-    printf("\n%s  node %08lx  ch %u [STATIC LOCK Ch 13, IMA ADPCM]  vol %u%%  "
+    printf("\n%s  node %08lx  ch %u [STATIC LOCK Ch 13, IMA ADPCM]  vol %u%% (pvol %u%%)  "
            "mic %s  mode %s%s%s%s\n",
            name, (unsigned long)radio::self_id(), radio::channel(),
-           audio::volume(), audio::talking() ? "OPEN" : "muted",
+           audio::volume(), audio::prompt_volume(), audio::talking() ? "OPEN" : "muted",
            net_ctrl::ptt_mode() ? "PTT" : "VOX Hands-Free",
            net_ctrl::repeater_mode() ? "  [REPEATER]" : "",
            net_ctrl::debug_audio() ? "  [DEBUG AUDIO]" : "  [QUIET AUDIO]",
@@ -264,6 +264,7 @@ void help() {
         "  repeater   toggle active repeater mode\n"
         "  debug      toggle quiet mode vs verbose debug alerts\n"
         "  + / -      volume\n"
+        "  pvol [0..100] narrative voice prompt volume (saved to NVS)\n"
         "  p          ping all nodes\n"
         "  s          status, peers, counters\n"
         "  sig / rssi show peer signal strength\n"
@@ -344,6 +345,23 @@ void handle_line(char* line) {
         net_ctrl::volume_step(+10);
     } else if (!strcmp(line, "-")) {
         net_ctrl::volume_step(-10);
+    } else if (!strncmp(line, "pvol", 4)) {
+        char* arg = line + 4;
+        while (*arg == ' ') arg++;
+        if (isdigit(static_cast<unsigned char>(*arg))) {
+            int pv = atoi(arg);
+            if (pv < 0) pv = 0;
+            if (pv > 100) pv = 100;
+            audio::set_prompt_volume(static_cast<uint8_t>(pv));
+            board_io::nvs_put_u8("pvol", static_cast<uint8_t>(pv));
+            printf("Narrative prompt volume set to: %u%% (saved to NVS)\n", audio::prompt_volume());
+            if (pv > 0) {
+                audio::prompt_clear();
+                audio::prompt(wt::PROMPT_READY);
+            }
+        } else {
+            printf("Narrative prompt volume: %u%%\nUsage: pvol <0..100>\n", audio::prompt_volume());
+        }
     } else if (!strcmp(line, "p")) {
         net_ctrl::send_ping();
     } else if (!strcmp(line, "s")) {
@@ -379,15 +397,18 @@ void handle_line(char* line) {
         if (!strcmp(line, "rate 1m") || !strcmp(line, "rate 1")) {
             net_ctrl::set_adaptive_rate(false);
             radio::set_rate_mode(radio::RATE_1M_L);
-            printf("PHY Rate set to: %s (Adaptive OFF)\n", radio::rate_mode_str(radio::RATE_1M_L));
+            board_io::nvs_put_u8("rate_m", static_cast<uint8_t>(radio::RATE_1M_L));
+            printf("PHY Rate set to: %s (Adaptive OFF, saved to NVS)\n", radio::rate_mode_str(radio::RATE_1M_L));
         } else if (!strcmp(line, "rate 500k") || !strcmp(line, "rate 500")) {
             net_ctrl::set_adaptive_rate(false);
             radio::set_rate_mode(radio::RATE_LR_500K);
-            printf("PHY Rate set to: %s (Adaptive OFF)\n", radio::rate_mode_str(radio::RATE_LR_500K));
+            board_io::nvs_put_u8("rate_m", static_cast<uint8_t>(radio::RATE_LR_500K));
+            printf("PHY Rate set to: %s (Adaptive OFF, saved to NVS)\n", radio::rate_mode_str(radio::RATE_LR_500K));
         } else if (!strcmp(line, "rate 250k") || !strcmp(line, "rate 250")) {
             net_ctrl::set_adaptive_rate(false);
             radio::set_rate_mode(radio::RATE_LR_250K);
-            printf("PHY Rate set to: %s (Adaptive OFF)\n", radio::rate_mode_str(radio::RATE_LR_250K));
+            board_io::nvs_put_u8("rate_m", static_cast<uint8_t>(radio::RATE_LR_250K));
+            printf("PHY Rate set to: %s (Adaptive OFF, saved to NVS)\n", radio::rate_mode_str(radio::RATE_LR_250K));
         } else if (!strcmp(line, "rate auto")) {
             net_ctrl::set_adaptive_rate(true);
             printf("Adaptive PHY Rate: ENABLED (LR 250k <-> LR 500k <-> 1M_L with RSSI+retry+cooldown)\n");
@@ -407,13 +428,16 @@ void handle_line(char* line) {
         while (*arg == ' ') arg++;
         if (!strcmp(arg, "auto")) {
             radio::set_payload_lock(radio::PayloadLock::Auto);
+            board_io::nvs_put_u8("plock", static_cast<uint8_t>(radio::PayloadLock::Auto));
             printf("Payload lock: AUTO (<=1470 B on clean 500k/1M, <=250 B on LR 250k)\n");
         } else if (!strcmp(arg, "250") || !strcmp(arg, "250b")) {
             radio::set_payload_lock(radio::PayloadLock::Fixed250B);
-            printf("Payload lock: FIXED 250 B (ESP-NOW v1.0)\n");
+            board_io::nvs_put_u8("plock", static_cast<uint8_t>(radio::PayloadLock::Fixed250B));
+            printf("Payload lock: FIXED 250 B (ESP-NOW v1.0, saved to NVS)\n");
         } else if (!strcmp(arg, "1470") || !strcmp(arg, "1470b")) {
             radio::set_payload_lock(radio::PayloadLock::Fixed1470B);
-            printf("Payload lock: FIXED 1470 B (ESP-NOW v2.0)\n");
+            board_io::nvs_put_u8("plock", static_cast<uint8_t>(radio::PayloadLock::Fixed1470B));
+            printf("Payload lock: FIXED 1470 B (ESP-NOW v2.0, saved to NVS)\n");
         } else {
             const char* cur = radio::payload_lock() == radio::PayloadLock::Fixed250B ? "250"
                             : (radio::payload_lock() == radio::PayloadLock::Fixed1470B ? "1470" : "auto");
