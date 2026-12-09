@@ -19,7 +19,7 @@ Peer* PeerTable::slot_for(uint32_t id, uint32_t now_ms) {
             break;
         }
         if (p.pinned) continue;  // never evict paired peers
-        if (!oldest || now_ms - p.last_ms > now_ms - oldest->last_ms) oldest = &p;
+        if (!oldest || age_ms(now_ms, p.last_ms) > age_ms(now_ms, oldest->last_ms)) oldest = &p;
     }
     // oldest is always non-null: peers_ has kMaxPeers > 0 entries, so at minimum
     // the first entry is taken as either a free slot or the LRU used slot. (D1)
@@ -33,7 +33,7 @@ Peer* PeerTable::slot_for(uint32_t id, uint32_t now_ms) {
 bool SessionMemory::newer(uint32_t sender, uint32_t session, uint32_t seq, uint32_t now_ms) const {
     for (const auto& x : e_) {
         if (!x.used || x.id != sender) continue;
-        if (now_ms - x.last_ms > kForgetMs) return true;
+        if (age_ms(now_ms, x.last_ms) > kForgetMs) return true;
         return session > x.session || (session == x.session && seq > x.seq);
     }
     return true;
@@ -49,9 +49,9 @@ void SessionMemory::put(uint32_t sender, uint32_t session, uint32_t seq, uint32_
     if (!slot) {  // full: forget the sender heard from longest ago
         slot = &e_[0];
         for (auto& x : e_)
-            if (now_ms - x.last_ms > now_ms - slot->last_ms) slot = &x;
+            if (age_ms(now_ms, x.last_ms) > age_ms(now_ms, slot->last_ms)) slot = &x;
     }
-    bool fresh_slot = !slot->used || slot->id != sender || now_ms - slot->last_ms > kForgetMs;
+    bool fresh_slot = !slot->used || slot->id != sender || age_ms(now_ms, slot->last_ms) > kForgetMs;
     if (fresh_slot || session > slot->session || (session == slot->session && seq > slot->seq)) {
         slot->session = session;
         slot->seq = seq;
@@ -90,7 +90,7 @@ bool PeerTable::accept(const Header& h, uint8_t hops, int8_t rssi, uint32_t now_
         // Nearest path evaluation:
         // Direct path is prioritized when healthy (>= -82 dBm), if we were already direct,
         // if no relay path exists, or if direct signal is better than relay signal.
-        if (rssi >= -82 || p->hops == 0 || (now_ms - p->last_ms > 3000) || rssi >= p->relay_rssi) {
+        if (rssi >= -82 || p->hops == 0 || (age_ms(now_ms, p->last_ms) > 3000) || rssi >= p->relay_rssi) {
             p->hops = 0;
             p->rssi = rssi;
             p->relay_id = 0;
@@ -102,7 +102,7 @@ bool PeerTable::accept(const Header& h, uint8_t hops, int8_t rssi, uint32_t now_
         p->relay_id = relay_id;
         // Seamlessly switch to relay if direct link is absent/stale (> 3s),
         // or if direct link has degraded (<-85 dBm) and relay provides a significantly stronger link (+6 dB)
-        bool direct_stale = (p->last_direct_ms == 0 || (now_ms - p->last_direct_ms > 3000));
+        bool direct_stale = (p->last_direct_ms == 0 || (age_ms(now_ms, p->last_direct_ms) > 3000));
         bool direct_weak = (p->direct_rssi < -85);
         if (is_new || direct_stale || (direct_weak && rssi > p->direct_rssi + 6)) {
             p->hops = hops;
@@ -127,7 +127,7 @@ void PeerTable::set_talking(uint32_t id, bool on) {
 
 void PeerTable::prune(uint32_t now_ms) {
     for (auto& p : peers_)
-        if (p.used && !p.pinned && now_ms - p.last_ms > kPeerTimeoutMs) p = Peer();
+        if (p.used && !p.pinned && age_ms(now_ms, p.last_ms) > kPeerTimeoutMs) p = Peer();
 }
 
 int PeerTable::count() const {
@@ -143,7 +143,7 @@ bool PeerTable::should_relay(uint32_t sender_id, int8_t rx_rssi, uint32_t now_ms
     bool needs_relay = false;
     for (const auto& p : peers_) {
         if (!p.used || p.id == sender_id) continue;
-        if (now_ms - p.last_ms > kPeerTimeoutMs) continue;
+        if (age_ms(now_ms, p.last_ms) > kPeerTimeoutMs) continue;
         active_others++;
         // If this other peer is reached via hops, or has weak downlink/uplink (< -78 dBm), it needs relay
         if (p.hops > 0 || p.rssi < -78 || (p.uplink_rssi != 0 && p.uplink_rssi < -78)) {
@@ -167,7 +167,7 @@ const Peer* PeerTable::get_nearest_peer_path(uint32_t id) const {
 bool PeerTable::has_weak_or_remote_peer(uint32_t now_ms, int8_t weak_rssi_dbm) const {
     for (const auto& p : peers_) {
         if (!p.used) continue;
-        if (now_ms - p.last_ms > kPeerTimeoutMs) continue;
+        if (age_ms(now_ms, p.last_ms) > kPeerTimeoutMs) continue;
         if (p.hops > 0 || p.rssi < weak_rssi_dbm || (p.uplink_rssi != 0 && p.uplink_rssi < weak_rssi_dbm)) {
             return true;
         }
@@ -269,7 +269,7 @@ TxPriority classify_tx_priority(uint8_t msg_type, size_t plain_len) {
         case MSG_PAIR_SYNC:
             return TxPriority::High;
         case MSG_AUDIO:
-        case MSG_AUDIO_FEC:
+        case MSG_VOICE:
         case MSG_PING:
         case MSG_PONG:
         case MSG_JOIN:

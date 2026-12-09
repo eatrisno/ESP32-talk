@@ -12,6 +12,13 @@ namespace wt {
 
 constexpr uint8_t kDefaultTtl = 3;   // origin + up to 2 relays
 constexpr int     kMaxPeers = 12;    // was 8; each Peer ~60B, +240B total
+// Age of a timestamp taken from the same millisecond clock. Timestamps are written by the radio
+// task and read by others: one taken a moment after `now` must count as age 0, not as a ~49-day
+// wrap of the unsigned difference (that made live peers look lost or prunable).
+inline uint32_t age_ms(uint32_t now, uint32_t t) {
+    int32_t d = static_cast<int32_t>(now - t);
+    return d > 0 ? static_cast<uint32_t>(d) : 0u;
+}
 constexpr uint32_t kPeerTimeoutMs = 120000; // 2 minutes: retain known peer MACs for unicast retries
 
 struct Peer {

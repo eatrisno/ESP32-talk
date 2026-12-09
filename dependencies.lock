@@ -1,4 +1,14 @@
 dependencies:
+  esphome/micro-opus:
+    component_hash: fa192a7bc21d7f3d2106c32a4273a2ccbee2840524eb5f98a79f984c7b7cbcab
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 0.3.6
   espressif/cmake_utilities:
     component_hash: 351350613ceafba240b761b4ea991e0f231ac7a9f59a9ee901f751bddc0bb18f
     dependencies:
@@ -48,10 +58,11 @@ dependencies:
       type: idf
     version: 5.5.0
 direct_dependencies:
+- esphome/micro-opus
 - espressif/cmake_utilities
 - espressif/led_strip
 - espressif/usb_host_hid
 - idf
-manifest_hash: 74eda98c712e3b05987de63be55d3812da9734eb86cd2f3d95ce4223281deaaa
+manifest_hash: 421e54a0ee37045e73f74930acc52bef9a9d98c5ab1568dac788762d0de503b5
 target: esp32s3
 version: 2.0.0

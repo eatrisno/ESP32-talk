@@ -45,3 +45,12 @@ CONFIG_ESP_TASK_WDT_TIMEOUT_S=5
 CONFIG_ESP_TASK_WDT_PANIC=y
 CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y
 CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y
+
+# Opus (esphome/micro-opus): FIXED-POINT. Measured on the S3: float build ~38 ms per 40 ms frame
+# (too slow for real time) and 19 KB of stack; fixed-point ~11 ms and 4 KB.
+# Codec state and scratch memory in PSRAM only: internal RAM stays for Wi-Fi/USB/stacks. Without
+# PSRAM Opus does not start and the node uses ADPCM (voice_codec.hpp).
+# CONFIG_OPUS_FLOATING_POINT is not set
+CONFIG_OPUS_THREADSAFE_PSEUDOSTACK=y
+CONFIG_OPUS_STATE_PSRAM_ONLY=y
+CONFIG_OPUS_PSEUDOSTACK_PSRAM_ONLY=y

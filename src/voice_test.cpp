@@ -4,13 +4,13 @@
 #include <cmath>
 #include <cstdio>
 
-#include "adpcm.hpp"
 #include "audio.hpp"
 #include "config.hpp"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "radio.hpp"
+#include "voice_codec.hpp"
 #include "voice_link.hpp"
 
 namespace voice_test {
@@ -31,8 +31,10 @@ void gen_task(void*) {
     for (size_t i = 0; i < wt::kFrameSamples; i++)
         pcm[i] = static_cast<int16_t>(3000.f * sinf(2.f * 3.14159265f * 400.f * i / 8000.f));
 
-    wt::AdpcmState enc;
-    wt::VoiceSender tx(cfg::kVoiceRedundancy);
+    static voice_codec::Encoder enc;  // created once; its working memory is per task run
+    bool opus = enc.init(cfg::kVoiceOpus);
+    enc.reset();
+    wt::VoiceSender tx;
     uint8_t voice_id = static_cast<uint8_t>(esp_random());
     uint16_t frame_no = static_cast<uint16_t>(esp_random());
     uint32_t sent = 0, rejected = 0;
@@ -40,25 +42,17 @@ void gen_task(void*) {
     TickType_t wake = xTaskGetTickCount();
 
     while (s_running && static_cast<int32_t>(now_ms() - s_stop_at_ms) < 0) {
-        wt::AudioPayload a;
-        uint8_t bytes[wt::kAdpcmBytes];
-        a.voice_id = voice_id;
-        a.frame_no = frame_no++;
-        a.adpcm_pred = enc.predictor;
-        a.adpcm_index = static_cast<uint8_t>(enc.index);
-        a.data_len = wt::adpcm_encode(pcm, wt::kFrameSamples, bytes, enc);
-        a.data = bytes;
-
-        if (audio::send_voice(tx, a)) sent++;  // same packets as live talk
+        wt::VoiceFrame f = enc.encode(pcm, voice_id, frame_no++);
+        if (audio::send_voice(tx, f)) sent++;  // same packets as live talk
         else rejected++;
         vTaskDelayUntil(&wake, pdMS_TO_TICKS(wt::kFrameMs));
     }
 
     audio::end_over(tx);
-    printf("vtest done: %lu ms, %lu voice frames queued, %lu rejected (TX backlog), redundancy: %s\n",
+    printf("vtest done: %lu ms, %lu voice frames queued, %lu rejected (TX backlog), codec %s, "
+           "copy +%d frames, slowest encode %.1f ms\n",
            (unsigned long)(now_ms() - t_start), (unsigned long)sent, (unsigned long)rejected,
-           cfg::kVoiceRedundancy == wt::VoiceSender::Mode::Resend ? "resend +3 frames"
-           : cfg::kVoiceRedundancy == wt::VoiceSender::Mode::Parity ? "XOR parity" : "none");
+           opus && enc.opus() ? "Opus 12k" : "ADPCM", wt::kResendDelayFrames, enc.max_us() / 1000.f);
     s_running = false;
     vTaskDelete(nullptr);
 }
@@ -70,7 +64,7 @@ bool start(uint32_t seconds) {
     if (seconds > 3600) seconds = 3600;
     s_stop_at_ms = now_ms() + seconds * 1000;
     if (s_running.exchange(true)) return true;  // already running: only the end time moves
-    if (xTaskCreatePinnedToCore(gen_task, "vtest", 4096, nullptr, 8, nullptr, 1) != pdPASS) {
+    if (xTaskCreatePinnedToCore(gen_task, "vtest", 8192, nullptr, 8, nullptr, 1) != pdPASS) {
         s_running = false;
         return false;
     }
@@ -90,12 +84,6 @@ void on_audio(uint32_t sender, uint16_t frame_no) {
     portEXIT_CRITICAL(&s_mux);
 }
 
-void on_fec(uint32_t sender, uint16_t frame_a, uint16_t frame_b) {
-    portENTER_CRITICAL(&s_mux);
-    if (sender == s_rx_sender) s_rx.on_fec(frame_a, frame_b);
-    portEXIT_CRITICAL(&s_mux);
-}
-
 void reset_stats() {
     portENTER_CRITICAL(&s_mux);
     s_rx.reset();
@@ -112,12 +100,11 @@ void print_stats() {
         printf("vstat: no voice frames received yet (run 'vtest <s>' on the other node)\n");
         return;
     }
-    printf("vstat from %08lx: expected %lu  received %lu (late copy %lu)  parity-recovered %lu  lost %lu  dup %lu\n"
-           "       delivery %.1f%% (late copies included), %.1f%% after parity  (longest gap on arrival %u frames = %u ms)\n",
+    printf("vstat from %08lx: expected %lu  received %lu (only via copy %lu)  lost %lu  dup %lu\n"
+           "       delivery %.1f%%  (longest gap on arrival %u frames = %u ms)\n",
            (unsigned long)sender, (unsigned long)st.expected(), (unsigned long)st.received(),
-           (unsigned long)st.filled_late(), (unsigned long)st.recovered(), (unsigned long)st.lost(),
-           (unsigned long)st.duplicates(),
-           st.pdr_raw(), st.pdr_fec(), st.max_gap(),
+           (unsigned long)st.filled_late(), (unsigned long)st.lost(), (unsigned long)st.duplicates(),
+           st.pdr(), st.max_gap(),
            static_cast<unsigned>(st.max_gap() * wt::kFrameMs));
 }
 

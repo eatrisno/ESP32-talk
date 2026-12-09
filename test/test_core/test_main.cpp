@@ -1355,66 +1355,60 @@ void test_nearest_path_route_selection() {
     TEST_ASSERT_EQUAL_UINT8_ARRAY(direct_mac, p->mac, 6);
 }
 
-void test_audio_fec_serialization_and_jitter_recovery() {
-    uint8_t data_a[wt::kAdpcmBytes], data_b[wt::kAdpcmBytes], parity[wt::kAdpcmBytes];
-    for (size_t i = 0; i < wt::kAdpcmBytes; i++) {
-        data_a[i] = static_cast<uint8_t>(i * 3 + 1);
-        data_b[i] = static_cast<uint8_t>(i * 7 + 5);
-        parity[i] = data_a[i] ^ data_b[i];
-    }
+void test_voice_packet_roundtrip_and_validation() {
+    uint8_t fa[kOpusBytes], fc[kOpusBytes];
+    for (size_t i = 0; i < kOpusBytes; i++) { fa[i] = static_cast<uint8_t>(i); fc[i] = static_cast<uint8_t>(200 - i); }
+    VoiceFrame f{7, 65535, CODEC_OPUS, static_cast<uint8_t>(kOpusBytes), fa};
+    VoiceFrame c{7, 65532, CODEC_OPUS, static_cast<uint8_t>(kOpusBytes), fc};  // 3 older, across the wrap
+    uint8_t pkt[kMaxPlainV1];
+    size_t n = write_voice(f, &c, pkt, sizeof pkt);
+    TEST_ASSERT_EQUAL_size_t(kVoiceHdr + 2 * kOpusBytes, n);  // 124 B: one packet per 40 ms
+    VoicePacket p;
+    TEST_ASSERT_TRUE(read_voice(pkt, n, p));
+    TEST_ASSERT_EQUAL_UINT8(7, p.frame.voice_id);
+    TEST_ASSERT_EQUAL_UINT16(65535, p.frame.frame_no);
+    TEST_ASSERT_EQUAL_UINT8(CODEC_OPUS, p.frame.codec);
+    TEST_ASSERT_EQUAL_MEMORY(fa, p.frame.data, kOpusBytes);
+    TEST_ASSERT_TRUE(p.has_copy);
+    TEST_ASSERT_EQUAL_UINT16(65532, p.copy.frame_no);
+    TEST_ASSERT_EQUAL_MEMORY(fc, p.copy.data, kOpusBytes);
 
-    wt::AudioFecPayload tx_fec;
-    tx_fec.voice_id = 42;
-    tx_fec.frame_a = 10;
-    tx_fec.frame_b = 11;
-    tx_fec.pred_a = -1234;
-    tx_fec.index_a = 15;
-    tx_fec.pred_b = 5678;
-    tx_fec.index_b = 22;
-    tx_fec.parity = parity;
-    tx_fec.parity_len = wt::kAdpcmBytes;
+    // Without copy.
+    n = write_voice(f, nullptr, pkt, sizeof pkt);
+    TEST_ASSERT_TRUE(read_voice(pkt, n, p));
+    TEST_ASSERT_FALSE(p.has_copy);
+    TEST_ASSERT_EQUAL_UINT8(kOpusBytes, p.frame.len);
 
-    uint8_t pkt[wt::kMaxPlain];
-    size_t len = wt::write_audio_fec(tx_fec, pkt, sizeof(pkt));
-    TEST_ASSERT_EQUAL_UINT(wt::kFecHdr + wt::kAdpcmBytes, len);
+    // A copy that does not match is refused (other over, other length, not older, too old).
+    VoiceFrame bad = c; bad.voice_id = 8;
+    TEST_ASSERT_EQUAL_size_t(0, write_voice(f, &bad, pkt, sizeof pkt));
+    bad = c; bad.len = kOpusBytes - 1;
+    TEST_ASSERT_EQUAL_size_t(0, write_voice(f, &bad, pkt, sizeof pkt));
+    bad = c; bad.frame_no = f.frame_no;
+    TEST_ASSERT_EQUAL_size_t(0, write_voice(f, &bad, pkt, sizeof pkt));
+    bad = c; bad.frame_no = static_cast<uint16_t>(f.frame_no - 16);
+    TEST_ASSERT_EQUAL_size_t(0, write_voice(f, &bad, pkt, sizeof pkt));
+    // Too small a buffer.
+    TEST_ASSERT_EQUAL_size_t(0, write_voice(f, &c, pkt, kVoiceHdr + 2 * kOpusBytes - 1));
 
-    wt::AudioFecPayload rx_fec;
-    TEST_ASSERT_TRUE(wt::read_audio_fec(pkt, len, rx_fec));
-    TEST_ASSERT_EQUAL_UINT8(42, rx_fec.voice_id);
-    TEST_ASSERT_EQUAL_UINT16(10, rx_fec.frame_a);
-    TEST_ASSERT_EQUAL_UINT16(11, rx_fec.frame_b);
-    TEST_ASSERT_EQUAL_INT16(-1234, rx_fec.pred_a);
-    TEST_ASSERT_EQUAL_UINT8(15, rx_fec.index_a);
-    TEST_ASSERT_EQUAL_INT16(5678, rx_fec.pred_b);
-    TEST_ASSERT_EQUAL_UINT8(22, rx_fec.index_b);
-    TEST_ASSERT_EQUAL_UINT(wt::kAdpcmBytes, rx_fec.parity_len);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(parity, rx_fec.parity, wt::kAdpcmBytes);
-
-    // Reject invalid ADPCM index > 88
-    pkt[7] = 89;
-    TEST_ASSERT_FALSE(wt::read_audio_fec(pkt, len, rx_fec));
-
-    // JitterBuffer XOR recovery: frame_a arrived, frame_b dropped
-    wt::JitterBuffer jb;
-    wt::AudioPayload pa;
-    pa.voice_id = 42;
-    pa.frame_no = 10;
-    pa.adpcm_pred = -1234;
-    pa.adpcm_index = 15;
-    pa.data = data_a;
-    pa.data_len = wt::kAdpcmBytes;
-    jb.put(pa);
-
-    TEST_ASSERT_TRUE(jb.has_frame(10));
-    TEST_ASSERT_FALSE(jb.has_frame(11));
-
-    const uint8_t* stored_a = jb.frame_data(10);
-    TEST_ASSERT_NOT_NULL(stored_a);
-    uint8_t recovered_b[wt::kAdpcmBytes];
-    for (size_t i = 0; i < wt::kAdpcmBytes; i++) {
-        recovered_b[i] = stored_a[i] ^ parity[i];
-    }
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(data_b, recovered_b, wt::kAdpcmBytes);
+    // Receiver rejects: unknown codec, odd body with a copy, truncated, bad ADPCM state.
+    n = write_voice(f, &c, pkt, sizeof pkt);
+    pkt[3] = static_cast<uint8_t>((pkt[3] & 0xF0) | 9);
+    TEST_ASSERT_FALSE(read_voice(pkt, n, p));
+    n = write_voice(f, &c, pkt, sizeof pkt);
+    TEST_ASSERT_FALSE(read_voice(pkt, n - 1, p));
+    TEST_ASSERT_FALSE(read_voice(pkt, kVoiceHdr, p));
+    uint8_t adpcm[kAdpcmBytes] = {};
+    AudioPayload a; a.voice_id = 1; a.frame_no = 5; a.adpcm_pred = -300; a.adpcm_index = 40;
+    a.data = adpcm; a.data_len = kAdpcmBytes;
+    uint8_t coded[kAdpcmCodedBytes];
+    VoiceFrame af = adpcm_frame(a, coded);
+    TEST_ASSERT_EQUAL_UINT8(kAdpcmCodedBytes, af.len);
+    n = write_voice(af, nullptr, pkt, sizeof pkt);
+    TEST_ASSERT_TRUE(read_voice(pkt, n, p));
+    TEST_ASSERT_EQUAL_UINT8(CODEC_ADPCM, p.frame.codec);
+    pkt[kVoiceHdr + 2] = 89;  // step index out of range
+    TEST_ASSERT_FALSE(read_voice(pkt, n, p));
 }
 
 void test_peer_table_pinned_survives_eviction_and_prune() {
@@ -1521,7 +1515,7 @@ void test_tx_priority_classification_and_v2_bulk_guardrail() {
     TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::High), static_cast<int>(classify_tx_priority(MSG_PAIR_BEACON, sizeof(PairPayload))));
 
     TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::Realtime), static_cast<int>(classify_tx_priority(MSG_AUDIO, kAudioHdr + kAdpcmBytes)));
-    TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::Realtime), static_cast<int>(classify_tx_priority(MSG_AUDIO_FEC, kFecHdr + kAdpcmBytes)));
+    TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::Realtime), static_cast<int>(classify_tx_priority(MSG_VOICE, kVoiceHdr + 2 * kOpusBytes)));
     TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::Realtime), static_cast<int>(classify_tx_priority(MSG_PING, 4)));
 
     TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::Bulk), static_cast<int>(classify_tx_priority(MSG_VOICEMAIL, sizeof(VoicemailPayload))));
@@ -1816,144 +1810,175 @@ void test_adaptive_rate_falls_back_when_direct_link_goes_quiet() {
     }
 }
 
-void test_fec_pairer_pairs_frames_and_parity_recovers_either() {
-    uint8_t da[kAdpcmBytes], db[kAdpcmBytes];
-    for (size_t i = 0; i < kAdpcmBytes; i++) {
-        da[i] = static_cast<uint8_t>(i * 7 + 1);
-        db[i] = static_cast<uint8_t>(255 - i * 3);
-    }
-    AudioPayload a, b;
-    a.voice_id = b.voice_id = 9;
-    a.frame_no = 100; a.adpcm_pred = -1234; a.adpcm_index = 17; a.data = da; a.data_len = kAdpcmBytes;
-    b.frame_no = 101; b.adpcm_pred = 555;   b.adpcm_index = 42; b.data = db; b.data_len = kAdpcmBytes;
-
-    FecPairer p;
-    AudioFecPayload f;
-    TEST_ASSERT_FALSE(p.push(a, f));  // first of the pair: nothing to send yet
-    TEST_ASSERT_TRUE(p.push(b, f));
-    TEST_ASSERT_EQUAL_UINT16(100, f.frame_a);
-    TEST_ASSERT_EQUAL_UINT16(101, f.frame_b);
-    TEST_ASSERT_EQUAL_INT16(-1234, f.pred_a);
-    TEST_ASSERT_EQUAL_UINT8(42, f.index_b);
-    for (size_t i = 0; i < kAdpcmBytes; i++) {
-        TEST_ASSERT_EQUAL_UINT8(da[i], f.parity[i] ^ db[i]);
-        TEST_ASSERT_EQUAL_UINT8(db[i], f.parity[i] ^ da[i]);
-    }
-
-    // Serialized and parsed back, the parity is unchanged.
-    uint8_t pkt[kMaxPlainV1];
-    size_t n = write_audio_fec(f, pkt, sizeof pkt);
-    TEST_ASSERT_EQUAL_size_t(kFecHdr + kAdpcmBytes, n);
-    AudioFecPayload g;
-    TEST_ASSERT_TRUE(read_audio_fec(pkt, n, g));
-    TEST_ASSERT_EQUAL_MEMORY(f.parity, g.parity, kAdpcmBytes);
-
-    // Next pair starts fresh; a talk-spurt change (voice_id) restarts the pairing.
-    TEST_ASSERT_FALSE(p.push(a, f));
-    b.voice_id = 10;
-    TEST_ASSERT_FALSE(p.push(b, f));
-    a.voice_id = 10;
-    a.frame_no = 102;
-    TEST_ASSERT_TRUE(p.push(a, f));
-    TEST_ASSERT_EQUAL_UINT16(101, f.frame_a);
-    TEST_ASSERT_EQUAL_UINT16(102, f.frame_b);
-
-    // A short frame never pairs (receiver only accepts full-size parity).
-    a.data_len = kAdpcmBytes - 1;
-    TEST_ASSERT_FALSE(p.push(a, f));
-}
-
-void test_stream_stats_counts_loss_recovery_and_gaps() {
+void test_stream_stats_counts_loss_copies_and_gaps() {
     StreamStats st;
-    TEST_ASSERT_EQUAL_FLOAT(100.f, st.pdr_raw());
+    TEST_ASSERT_EQUAL_FLOAT(100.f, st.pdr());
 
-    // 0..9 sent with parity pairs (0,1) (2,3) ... ; lose 3, and 6 and 7 together.
+    // 0..9 sent; 3, 6 and 7 lost on air.
     const uint16_t base = 65530;  // crosses the uint16 wrap
-    for (uint16_t k = 0; k < 10; k++) {
-        uint16_t fn = static_cast<uint16_t>(base + k);
-        if (k != 3 && k != 6 && k != 7) st.on_frame(fn);
-        if (k % 2 == 1) st.on_fec(static_cast<uint16_t>(fn - 1), fn);
-    }
+    for (uint16_t k = 0; k < 10; k++)
+        if (k != 3 && k != 6 && k != 7) st.on_frame(static_cast<uint16_t>(base + k));
     TEST_ASSERT_EQUAL_UINT32(10, st.expected());
     TEST_ASSERT_EQUAL_UINT32(7, st.received());
-    TEST_ASSERT_EQUAL_UINT32(1, st.recovered());   // 3 via (2,3); 6+7 both lost: unrecoverable
-    TEST_ASSERT_EQUAL_UINT32(2, st.lost());
+    TEST_ASSERT_EQUAL_UINT32(3, st.lost());
     TEST_ASSERT_EQUAL_UINT16(2, st.max_gap());
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 70.f, st.pdr_raw());
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 80.f, st.pdr_fec());
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 70.f, st.pdr());
 
-    // Duplicates are not counted twice; a late frame inside the window still counts.
+    // Duplicates are not counted twice; a late copy inside the window fills its frame.
     st.on_frame(static_cast<uint16_t>(base + 9));
     TEST_ASSERT_EQUAL_UINT32(1, st.duplicates());
     st.on_frame(static_cast<uint16_t>(base + 7));
     TEST_ASSERT_EQUAL_UINT32(8, st.received());
-    TEST_ASSERT_EQUAL_UINT32(1, st.lost());
-
-    // Lost second frame of a pair: the parity frame alone reveals and recovers it.
-    StreamStats t;
-    t.on_frame(10);
-    t.on_fec(10, 11);
-    TEST_ASSERT_EQUAL_UINT32(2, t.expected());
-    TEST_ASSERT_EQUAL_UINT32(1, t.recovered());
-    TEST_ASSERT_EQUAL_UINT32(0, t.lost());
+    TEST_ASSERT_EQUAL_UINT32(1, st.filled_late());
+    TEST_ASSERT_EQUAL_UINT32(2, st.lost());
 
     // A jump longer than the window still counts every skipped frame as lost.
-    t.on_frame(10 + 2 + 100);
-    TEST_ASSERT_EQUAL_UINT32(103, t.expected());
+    StreamStats t;
+    t.on_frame(10);
+    t.on_frame(10 + 101);
+    TEST_ASSERT_EQUAL_UINT32(102, t.expected());
     TEST_ASSERT_EQUAL_UINT32(100, t.lost());
 }
 
-void test_voice_sender_resend_order_delay_and_flush() {
-    VoiceSender tx(VoiceSender::Mode::Resend);
-    uint8_t d[kAdpcmBytes];
+VoiceFrame opus_frame(uint8_t voice, uint16_t no, uint8_t* buf) {
+    memset(buf, no & 0xFF, kOpusBytes);
+    return VoiceFrame{voice, no, CODEC_OPUS, static_cast<uint8_t>(kOpusBytes), buf};
+}
+
+void test_voice_sender_one_packet_with_delayed_copy() {
+    VoiceSender tx;
+    uint8_t buf[kOpusBytes];
     VoicePkt out[2];
-    auto frame = [&](uint8_t voice, uint16_t no) {
-        memset(d, no & 0xFF, sizeof d);
-        AudioPayload a;
-        a.voice_id = voice; a.frame_no = no; a.data = d; a.data_len = kAdpcmBytes;
-        return a;
-    };
-    // First kResendDelayFrames frames: only the frame itself.
+    VoicePacket p;
+    // First kResendDelayFrames frames: the frame alone.
     for (uint16_t no = 10; no < 10 + kResendDelayFrames; no++) {
-        TEST_ASSERT_EQUAL(1, tx.on_frame(frame(1, no), out));
+        TEST_ASSERT_EQUAL(1, tx.on_frame(opus_frame(1, no, buf), out));
         TEST_ASSERT_FALSE(out[0].redundant);
+        TEST_ASSERT_TRUE(read_voice(out[0].data, out[0].len, p));
+        TEST_ASSERT_FALSE(p.has_copy);
     }
-    // Then: copy of frame (no - D) first, byte-identical to when it was sent, then the new frame.
+    // Then ONE packet per frame: the frame plus an unchanged copy of frame (no - D).
     for (uint16_t no = 10 + kResendDelayFrames; no < 30; no++) {
-        TEST_ASSERT_EQUAL(2, tx.on_frame(frame(1, no), out));
-        AudioPayload c, f;
-        TEST_ASSERT_TRUE(out[0].redundant);
-        TEST_ASSERT_FALSE(out[1].redundant);
-        TEST_ASSERT_TRUE(read_audio(out[0].data, out[0].len, c));
-        TEST_ASSERT_TRUE(read_audio(out[1].data, out[1].len, f));
-        TEST_ASSERT_EQUAL_UINT16(no - kResendDelayFrames, c.frame_no);
-        TEST_ASSERT_EQUAL_UINT16(no, f.frame_no);
-        TEST_ASSERT_EQUAL_UINT8((no - kResendDelayFrames) & 0xFF, c.data[0]);
-        TEST_ASSERT_EQUAL_size_t(kAudioHdr + kAdpcmBytes, out[0].len);
+        TEST_ASSERT_EQUAL(1, tx.on_frame(opus_frame(1, no, buf), out));
+        TEST_ASSERT_FALSE(out[0].redundant);
+        TEST_ASSERT_EQUAL(kVoiceHdr + 2 * kOpusBytes, out[0].len);
+        TEST_ASSERT_TRUE(read_voice(out[0].data, out[0].len, p));
+        TEST_ASSERT_EQUAL_UINT16(no, p.frame.frame_no);
+        TEST_ASSERT_TRUE(p.has_copy);
+        TEST_ASSERT_EQUAL_UINT16(no - kResendDelayFrames, p.copy.frame_no);
+        TEST_ASSERT_EQUAL_UINT8((no - kResendDelayFrames) & 0xFF, p.copy.data[0]);  // bytes as sent then
     }
-    // End of the over: the last D frames' copies, oldest first.
-    VoicePkt p;
+    // End of the over: the last D frames' copies, oldest first, then nothing.
+    VoicePkt e;
     for (uint16_t no = 30 - kResendDelayFrames; no < 30; no++) {
-        TEST_ASSERT_EQUAL(1, tx.flush(p));
-        AudioPayload c;
-        TEST_ASSERT_TRUE(read_audio(p.data, p.len, c));
-        TEST_ASSERT_EQUAL_UINT16(no, c.frame_no);
+        TEST_ASSERT_EQUAL(1, tx.flush(e));
+        TEST_ASSERT_TRUE(e.redundant);
+        TEST_ASSERT_TRUE(read_voice(e.data, e.len, p));
+        TEST_ASSERT_EQUAL_UINT16(no, p.frame.frame_no);
     }
-    TEST_ASSERT_EQUAL(0, tx.flush(p));
+    TEST_ASSERT_EQUAL(0, tx.flush(e));
 
-    // A new over (voice_id) never resends frames of the previous one.
-    tx.on_frame(frame(1, 40), out);
-    TEST_ASSERT_EQUAL(1, tx.on_frame(frame(2, 0), out));
-    TEST_ASSERT_EQUAL(1, tx.on_frame(frame(2, 1), out));
+    // A new over (voice_id) never carries frames of the previous one.
+    tx.on_frame(opus_frame(1, 40, buf), out);
+    for (uint16_t no = 0; no < kResendDelayFrames; no++) {
+        TEST_ASSERT_EQUAL(1, tx.on_frame(opus_frame(2, no, buf), out));
+        TEST_ASSERT_TRUE(read_voice(out[0].data, out[0].len, p));
+        TEST_ASSERT_FALSE(p.has_copy);
+    }
+}
 
-    // Parity mode: frame, and every second frame a parity packet after it.
-    VoiceSender px(VoiceSender::Mode::Parity);
-    TEST_ASSERT_EQUAL(1, px.on_frame(frame(3, 0), out));
-    TEST_ASSERT_EQUAL(2, px.on_frame(frame(3, 1), out));
-    TEST_ASSERT_EQUAL(MSG_AUDIO, out[0].type);
-    TEST_ASSERT_EQUAL(MSG_AUDIO_FEC, out[1].type);
-    TEST_ASSERT_TRUE(out[1].redundant);
-    TEST_ASSERT_EQUAL(0, px.flush(p));
+void test_voice_sender_adpcm_copy_in_its_own_packet_first() {
+    // ADPCM frame + copy exceed one v1 packet: the copy goes in its own packet, before the frame.
+    VoiceSender tx;
+    uint8_t pcm_bytes[kAdpcmBytes] = {};
+    uint8_t coded[kAdpcmCodedBytes];
+    VoicePkt out[2];
+    VoicePacket p;
+    for (uint16_t no = 0; no < 8; no++) {
+        AudioPayload a; a.voice_id = 3; a.frame_no = no; a.data = pcm_bytes; a.data_len = kAdpcmBytes;
+        int n = tx.on_frame(adpcm_frame(a, coded), out);
+        TEST_ASSERT_EQUAL(no < kResendDelayFrames ? 1 : 2, n);
+        if (n == 2) {
+            TEST_ASSERT_TRUE(out[0].redundant);
+            TEST_ASSERT_TRUE(read_voice(out[0].data, out[0].len, p));
+            TEST_ASSERT_EQUAL_UINT16(no - kResendDelayFrames, p.frame.frame_no);
+            TEST_ASSERT_FALSE(out[1].redundant);
+        }
+        TEST_ASSERT_TRUE(read_voice(out[n - 1].data, out[n - 1].len, p));
+        TEST_ASSERT_EQUAL_UINT16(no, p.frame.frame_no);
+        TEST_ASSERT_TRUE(out[n - 1].len <= kMaxPlainV1);
+    }
+}
+
+// Fake Opus: "decodes" a packet to a constant = its first byte; concealment writes -1.
+struct FakeOpus : OpusBackend {
+    int decodes = 0, plcs = 0, resets = 0;
+    bool fail = false;
+    int decode(const uint8_t* d, size_t, int16_t* out, size_t n) override {
+        if (fail) return -1;
+        for (size_t i = 0; i < n; i++) out[i] = d ? d[0] : -1;
+        (d ? decodes : plcs)++;
+        return static_cast<int>(n);
+    }
+    void reset() override { resets++; }
+};
+
+void test_frame_decoder_opus_adpcm_and_concealment() {
+    FakeOpus opus;
+    FrameDecoder dec(&opus);
+    int16_t out[kFrameSamples];
+    CodedFrame f;
+    f.codec = CODEC_OPUS; f.len = kOpusBytes; f.data[0] = 50;
+    dec.decode(f, out);
+    TEST_ASSERT_EQUAL_INT16(50, out[kFrameSamples - 1]);
+    dec.conceal(out);  // after Opus, Opus conceals
+    TEST_ASSERT_EQUAL(1, opus.plcs);
+    TEST_ASSERT_EQUAL_INT16(-1, out[100]);
+    opus.fail = true;  // a frame Opus cannot decode is concealed, never garbage
+    dec.decode(f, out);
+    TEST_ASSERT_EQUAL_UINT32(1, dec.bad_frames());
+    opus.fail = false;
+    dec.reset();
+    TEST_ASSERT_EQUAL(1, opus.resets);
+
+    // ADPCM frames decode without Opus; a broken one is concealed.
+    FrameDecoder plain;
+    CodedFrame a;
+    a.codec = CODEC_ADPCM; a.len = kAdpcmCodedBytes;
+    plain.decode(a, out);
+    TEST_ASSERT_EQUAL_UINT32(0, plain.bad_frames());
+    a.data[2] = 99;
+    plain.decode(a, out);
+    TEST_ASSERT_EQUAL_UINT32(1, plain.bad_frames());
+    CodedFrame o; o.codec = CODEC_OPUS; o.len = 10;  // Opus without a backend: concealed
+    plain.decode(o, out);
+    TEST_ASSERT_EQUAL_UINT32(2, plain.bad_frames());
+}
+
+void test_jitter_hands_out_coded_frames_in_order() {
+    JitterBuffer jb;
+    uint8_t buf[kOpusBytes];
+    CodedFrame f;
+    uint32_t gen = jb.stream_gen();
+    for (uint16_t no = 100; no < 100 + JitterBuffer::kTargetDepth; no++) {
+        TEST_ASSERT_EQUAL(static_cast<int>(JitterBuffer::Next::Idle), static_cast<int>(jb.next(f)));
+        if (no != 101) jb.put(opus_frame(5, no, buf));
+    }
+    TEST_ASSERT_EQUAL(static_cast<int>(JitterBuffer::Next::Frame), static_cast<int>(jb.next(f)));
+    TEST_ASSERT_EQUAL_UINT8(CODEC_OPUS, f.codec);
+    TEST_ASSERT_EQUAL_UINT8(kOpusBytes, f.len);
+    TEST_ASSERT_EQUAL_UINT8(100, f.data[0]);
+    jb.put(opus_frame(5, 101, buf));  // its copy arrives in time
+    TEST_ASSERT_EQUAL(static_cast<int>(JitterBuffer::Next::Frame), static_cast<int>(jb.next(f)));
+    TEST_ASSERT_EQUAL_UINT8(101, f.data[0]);
+    TEST_ASSERT_EQUAL(static_cast<int>(JitterBuffer::Next::Frame), static_cast<int>(jb.next(f)));
+    TEST_ASSERT_EQUAL(static_cast<int>(JitterBuffer::Next::Frame), static_cast<int>(jb.next(f)));
+    // Nothing more: concealment for a while, then the stream ends (a new stream generation).
+    int missing = 0;
+    while (jb.next(f) == JitterBuffer::Next::Missing) missing++;
+    TEST_ASSERT_EQUAL(6, missing);
+    TEST_ASSERT_TRUE(jb.stream_gen() != gen);
+    TEST_ASSERT_EQUAL_UINT32(0, jb.lost());
 }
 
 // A frame lost on air is still played in order when its resend copy arrives 3 frames later
@@ -1979,6 +2004,31 @@ uint32_t jitter_loss_with_copy(bool copy) {
 void test_jitter_plays_frame_filled_by_late_resend_copy() {
     TEST_ASSERT_EQUAL_UINT32(0, jitter_loss_with_copy(true));
     TEST_ASSERT_EQUAL_UINT32(1, jitter_loss_with_copy(false));
+}
+
+// The radio task stamps a packet a moment after another task read the clock: that peer must look
+// just heard (age 0), never ~49 days old (pruned / "peer lost").
+void test_peer_age_never_wraps_for_a_newer_timestamp() {
+    TEST_ASSERT_EQUAL_UINT32(0, age_ms(1000, 1001));
+    TEST_ASSERT_EQUAL_UINT32(5, age_ms(1005, 1000));
+    TEST_ASSERT_EQUAL_UINT32(10, age_ms(5, 0xFFFFFFFBu));  // clock wrap still counts forward
+    PeerTable t;
+    Header h;
+    h.type = MSG_BEACON; h.sender = 0x1234; h.session = 1; h.seq = 1;
+    TEST_ASSERT_TRUE(t.accept(h, 0, -50, 50001, nullptr, 0));
+    t.prune(50000);  // "now" read 1 ms before the packet arrived
+    TEST_ASSERT_NOT_NULL(t.find(0x1234));
+    t.prune(50001 + kPeerTimeoutMs + 1);
+    TEST_ASSERT_NULL(t.find(0x1234));
+}
+
+// Live voice on air at LR 250k (measured 7.46 ms per Opus packet, 18.9% duty with one talker).
+void test_airtime_opus_voice_is_one_packet_under_20_percent() {
+    const size_t opus = kVoiceHdr + 2 * kOpusBytes;          // frame + copy
+    const size_t adpcm = kVoiceHdr + kAdpcmCodedBytes;       // fallback: frame and copy apart
+    TEST_ASSERT_UINT32_WITHIN(400, 7460, airtime_us(opus, 250));
+    TEST_ASSERT_TRUE(airtime_duty(opus, 250) < 0.20f);
+    TEST_ASSERT_TRUE(airtime_duty(adpcm, 250, 1.f) > 2.f * airtime_duty(opus, 250));
 }
 
 int main() {
@@ -2046,7 +2096,9 @@ int main() {
     RUN_TEST(test_max_range_proactive_audio_duplication);
     RUN_TEST(test_repeater_mode_and_fast_forwarding);
     RUN_TEST(test_nearest_path_route_selection);
-    RUN_TEST(test_audio_fec_serialization_and_jitter_recovery);
+    RUN_TEST(test_voice_packet_roundtrip_and_validation);
+    RUN_TEST(test_peer_age_never_wraps_for_a_newer_timestamp);
+    RUN_TEST(test_airtime_opus_voice_is_one_packet_under_20_percent);
     RUN_TEST(test_peer_table_pinned_survives_eviction_and_prune);
     RUN_TEST(test_peer_table_seed_pinned_and_whitelist);
     RUN_TEST(test_airtime_model_and_config_payload);
@@ -2061,9 +2113,11 @@ int main() {
     RUN_TEST(test_tx_power_backoff_close_mid_far_and_loss_override);
     RUN_TEST(test_additive_pair_roster_gossip_and_sync_payload);
     RUN_TEST(test_adaptive_rate_falls_back_when_direct_link_goes_quiet);
-    RUN_TEST(test_fec_pairer_pairs_frames_and_parity_recovers_either);
-    RUN_TEST(test_stream_stats_counts_loss_recovery_and_gaps);
-    RUN_TEST(test_voice_sender_resend_order_delay_and_flush);
+    RUN_TEST(test_stream_stats_counts_loss_copies_and_gaps);
+    RUN_TEST(test_voice_sender_one_packet_with_delayed_copy);
+    RUN_TEST(test_voice_sender_adpcm_copy_in_its_own_packet_first);
+    RUN_TEST(test_frame_decoder_opus_adpcm_and_concealment);
+    RUN_TEST(test_jitter_hands_out_coded_frames_in_order);
     RUN_TEST(test_jitter_plays_frame_filled_by_late_resend_copy);
     return UNITY_END();
 }

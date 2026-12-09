@@ -281,13 +281,13 @@ void action() {
             if (s_cfg_item == CFG_AUDIO) {
                 s_level = MENU_LEVEL_CONFIG_AUDIO;
                 s_audio_mode = AUDIO_MODE_1;
-                printf("[Menu -> Config -> Audio] Mode 1 (IMA ADPCM 32kbps)\n");
+                printf("[Menu -> Config -> Audio] Mode 1 (Opus 12 kbps, ADPCM fallback)\n");
                 announce_current_item();
             }
             break;
 
         case MENU_LEVEL_CONFIG_AUDIO: {
-            printf("[Config -> Audio] IMA ADPCM 32kbps active\n");
+            printf("[Config -> Audio] Opus 12 kbps active (ADPCM fallback)\n");
             audio::prompt_clear();
             audio::prompt(wt::PROMPT_AUDIO_MODE1);
             s_active = false;

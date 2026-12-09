@@ -1,6 +1,7 @@
 #pragma once
-// Zero-heat voice engine: mic -> 8 kHz IMA ADPCM (40 ms, <=250 B) -> radio,
-// and radio -> per-talker jitter buffers -> mixer -> speaker.
+// Voice engine: mic -> 8 kHz -> Opus 12 kbit/s (ADPCM fallback), 40 ms frames, one packet per
+// frame carrying a copy of the frame 120 ms older -> radio; and radio -> per-talker jitter
+// buffers -> decoders -> mixer -> speaker.
 // Every node in range is mixed automatically (conference), up to kMaxTalkers at once.
 #include <cstddef>
 #include <cstdint>
@@ -47,18 +48,22 @@ void prompt_clear();
 bool prompt_busy();
 
 // From the radio task.
+void on_voice(uint32_t sender, const wt::VoicePacket& p);
+// Legacy ADPCM payload (MSG_AUDIO from older firmware; local voicemail playback).
 void on_audio(uint32_t sender, const wt::AudioPayload& a);
-void on_fec(uint32_t sender, const wt::AudioFecPayload& f);
 
-// Sends one encoded frame with its redundancy (cfg::kVoiceRedundancy). Returns true if the frame
-// itself was queued. end_over() sends the resend copies still owed when an over ends.
-bool send_voice(wt::VoiceSender& tx, const wt::AudioPayload& a);
+// Sends one encoded frame (with the copy of the frame 120 ms older). Returns true if the frame
+// itself was queued. end_over() sends the copies still owed when an over ends.
+bool send_voice(wt::VoiceSender& tx, const wt::VoiceFrame& f);
 void end_over(wt::VoiceSender& tx);
 void clear_talker(uint32_t sender);
 
 struct Stats {
     uint32_t frames_sent, frames_gated, frames_played, lost, late, mic_bytes,
-             spk_underrun, fec_recovered;
+             spk_underrun;
+    uint32_t enc_max_us;  // slowest voice encode so far (budget: 40000 per frame)
+    uint32_t enc_slow_trips;  // overs that fell back to ADPCM because the core was too busy
+    bool opus_tx, opus_rx;  // sending Opus / all Opus decoders ready
     float agc_gain, noise_floor;
     int16_t mic_peak;   // largest raw mic sample in the last second (0 = digital silence)
     int talkers;

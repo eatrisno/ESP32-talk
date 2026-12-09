@@ -242,7 +242,7 @@ void send() {
     int active_peers = 0;
     radio::peers_lock();
     for (const wt::Peer* p = radio::peers().begin(); p != radio::peers().end(); ++p) {
-        if (p->used && (now - p->last_ms <= 15000)) active_peers++;
+        if (p->used && (wt::age_ms(now, p->last_ms) <= 15000)) active_peers++;
     }
     radio::peers_unlock();
 
@@ -406,7 +406,7 @@ void tick(uint32_t now) {
         bool has_peer = false;
         radio::peers_lock();
         for (const wt::Peer* p = radio::peers().begin(); p != radio::peers().end(); ++p) {
-            if (p->used && (now - p->last_ms <= 15000)) {
+            if (p->used && (wt::age_ms(now, p->last_ms) <= 15000)) {
                 has_peer = true;
                 break;
             }
@@ -437,7 +437,7 @@ void radar_check() {
     radio::peers_lock();
     for (const wt::Peer* p = radio::peers().begin(); p != radio::peers().end(); ++p) {
         if (!p->used) continue;
-        uint32_t age = (now - p->last_ms) / 1000;
+        uint32_t age = wt::age_ms(now, p->last_ms) / 1000;
         if (age > 15) continue;
         PeerInfo& pi = active[count++];
         memcpy(pi.name, p->name, sizeof pi.name);

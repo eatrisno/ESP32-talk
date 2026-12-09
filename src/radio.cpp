@@ -305,7 +305,7 @@ bool transmit(const uint8_t* frame, size_t len, bool force_broadcast = false, ui
         xSemaphoreTake(s_peers_mtx, portMAX_DELAY);
         uint32_t now = now_ms();
         for (const wt::Peer* p = s_peers.begin(); p != s_peers.end(); ++p) {
-            if (p->used && (now - p->last_ms <= kUnicastFreshMs)) {
+            if (p->used && (wt::age_ms(now, p->last_ms) <= kUnicastFreshMs)) {
                 if (mac_valid(p->mac) && n_direct < wt::kMaxPeers) {
                     bool already = false;
                     for (int j = 0; j < n_direct; j++) {
@@ -322,7 +322,7 @@ bool transmit(const uint8_t* frame, size_t len, bool force_broadcast = false, ui
 
     wt::Header h;
     bool has_hdr = wt::read_header(frame, len, h);
-    bool is_audio = has_hdr && (h.type == wt::MSG_AUDIO || h.type == wt::MSG_AUDIO_FEC);
+    bool is_audio = has_hdr && (h.type == wt::MSG_VOICE || h.type == wt::MSG_AUDIO);
     bool is_bcast_type = has_hdr &&
         (h.type == wt::MSG_BEACON || h.type == wt::MSG_DISTRESS ||
          h.type == wt::MSG_PAIR_BEACON || h.type == wt::MSG_PAIR_ACK || h.type == wt::MSG_PAIR_SYNC);
@@ -423,9 +423,9 @@ void handle_raw(Raw& r) {
             do_relay = s_peers.should_relay(h.sender, r.rssi, now_ms());
             xSemaphoreGive(s_peers_mtx);
         }
-        // A voice frame goes out twice (frame + resend copy): forward it only once, whichever copy
-        // arrives first, so relaying does not double the airtime.
-        if (do_relay && h.type == wt::MSG_AUDIO && rx.len >= 3) {
+        // A voice frame goes out twice (in its own packet, and as the copy in a later one; the
+        // last copies of an over alone): forward each frame number once, so relaying never doubles.
+        if (do_relay && (h.type == wt::MSG_VOICE || h.type == wt::MSG_AUDIO) && rx.len >= 3) {
             do_relay = !audio_relayed_before(h.sender, rx.plain[0],
                                              static_cast<uint16_t>(rx.plain[1] | rx.plain[2] << 8));
         }
@@ -451,7 +451,7 @@ void send_tx_item(uint8_t type, const uint8_t* dest_mac, const uint8_t* plain, u
     bool is_explicit_dest = mac_valid(dest_mac);
     if (is_explicit_dest) {
         register_unicast_peer(dest_mac);
-        send_espnow(dest_mac, frame, n, type != wt::MSG_AUDIO, 0);
+        send_espnow(dest_mac, frame, n, type != wt::MSG_AUDIO && type != wt::MSG_VOICE, 0);
     } else {
         bool force_bcast = (type == wt::MSG_BEACON || type == wt::MSG_DISTRESS);
         transmit(frame, n, force_bcast, 0);
@@ -698,9 +698,8 @@ bool send_to(wt::MsgType type, const uint8_t* dest_mac, const uint8_t* plain, si
 
     wt::TxPriority prio = wt::classify_tx_priority(type, len);
 
-    // Bound the real-time audio backlog (~2.5 frames of frame + resend packets, ~50 ms of air)
-    // so TX stalls never accumulate lag.
-    if (type == wt::MSG_AUDIO && uxQueueMessagesWaiting(s_txq_rt) >= 5) {
+    // Bound the real-time voice backlog (~3 frames, ~25 ms of air) so TX stalls never pile up lag.
+    if ((type == wt::MSG_VOICE || type == wt::MSG_AUDIO) && uxQueueMessagesWaiting(s_txq_rt) >= 4) {
         return false;
     }
 

@@ -389,7 +389,7 @@ bool all_paired_healthy(uint32_t now) {
     if (ok) {
         for (uint8_t i = 0; i < s_group.count; i++) {
             const wt::Peer* pp = radio::peers().find(s_group.peers[i].id);
-            if (!pp || (now - pp->last_ms > 15000) || pp->hops > 0 || pp->rssi < -78) {
+            if (!pp || (wt::age_ms(now, pp->last_ms) > 15000) || pp->hops > 0 || pp->rssi < -78) {
                 ok = false;
                 break;
             }
@@ -405,7 +405,7 @@ bool any_paired_alive(uint32_t now, uint32_t max_age_ms) {
     radio::peers_lock();
     for (uint8_t i = 0; i < s_group.count; i++) {
         const wt::Peer* pp = radio::peers().find(s_group.peers[i].id);
-        if (pp && (now - pp->last_ms <= max_age_ms)) {
+        if (pp && (wt::age_ms(now, pp->last_ms) <= max_age_ms)) {
             alive = true;
             break;
         }

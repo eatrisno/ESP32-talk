@@ -7,6 +7,7 @@
 
 #include "airtime.hpp"
 #include "voice_test.hpp"
+#include "codec_bench.hpp"
 #include "audio.hpp"
 #include "board_io.hpp"
 #include "distress.hpp"
@@ -44,7 +45,7 @@ int snapshot_peers(StatusPeerRow* rows, int max_rows) {
         if (!p->used) continue;
         StatusPeerRow& r = rows[nrows++];
         r.id = p->id;
-        r.age = (now - p->last_ms) / 1000;
+        r.age = wt::age_ms(now, p->last_ms) / 1000;
         memcpy(r.name, p->name, sizeof r.name);
         r.rssi = p->rssi;
         r.uplink_rssi = p->uplink_rssi;
@@ -63,9 +64,9 @@ void print_signal_strength() {
     int count = 0;
     radio::peers_lock();
     for (const wt::Peer* p = radio::peers().begin(); p != radio::peers().end(); ++p) {
-        if (!p->used || (now - p->last_ms) > wt::kPeerTimeoutMs) continue;  // skip never-heard paired peers
+        if (!p->used || wt::age_ms(now, p->last_ms) > wt::kPeerTimeoutMs) continue;  // skip never-heard paired peers
         count++;
-        uint32_t age_s = (now - p->last_ms) / 1000;
+        uint32_t age_s = wt::age_ms(now, p->last_ms) / 1000;
         int down_pct = wt::rssi_to_percent(p->rssi);
         int up_pct = wt::rssi_to_percent(p->uplink_rssi);
         char name[16] = "";
@@ -112,9 +113,9 @@ void print_status() {
     audio::Stats a = audio::stats();
     char name[12];
     board_io::copy_node_name(name, sizeof name);
-    printf("\n%s  node %08lx  ch %u [STATIC LOCK Ch 13, IMA ADPCM]  vol %u%% (pvol %u%%)  "
+    printf("\n%s  node %08lx  ch %u [STATIC LOCK Ch 13, %s]  vol %u%% (pvol %u%%)  "
            "mic %s  mode %s%s%s%s\n",
-           name, (unsigned long)radio::self_id(), radio::channel(),
+           name, (unsigned long)radio::self_id(), radio::channel(), a.opus_tx ? "Opus 12k" : "ADPCM 32k",
            audio::volume(), audio::prompt_volume(), audio::talking() ? "OPEN" : "muted",
            net_ctrl::ptt_mode() ? "PTT" : "VOX Hands-Free",
            net_ctrl::repeater_mode() ? "  [REPEATER]" : "",
@@ -177,11 +178,12 @@ void print_status() {
            distress::active() ? "  [DISTRESS ACTIVE]" : "",
            distress::peer_id() != 0 ? "  [REMOTE SOS HEARD]" : "",
            voicemail::outbox_pending() ? "  [VOICE NOTE IN OUTBOX]" : "");
-    printf("  audio: sent %lu gated %lu fec-rec %lu played %lu lost %lu late %lu underrun %lu agc %.1fx\n",
-           (unsigned long)a.frames_sent, (unsigned long)a.frames_gated,
-           (unsigned long)a.fec_recovered, (unsigned long)a.frames_played,
-           (unsigned long)a.lost, (unsigned long)a.late,
-           (unsigned long)a.spk_underrun, a.agc_gain);
+    printf("  audio: sent %lu gated %lu played %lu lost %lu late %lu underrun %lu agc %.1fx\n",
+           (unsigned long)a.frames_sent, (unsigned long)a.frames_gated, (unsigned long)a.frames_played,
+           (unsigned long)a.lost, (unsigned long)a.late, (unsigned long)a.spk_underrun, a.agc_gain);
+    printf("  codec: send %s, Opus decode %s, slowest encode %.1f ms of 40, overload fallbacks %lu\n",
+           a.opus_tx ? "Opus 12k" : "ADPCM 32k", a.opus_rx ? "ready" : "UNAVAILABLE", a.enc_max_us / 1000.f,
+           (unsigned long)a.enc_slow_trips);
     auto hwm = [](const char* n) -> unsigned {
         TaskHandle_t h = xTaskGetHandle(n);
         return h ? static_cast<unsigned>(uxTaskGetStackHighWaterMark(h)) : 0u;
@@ -205,7 +207,7 @@ void print_telemetry() {
     printf("TELEM {\"node\":\"%s\",\"id\":\"%08lx\",\"ch\":%u,\"espnow_v\":%lu,\"rate\":\"%s\","
            "\"tx_dbm\":%.2f,\"volt_mv\":%u,\"temp_c\":%.1f,"
            "\"tx\":%lu,\"rx\":%lu,\"tx_fail\":%lu,\"tx_retries\":%lu,\"rx_drop\":%lu,\"relayed\":%lu,"
-           "\"max_bulk_b\":%u,\"audio_sent\":%lu,\"audio_gated\":%lu,\"fec_rec\":%lu,"
+           "\"max_bulk_b\":%u,\"audio_sent\":%lu,\"audio_gated\":%lu,\"opus\":%d,\"enc_max_us\":%lu,"
            "\"audio_lost\":%lu,\"audio_underrun\":%lu,\"peers\":[",
            name, (unsigned long)radio::self_id(), radio::channel(),
            (unsigned long)radio::espnow_version(),
@@ -215,7 +217,7 @@ void print_telemetry() {
            (unsigned long)r.tx_retries, (unsigned long)r.rx_drop, (unsigned long)r.relayed,
            static_cast<unsigned>(radio::max_bulk_plain_bytes() + wt::kHeaderLen + wt::kTagLen),
            (unsigned long)a.frames_sent, (unsigned long)a.frames_gated,
-           (unsigned long)a.fec_recovered,
+           a.opus_tx ? 1 : 0, (unsigned long)a.enc_max_us,
            (unsigned long)a.lost, (unsigned long)a.spk_underrun);
     for (int i = 0; i < nrows; i++) {
         printf("%s{\"name\":\"%s\",\"id\":\"%08lx\",\"rssi\":%d,\"up_rssi\":%d,"
@@ -289,10 +291,11 @@ void help() {
         "  rate [X]   PHY rate: 1m, 500k, 250k, auto\n"
         "  plock [X]  bulk payload lock: auto, 250, 1470\n"
         "  log [X]    packet logger: csv, json, off\n"
-        "  airtime    estimated airtime/duty per PHY rate (IMA ADPCM + v2 bulk)\n"
+        "  airtime    estimated airtime/duty per PHY rate (live voice + v2 bulk)\n"
         "  vtest [S]  stream a test voice signal for S seconds (default 30; 'vtest stop')\n"
         "  simloss N  bench test: drop N%% of received packets (0 = off, not saved)\n"
-        "  vstat [reset] voice frames received: delivery %%, parity recovery, longest gap\n"
+        "  vstat [reset] voice frames received: delivery %%, filled by copies, longest gap\n"
+        "  codecbench  time the voice codec on this chip (Opus encode/decode per 40 ms frame)\n"
         "  name X     set this node's name\n"
         "  loop       loopback test\n"
         "  selftest   check headset streams and audio path\n"
@@ -504,6 +507,8 @@ void handle_line(char* line) {
             else
                 printf("vtest: could not start\n");
         }
+    } else if (!strcmp(line, "codecbench")) {
+        if (!codec_bench::start()) printf("codecbench: could not start task\n");
     } else if (!strncmp(line, "simloss", 7)) {
         radio::set_sim_loss(static_cast<uint8_t>(atoi(line + 7)));
         printf("simulated RX loss: %u%%\n", radio::sim_loss());
@@ -515,20 +520,26 @@ void handle_line(char* line) {
             voice_test::print_stats();
         }
     } else if (!strcmp(line, "airtime")) {
-        constexpr size_t kAdpcmPlain = wt::kAudioHdr + wt::kAdpcmBytes;  // 166 B (40 ms live voice)
+        // Live voice, one 40 ms frame: Opus = 1 packet (frame + copy, 124 B); ADPCM fallback =
+        // 2 packets (frame, copy) of 167 B each.
+        constexpr size_t kOpusPlain = wt::kVoiceHdr + 2 * wt::kOpusBytes;
+        constexpr size_t kAdpcmPlain = wt::kVoiceHdr + wt::kAdpcmCodedBytes;
         constexpr size_t kVmBatchPlain = sizeof(wt::VoicemailBatchHeader) +
                                          wt::kMaxVmBatchFrames * sizeof(wt::VoicemailBatchItem);  // 1334 B (320 ms bulk)
         struct Row { const char* name; uint32_t kbps; };
         const Row rows[] = {{"LR 250k", 250}, {"LR 500k", 500}, {"1M", 1000}};
-        printf("%-8s %-10s %7s %7s %10s %11s\n", "PHY", "profile", "us/pkt", "duty", "weak(+FEC)", "weak+relay");
+        printf("%-8s %-12s %7s %7s %11s\n", "PHY", "profile", "us/pkt", "duty", "with relay");
         for (const Row& r : rows) {
-            printf("%-8s %-10s %7lu %6.1f%% %9.1f%% %10.1f%%\n", r.name, "ADPCM 40ms",
+            printf("%-8s %-12s %7lu %6.1f%% %10.1f%%\n", r.name, "Opus 1 pkt",
+                   (unsigned long)wt::airtime_us(kOpusPlain, r.kbps),
+                   100.f * wt::airtime_duty(kOpusPlain, r.kbps),
+                   100.f * wt::airtime_duty(kOpusPlain, r.kbps, 1.f));
+            printf("%-8s %-12s %7lu %6.1f%% %10.1f%%\n", r.name, "ADPCM 2 pkt",
                    (unsigned long)wt::airtime_us(kAdpcmPlain, r.kbps),
-                   100.f * wt::airtime_duty(kAdpcmPlain, r.kbps),
-                   100.f * wt::airtime_duty(kAdpcmPlain, r.kbps, 0.5f),
-                   100.f * wt::airtime_duty(kAdpcmPlain, r.kbps, 2.f));
-            printf("%-8s %-10s %7lu %6s %10s %11s\n", r.name, "VM-v2(8f)",
-                   (unsigned long)wt::airtime_us(kVmBatchPlain, r.kbps), "-", "-", "-");
+                   100.f * wt::airtime_duty(kAdpcmPlain, r.kbps, 1.f),
+                   100.f * wt::airtime_duty(kAdpcmPlain, r.kbps, 3.f));
+            printf("%-8s %-12s %7lu %6s %10s\n", r.name, "VM-v2(8f)",
+                   (unsigned long)wt::airtime_us(kVmBatchPlain, r.kbps), "-", "-");
         }
         printf("Estimates only (192 us preamble, 43 B 802.11 overhead assumed).\n");
     } else if (!strncmp(line, "name ", 5) && line[5]) {
