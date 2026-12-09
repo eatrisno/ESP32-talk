@@ -136,32 +136,35 @@ bool coded_len_ok(uint8_t codec, size_t len, const uint8_t* data) {
 }
 }  // namespace
 
-size_t write_voice(const VoiceFrame& f, const VoiceFrame* copy, uint8_t* out, size_t max) {
-    if (!f.data || !coded_len_ok(f.codec, f.len, f.data)) return 0;
+size_t write_voice(const VoiceFrame& f, const VoiceFrame* copy, int n, uint8_t* out, size_t max) {
+    if (!f.data || !coded_len_ok(f.codec, f.len, f.data) || f.codec > 7 || n < 0 || n > 2) return 0;
     unsigned d = 0;
-    if (copy) {
-        d = static_cast<uint16_t>(f.frame_no - copy->frame_no);
-        if (d < 1 || d > 15 || copy->voice_id != f.voice_id || copy->codec != f.codec ||
-            copy->len != f.len || !copy->data)
+    if (n > 0) d = static_cast<uint16_t>(f.frame_no - copy[0].frame_no);
+    if (n > 0 && (d < 1 || d > 7)) return 0;
+    for (int i = 0; i < n; i++) {
+        const VoiceFrame& c = copy[i];
+        if (static_cast<uint16_t>(f.frame_no - c.frame_no) != d * (i + 1) || c.voice_id != f.voice_id ||
+            c.codec != f.codec || c.len != f.len || !c.data)
             return 0;
     }
-    size_t n = kVoiceHdr + f.len * (copy ? 2 : 1);
-    if (n > max) return 0;
+    size_t total = kVoiceHdr + static_cast<size_t>(f.len) * (1 + n);
+    if (total > max) return 0;
     out[0] = f.voice_id;
     out[1] = f.frame_no;
     out[2] = f.frame_no >> 8;
-    out[3] = static_cast<uint8_t>(f.codec | d << 4);
+    out[3] = static_cast<uint8_t>(f.codec | n << 3 | d << 5);
     memcpy(out + kVoiceHdr, f.data, f.len);
-    if (copy) memcpy(out + kVoiceHdr + f.len, copy->data, f.len);
-    return n;
+    for (int i = 0; i < n; i++) memcpy(out + kVoiceHdr + f.len * (1 + i), copy[i].data, f.len);
+    return total;
 }
 
 bool read_voice(const uint8_t* in, size_t len, VoicePacket& p) {
     if (len < kVoiceHdr + 1) return false;
-    uint8_t codec = in[3] & 0x0F, d = in[3] >> 4;
+    uint8_t codec = in[3] & 0x07, n = (in[3] >> 3) & 0x03, d = in[3] >> 5;
+    if (n > 2 || (n > 0 && d == 0)) return false;
     size_t body = len - kVoiceHdr;
-    if (d && body % 2) return false;
-    size_t flen = d ? body / 2 : body;
+    if (body % (1 + n)) return false;
+    size_t flen = body / (1 + n);
     if (flen > kMaxCodedBytes) return false;
     p.frame.voice_id = in[0];
     p.frame.frame_no = static_cast<uint16_t>(in[1] | (in[2] << 8));
@@ -169,12 +172,12 @@ bool read_voice(const uint8_t* in, size_t len, VoicePacket& p) {
     p.frame.len = static_cast<uint8_t>(flen);
     p.frame.data = in + kVoiceHdr;
     if (!coded_len_ok(codec, flen, p.frame.data)) return false;
-    p.has_copy = d != 0;
-    if (p.has_copy) {
-        p.copy = p.frame;
-        p.copy.frame_no = static_cast<uint16_t>(p.frame.frame_no - d);
-        p.copy.data = in + kVoiceHdr + flen;
-        if (!coded_len_ok(codec, flen, p.copy.data)) return false;
+    p.copies = n;
+    for (int i = 0; i < n; i++) {
+        p.copy[i] = p.frame;
+        p.copy[i].frame_no = static_cast<uint16_t>(p.frame.frame_no - d * (i + 1));
+        p.copy[i].data = in + kVoiceHdr + flen * (1 + i);
+        if (!coded_len_ok(codec, flen, p.copy[i].data)) return false;
     }
     return true;
 }

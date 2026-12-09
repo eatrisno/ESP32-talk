@@ -16,10 +16,11 @@
 //   16+n 4     CCM tag
 //
 // Voice payload, MSG_VOICE (plaintext):
-//   voice_id(1) frame_no(2) info(1) frame(L) [copy(L)]
-//   info bits 0-3: codec (VoiceCodec); bits 4-7: D, the copy's age in frames (0 = no copy).
-//   The copy is frame (frame_no - D) re-sent unchanged, so one packet per 40 ms frame protects the
-//   stream against fades up to D x 40 ms. Both frames have the same length L (codecs are CBR).
+//   voice_id(1) frame_no(2) info(1) frame(L) [copy 1 (L)] [copy 2 (L)]
+//   info bits 0-2: codec (VoiceCodec); bits 3-4: n, number of copies (0..2); bits 5-7: D (1..7).
+//   Copy i (1-based) is frame (frame_no - i*D) re-sent unchanged, so one packet per 40 ms frame
+//   carries every frame three times, D and 2D frames apart. All frames have the same length L
+//   (codecs are CBR).
 //   Coded frame bytes: Opus: the Opus packet. ADPCM: pred(2, LE) index(1) samples(160).
 // Legacy audio payload, MSG_AUDIO (local voicemail playback):
 //   voice_id(1) frame_no(2) adpcm_pred(2) adpcm_index(1) data(N)
@@ -44,10 +45,12 @@ constexpr uint32_t kFrameMs = 40;                              // voice frame le
 constexpr size_t   kFrameSamples = 8000 * kFrameMs / 1000;     // 320 @ 8 kHz
 constexpr size_t   kAdpcmBytes = kFrameSamples / 2;            // 160
 constexpr size_t   kAudioHdr = 6;
-// Voice redundancy: every frame is sent again kResendDelayFrames later (same payload, new packet),
-// so a fade shorter than ~120 ms loses only one copy. test/test_quality measured this against
-// XOR parity: at the edge it leaves ~7% of frames missing instead of ~17%.
-constexpr int      kResendDelayFrames = 3;
+// Voice redundancy: every frame rides again inside the packets kCopyDelayFrames and
+// 2 x kCopyDelayFrames later (80 and 160 ms). test/test_quality: at the edge ~4% of frames are
+// never recovered, vs ~8% with one copy at 120 ms and ~17% with XOR parity.
+constexpr int      kCopyDelayFrames = 2;
+constexpr int      kCopies = 2;
+constexpr int      kMaxCopyAge = kCopyDelayFrames * kCopies;  // 4 frames = 160 ms
 static_assert(kAudioHdr + kAdpcmBytes <= kMaxPlainV1, "real-time audio frame must fit in v1 frame");
 
 enum VoiceCodec : uint8_t {
@@ -59,7 +62,7 @@ constexpr size_t kOpusBytes = kOpusBitrate / 8 * kFrameMs / 1000;  // 60 B per 4
 constexpr size_t kAdpcmCodedBytes = 3 + kAdpcmBytes;        // state + samples
 constexpr size_t kMaxCodedBytes = kAdpcmCodedBytes;
 constexpr size_t kVoiceHdr = 4;
-static_assert(kVoiceHdr + 2 * kOpusBytes <= kMaxPlainV1, "Opus frame + copy fit one v1 packet");
+static_assert(kVoiceHdr + (1 + kCopies) * kOpusBytes <= kMaxPlainV1, "Opus frame + copies fit one v1 packet");
 static_assert(kVoiceHdr + kMaxCodedBytes <= kMaxPlainV1, "any single coded frame fits one v1 packet");
 
 enum MsgType : uint8_t {
@@ -231,12 +234,12 @@ struct VoiceFrame {
 };
 struct VoicePacket {
     VoiceFrame frame;
-    bool       has_copy = false;
-    VoiceFrame copy;  // frame_no = frame.frame_no - D, same voice_id/codec/len
+    int        copies = 0;
+    VoiceFrame copy[2];  // copy[i].frame_no = frame.frame_no - (i + 1) * D, same voice_id/codec/len
 };
-// copy may be null. Returns bytes written, 0 if it does not fit or the copy does not match
-// (same voice_id, codec and length, 1..15 frames older).
-size_t write_voice(const VoiceFrame& f, const VoiceFrame* copy, uint8_t* out, size_t max);
+// copy[0..n) are the frames D and 2D older (n = 0..2). Returns bytes written, 0 if it does not fit
+// or a copy does not match (same voice_id, codec and length; ages D and 2D with D in 1..7).
+size_t write_voice(const VoiceFrame& f, const VoiceFrame* copy, int n, uint8_t* out, size_t max);
 // Validates codec, lengths and (for ADPCM) the step index.
 bool   read_voice(const uint8_t* in, size_t len, VoicePacket& p);
 // A legacy MSG_AUDIO ADPCM payload as a coded frame (writes kAdpcmCodedBytes to out).

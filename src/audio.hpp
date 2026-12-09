@@ -63,6 +63,8 @@ struct Stats {
              spk_underrun;
     uint32_t enc_max_us;  // slowest voice encode so far (budget: 40000 per frame)
     uint32_t enc_slow_trips;  // overs that fell back to ADPCM because the core was too busy
+    uint32_t holds;           // playback waited for a frame's copy instead of losing the frame
+    uint32_t delay_ms;        // current playout delay (deepest talker), 80 clean .. 200 protected
     bool opus_tx, opus_rx;  // sending Opus / all Opus decoders ready
     float agc_gain, noise_floor;
     int16_t mic_peak;   // largest raw mic sample in the last second (0 = digital silence)

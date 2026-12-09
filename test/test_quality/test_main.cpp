@@ -144,7 +144,8 @@ struct Scheme {
     const char* name;
     float airtime;   // packets per voice frame
     int   delay;     // extra frames the receiver must wait to use the redundancy
-    int   kind;      // 0 none, 1 parity pairs (k, k+D) sent after k+D, 2 copy of k-D sent after k
+    int   kind;      // 0 none, 1 parity pairs (k, k+D) sent after k+D, 2 copy of k-D sent after k,
+                     // 3 copy of k-D inside frame k's packet, 4 copies of k-D and k-2D inside it
     int   d;
 };
 
@@ -158,6 +159,10 @@ std::vector<Pkt> schedule(const Scheme& sc, int frames) {
             if (pos >= sc.d) p.push_back({PK_PARITY, k - sc.d, k, 40 * k + 10});
         } else if (sc.kind == 2 && k - sc.d >= 0) {
             p.push_back({PK_COPY, k - sc.d, 0, 40 * k + 20});
+        } else if (sc.kind >= 3) {
+            // Same packet as frame k: same air time, so it shares frame k's fate.
+            if (k - sc.d >= 0) p.push_back({PK_COPY, k - sc.d, 0, 40 * k});
+            if (sc.kind == 4 && k - 2 * sc.d >= 0) p.push_back({PK_COPY, k - 2 * sc.d, 0, 40 * k});
         }
     }
     return p;
@@ -168,8 +173,11 @@ std::vector<bool> deliver(const Scheme& sc, int frames, Channel ch, float* raw_l
     std::vector<bool> got(frames, false);
     std::vector<Pkt> par;
     int lost_frames = 0;
+    bool pkt_ok = true;
     for (const Pkt& p : schedule(sc, frames)) {
-        bool ok = !ch.lost_at(p.t_ms);
+        bool in_packet = sc.kind >= 3 && p.kind == PK_COPY;
+        bool ok = in_packet ? pkt_ok : !ch.lost_at(p.t_ms);
+        if (p.kind == PK_FRAME) pkt_ok = ok;
         if (p.kind == PK_FRAME) { got[p.a] = ok; lost_frames += !ok; }
         else if (ok && p.kind == PK_COPY) got[p.a] = true;
         else if (ok && p.kind == PK_PARITY) par.push_back(p);
@@ -310,8 +318,11 @@ const Scheme kSchemes[] = {
     {"parity spread D=3", 1.5f, 3, 1, 3},
     {"parity spread D=4", 1.5f, 4, 1, 4},
     {"copy +2 frames", 2.0f, 2, 2, 2},
-    {"copy +3 frames (firmware)", 2.0f, 3, 2, 3},
+    {"copy +3 frames", 2.0f, 3, 2, 3},
     {"copy +4 frames", 2.0f, 4, 2, 4},
+    {"in-packet +3", 1.0f, 3, 3, 3},
+    {"in-packet +3 and +6", 1.0f, 6, 4, 3},
+    {"in-pkt +2,+4 (firmware)", 1.0f, 4, 4, kCopyDelayFrames},
 };
 constexpr int kNumSchemes = sizeof kSchemes / sizeof kSchemes[0];
 
@@ -418,15 +429,21 @@ void test_every_redundancy_scheme_cuts_residual_loss() {
 }
 
 // The firmware's scheme (copy +3) must beat the parity pairs it replaced on every channel.
-void test_firmware_copy_scheme_beats_parity_pairs() {
+// The firmware's scheme (frame + copies 2 and 4 frames back, one packet) leaves fewer frames
+// missing than the old parity pairs and than a single in-packet copy, on every channel.
+void test_firmware_copy_scheme_beats_parity_and_single_copy() {
     run_bench();
-    int copy3 = -1, pairs = 1;
-    for (int j = 0; j < kNumSchemes; j++)
-        if (kSchemes[j].kind == 2 && kSchemes[j].d == 3) copy3 = j;
-    TEST_ASSERT_TRUE(copy3 > 0);
+    int fw = -1, single = -1, pairs = 1;
+    for (int j = 0; j < kNumSchemes; j++) {
+        if (kSchemes[j].kind == 4 && kSchemes[j].d == kCopyDelayFrames) fw = j;
+        if (kSchemes[j].kind == 3 && kSchemes[j].d == 3) single = j;
+    }
+    TEST_ASSERT_TRUE(fw > 0 && single > 0);
+    TEST_ASSERT_EQUAL(kMaxCopyAge, kSchemes[fw].delay);
     for (int i = 0; i < kNumScen; i++) {
-        TEST_ASSERT_LESS_THAN_FLOAT(g_pitch[i][pairs].resid, g_pitch[i][copy3].resid);
-        TEST_ASSERT_LESS_THAN_FLOAT(g_pitch[i][pairs].lsd, g_pitch[i][copy3].lsd);
+        TEST_ASSERT_LESS_THAN_FLOAT(g_pitch[i][pairs].resid, g_pitch[i][fw].resid);
+        TEST_ASSERT_LESS_THAN_FLOAT(g_pitch[i][single].resid, g_pitch[i][fw].resid);
+        TEST_ASSERT_LESS_THAN_FLOAT(g_pitch[i][pairs].lsd, g_pitch[i][fw].lsd);
     }
 }
 
@@ -436,6 +453,6 @@ int main() {
     RUN_TEST(test_plc_is_transparent_without_loss);
     RUN_TEST(test_plc_never_worse_and_better_on_average);
     RUN_TEST(test_every_redundancy_scheme_cuts_residual_loss);
-    RUN_TEST(test_firmware_copy_scheme_beats_parity_pairs);
+    RUN_TEST(test_firmware_copy_scheme_beats_parity_and_single_copy);
     return UNITY_END();
 }

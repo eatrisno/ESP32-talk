@@ -184,6 +184,8 @@ void print_status() {
     printf("  codec: send %s, Opus decode %s, slowest encode %.1f ms of 40, overload fallbacks %lu\n",
            a.opus_tx ? "Opus 12k" : "ADPCM 32k", a.opus_rx ? "ready" : "UNAVAILABLE", a.enc_max_us / 1000.f,
            (unsigned long)a.enc_slow_trips);
+    printf("  playout: delay %lu ms now (80 clean, up to 200 after a loss), waited for copies %lu times\n",
+           (unsigned long)a.delay_ms, (unsigned long)a.holds);
     auto hwm = [](const char* n) -> unsigned {
         TaskHandle_t h = xTaskGetHandle(n);
         return h ? static_cast<unsigned>(uxTaskGetStackHighWaterMark(h)) : 0u;

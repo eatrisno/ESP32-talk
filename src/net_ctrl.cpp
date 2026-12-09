@@ -484,7 +484,7 @@ void on_rx(const radio::Rx& rx) {
             wt::VoicePacket p;
             if (wt::read_voice(rx.plain, rx.len, p)) {
                 voice_test::on_audio(id, p.frame.frame_no);
-                if (p.has_copy) voice_test::on_audio(id, p.copy.frame_no);
+                for (int i = 0; i < p.copies; i++) voice_test::on_audio(id, p.copy[i].frame_no);
                 audio::on_voice(id, p);
             }
             break;

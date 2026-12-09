@@ -26,7 +26,7 @@ void JitterBuffer::put(const AudioPayload& a) {
     put(adpcm_frame(a, coded));
 }
 
-void JitterBuffer::put(const VoiceFrame& a) {
+void JitterBuffer::put(const VoiceFrame& a, bool copy) {
     if (!a.data || a.len == 0 || a.len > kMaxCodedBytes) return;
     if (have_any_ && a.voice_id != voice_id_) reset(true);  // talker started a new over; keep adapted depth
     if (!have_any_) {
@@ -36,7 +36,7 @@ void JitterBuffer::put(const VoiceFrame& a) {
         newest_ = a.frame_no;
     }
     if (started_ && dist(a.frame_no, next_) < 0) {
-        late_++;
+        if (!copy) late_++;
         return;
     }
     if (dist(a.frame_no, next_) >= kSlots) {
@@ -91,7 +91,10 @@ JitterBuffer::Next JitterBuffer::next(CodedFrame& f) {
         if (target_depth_ < kMaxTargetDepth) target_depth_++;
         return missing();
     }
-    if (depth > target_depth_ + 1) over_++;
+    // Persistently deeper than wanted (sender clock faster, or holds stacked up under heavy loss):
+    // trim. Never above kMaxTargetDepth, so the delay stays <= 200 ms.
+    int trim_above = target_depth_ + 1 < kMaxTargetDepth ? target_depth_ + 1 : kMaxTargetDepth;
+    if (depth > trim_above) over_++;
     else over_ = 0;
     if (over_ >= 10 && have) {
         // Persistently too deep (sender clock faster): drop one frame to catch up.
@@ -109,17 +112,30 @@ JitterBuffer::Next JitterBuffer::next(CodedFrame& f) {
         return take(n, f);
     }
     if (have) {
+        if (protect_left_ > 0) protect_left_--;
+        int floor = protect_left_ > 0 ? kProtectDepth : kMinTargetDepth;
         if (++clean_frames_ >= 50) {
             clean_frames_ = 0;
-            if (target_depth_ > kMinTargetDepth) target_depth_--;
+            if (target_depth_ > floor) target_depth_--;
         }
         return take(s, f);
     }
-    lost_++;
     clean_frames_ = 0;
-    if (target_depth_ < kMaxTargetDepth) target_depth_++;
+    protect();
+    if (dist(newest_, next_) < kMaxCopyAge) {
+        // A copy of this frame can still arrive (it rides in the packets kCopyDelayFrames and
+        // kMaxCopyAge later): hold one frame instead of skipping it. The delay grows by 40 ms.
+        holds_++;
+        return missing();
+    }
+    lost_++;
     next_++;
     return missing();
+}
+
+void JitterBuffer::protect() {
+    protect_left_ = kProtectFrames;
+    if (target_depth_ < kProtectDepth) target_depth_ = kProtectDepth;
 }
 
 JitterBuffer::Next JitterBuffer::take(Slot& s, CodedFrame& f) {

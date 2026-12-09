@@ -1,7 +1,7 @@
 #pragma once
 // Voice-stream helpers shared by the mic path and the field-test generator:
-//   VoiceSender - sender side: one MSG_VOICE packet per frame, carrying the new frame and an
-//                 unchanged copy of the frame kResendDelayFrames (120 ms) older.
+//   VoiceSender - sender side: one MSG_VOICE packet per frame, carrying the new frame and
+//                 unchanged copies of the frames kCopyDelayFrames and 2x that older (80, 160 ms).
 //   StreamStats - receiver side: delivery accounting for one voice stream (frames expected,
 //                 received, filled by a late copy, lost, longest gap) over a 64-frame window.
 #include <cstddef>
@@ -22,8 +22,8 @@ struct VoicePkt {
 class VoiceSender {
 public:
     void reset() { count_ = 0; head_ = 0; }
-    // Packets for this frame, in send order (1, or 2 when frame + copy do not fit one packet:
-    // then the copy goes first, so it reaches the receiver before that frame's playout turn).
+    // Packets for this frame, in send order: 1, or 2 when frame + copies do not fit one packet
+    // (ADPCM): then only the oldest copy is sent, in its own packet, first.
     int on_frame(const VoiceFrame& f, VoicePkt out[2]);
     // After the last frame of an over: the copies still owed, oldest first (0 when none left).
     int flush(VoicePkt& out);
@@ -33,8 +33,9 @@ private:
         VoiceFrame f;
         uint8_t    bytes[kMaxCodedBytes];
     };
-    Stored ring_[kResendDelayFrames];
-    int count_ = 0;  // frames stored (<= kResendDelayFrames)
+    const VoiceFrame* stored(uint16_t frame_no);
+    Stored ring_[kMaxCopyAge];
+    int count_ = 0;  // frames stored (<= kMaxCopyAge)
     int head_ = 0;   // slot of the oldest stored frame
     uint8_t voice_ = 0;
 };

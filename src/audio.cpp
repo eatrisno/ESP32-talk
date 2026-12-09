@@ -73,6 +73,7 @@ std::atomic<uint8_t> s_volume{cfg::kDefaultVolume};
 std::atomic<uint8_t> s_prompt_volume{cfg::kDefaultPromptVolume};
 std::atomic<float> s_cached_gain{0.49f};  // precomputed gain for default volume 70
 Stats s_stats;
+uint32_t s_holds_done = 0;  // holds of talker streams already closed (spk task only)
 
 uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
 
@@ -272,6 +273,7 @@ void spk_task(void*) {
         int talkers = 0;
         uint32_t now = now_ms();
         // 1) Under the lock: only take the coded frames due now (cheap; the radio task waits on it).
+        uint32_t delay = 0, live_holds = 0;
         xSemaphoreTake(s_mtx, portMAX_DELAY);
         for (int i = 0; i < kMaxTalkers; i++) {
             Talker& t = s_talkers[i];
@@ -279,9 +281,14 @@ void spk_task(void*) {
             if (!t.used) continue;
             what[i] = t.jb.next(coded[i]);
             gen[i] = t.jb.stream_gen();
+            // Buffered after this pop, plus the frame being played now.
+            uint32_t d = static_cast<uint32_t>(t.jb.depth() + 1) * wt::kFrameMs;
+            if (t.jb.active() && d > delay) delay = d;
+            live_holds += t.jb.holds();
             if (what[i] == wt::JitterBuffer::Next::Idle && !t.jb.active() && now - t.last_ms > 2000) {
                 s_stats.lost += t.jb.lost();
                 s_stats.late += t.jb.late();
+                s_holds_done += t.jb.holds();
                 t.jb.reset();
                 t.used = false;
             }
@@ -289,6 +296,8 @@ void spk_task(void*) {
         what[kLoopStream] = s_loopback ? s_loop.next(coded[kLoopStream]) : wt::JitterBuffer::Next::Idle;
         gen[kLoopStream] = s_loop.stream_gen();
         xSemaphoreGive(s_mtx);
+        s_stats.delay_ms = delay;
+        s_stats.holds = s_holds_done + live_holds;
         // 2) Outside it: decode (Opus ~2 ms per talker) and mix.
         for (int i = 0; i <= kMaxTalkers; i++) {
             if (what[i] == wt::JitterBuffer::Next::Idle) continue;
@@ -453,7 +462,7 @@ void on_voice(uint32_t sender, const wt::VoicePacket& p) {
     if (Talker* t = find_or_alloc_talker(sender)) {
         t->last_ms = now;
         t->jb.put(p.frame);
-        if (p.has_copy) t->jb.put(p.copy);  // fills the frame if its own packet was lost
+        for (int i = 0; i < p.copies; i++) t->jb.put(p.copy[i], true);  // fills frames lost on air
     }
     xSemaphoreGive(s_mtx);
 }

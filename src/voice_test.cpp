@@ -50,9 +50,10 @@ void gen_task(void*) {
 
     audio::end_over(tx);
     printf("vtest done: %lu ms, %lu voice frames queued, %lu rejected (TX backlog), codec %s, "
-           "copy +%d frames, slowest encode %.1f ms\n",
+           "copies +%d/+%d frames, slowest encode %.1f ms\n",
            (unsigned long)(now_ms() - t_start), (unsigned long)sent, (unsigned long)rejected,
-           opus && enc.opus() ? "Opus 12k" : "ADPCM", wt::kResendDelayFrames, enc.max_us() / 1000.f);
+           opus && enc.opus() ? "Opus 12k" : "ADPCM", wt::kCopyDelayFrames, wt::kMaxCopyAge,
+           enc.max_us() / 1000.f);
     s_running = false;
     vTaskDelete(nullptr);
 }
