@@ -15,14 +15,22 @@
 //   16   n     ciphertext
 //   16+n 4     CCM tag
 //
-// Audio payload (plaintext): voice_id(1) frame_no(2) adpcm_pred(2) adpcm_index(1) data(N)
+// Voice payload, MSG_VOICE (plaintext):
+//   voice_id(1) frame_no(2) info(1) frame(L) [copy 1 (L)] [copy 2 (L)]
+//   info bits 0-2: codec (VoiceCodec); bits 3-4: n, number of copies (0..2); bits 5-7: D (1..7).
+//   Copy i (1-based) is frame (frame_no - i*D) re-sent unchanged, so one packet per 40 ms frame
+//   carries every frame three times, D and 2D frames apart. All frames have the same length L
+//   (codecs are CBR).
+//   Coded frame bytes: Opus: the Opus packet. ADPCM: pred(2, LE) index(1) samples(160).
+// Legacy audio payload, MSG_AUDIO (local voicemail playback):
+//   voice_id(1) frame_no(2) adpcm_pred(2) adpcm_index(1) data(N)
 #include <cstddef>
 #include <cstdint>
 
 namespace wt {
 
 constexpr uint8_t kMagic = 'W';
-constexpr uint8_t kProtoVersion = 3;
+constexpr uint8_t kProtoVersion = 3;  // MSG_VOICE is a new type: older nodes ignore it, no bump
 constexpr size_t  kHeaderLen = 16;
 constexpr size_t  kTagLen = 4;      // 2^32 forgery resistance adequate for real-time voice
 constexpr size_t  kNonceLen = 12;
@@ -37,7 +45,25 @@ constexpr uint32_t kFrameMs = 40;                              // voice frame le
 constexpr size_t   kFrameSamples = 8000 * kFrameMs / 1000;     // 320 @ 8 kHz
 constexpr size_t   kAdpcmBytes = kFrameSamples / 2;            // 160
 constexpr size_t   kAudioHdr = 6;
+// Voice redundancy: every frame rides again inside the packets kCopyDelayFrames and
+// 2 x kCopyDelayFrames later (80 and 160 ms). test/test_quality: at the edge ~4% of frames are
+// never recovered, vs ~8% with one copy at 120 ms and ~17% with XOR parity.
+constexpr int      kCopyDelayFrames = 2;
+constexpr int      kCopies = 2;
+constexpr int      kMaxCopyAge = kCopyDelayFrames * kCopies;  // 4 frames = 160 ms
 static_assert(kAudioHdr + kAdpcmBytes <= kMaxPlainV1, "real-time audio frame must fit in v1 frame");
+
+enum VoiceCodec : uint8_t {
+    CODEC_ADPCM = 0,  // IMA ADPCM 32 kbit/s: fallback if Opus cannot start, and voicemail
+    CODEC_OPUS  = 1,  // Opus narrowband, CBR, 40 ms
+};
+constexpr int    kOpusBitrate = 12000;                      // bit/s, CBR
+constexpr size_t kOpusBytes = kOpusBitrate / 8 * kFrameMs / 1000;  // 60 B per 40 ms frame
+constexpr size_t kAdpcmCodedBytes = 3 + kAdpcmBytes;        // state + samples
+constexpr size_t kMaxCodedBytes = kAdpcmCodedBytes;
+constexpr size_t kVoiceHdr = 4;
+static_assert(kVoiceHdr + (1 + kCopies) * kOpusBytes <= kMaxPlainV1, "Opus frame + copies fit one v1 packet");
+static_assert(kVoiceHdr + kMaxCodedBytes <= kMaxPlainV1, "any single coded frame fits one v1 packet");
 
 enum MsgType : uint8_t {
     MSG_BEACON = 1,   // presence + name, every few seconds
@@ -53,8 +79,10 @@ enum MsgType : uint8_t {
     MSG_CHANNEL_SWITCH = 11,
     MSG_PAIR_BEACON    = 14,
     MSG_PAIR_ACK       = 15,
-    MSG_AUDIO_FEC  = 16,  // XOR parity of 2 consecutive audio frames
+    // 16 was MSG_AUDIO_FEC (XOR parity, protocol v3); retired.
     MSG_CONFIG     = 18,  // group-wide PHY rate settings set from any node
+    MSG_PAIR_SYNC  = 19,  // authenticated group-roster sync from an already-paired teammate
+    MSG_VOICE      = 20,  // live voice: one coded frame + copy of an earlier one (see top)
 };
 
 #pragma pack(push, 1)
@@ -66,11 +94,27 @@ struct ConfigPayload {
     uint8_t  adaptive;   // 1 = adaptive PHY rate
 };
 
+struct PairRosterEntry {
+    uint32_t id;
+    uint8_t  mac[6];
+    char     name[12];
+};
+
+constexpr size_t kLegacyPairPayloadLen = 4 + 6 + 16 + 1;  // 27 B (v1 PairPayload without roster)
 struct PairPayload {
     uint32_t sender;
     uint8_t  mac[6];
     char     name[16];
     uint8_t  expected_group;
+    uint8_t  roster_count;       // 0..4 peers already known/staged by sender
+    PairRosterEntry roster[4];   // gossiped so multi-node & additive pairing always converge
+};
+
+struct PairSyncPayload {
+    uint32_t sender;             // must already be in receiver's paired group
+    uint32_t stamp;              // monotonic roster revision
+    uint8_t  member_count;       // 2..5 total group members (sender + all paired peers)
+    PairRosterEntry members[5];
 };
 
 struct ChannelSwitchPayload {
@@ -142,6 +186,8 @@ struct PiggybackBeacon {
 static_assert(sizeof(VoicemailPayload) + 10 <= kMaxPlainV1, "VoicemailPayload within 10 B of v1 frame limit");
 static_assert(sizeof(VoicemailContPayload) + 10 <= kMaxPlainV1, "VoicemailContPayload within 10 B of v1 frame limit");
 static_assert(sizeof(PiggybackBeacon) <= kMaxPlainV1, "PiggybackBeacon exceeds v1 plain size");
+static_assert(sizeof(PairPayload) <= kMaxPlainV1, "PairPayload exceeds v1 plain size");
+static_assert(sizeof(PairSyncPayload) <= kMaxPlainV1, "PairSyncPayload exceeds v1 plain size");
 static_assert(sizeof(VoicemailBatchHeader) != sizeof(VoicemailPayload), "batch header size distinct");
 static_assert(sizeof(VoicemailBatchHeader) + kMaxVmBatchFrames * sizeof(VoicemailBatchItem) <= kMaxPlainV2,
               "Voicemail v2 batch must fit in ESP-NOW v2.0 plaintext");
@@ -175,37 +221,48 @@ struct AudioPayload {
     size_t   data_len = 0;
 };
 
-struct AudioFecPayload {
-    uint8_t  voice_id = 0;
-    uint16_t frame_a = 0;       // frame_no of first frame in pair
-    uint16_t frame_b = 0;       // frame_no of second frame in pair
-    int16_t  pred_a = 0;        // ADPCM state for frame A reconstruction
-    uint8_t  index_a = 0;
-    int16_t  pred_b = 0;        // ADPCM state for frame B reconstruction
-    uint8_t  index_b = 0;
-    const uint8_t* parity = nullptr;  // XOR of A's and B's ADPCM data
-    size_t   parity_len = 0;
-};
-
-constexpr size_t kFecHdr = 11;  // voice_id(1) + frame_a(2) + frame_b(2) + pred_a(2) + index_a(1) + pred_b(2) + index_b(1)
-static_assert(kFecHdr + kAdpcmBytes <= kMaxPlainV1, "FEC payload fits in v1 frame");
-
-size_t write_audio_fec(const AudioFecPayload& f, uint8_t* out, size_t max);
-bool   read_audio_fec(const uint8_t* in, size_t len, AudioFecPayload& f);
-
 size_t write_audio(const AudioPayload& a, uint8_t* out, size_t max);
 bool   read_audio(const uint8_t* in, size_t len, AudioPayload& a);
 
+// One coded voice frame (bytes not owned).
+struct VoiceFrame {
+    uint8_t  voice_id = 0;
+    uint16_t frame_no = 0;
+    uint8_t  codec = CODEC_OPUS;
+    uint8_t  len = 0;
+    const uint8_t* data = nullptr;
+};
+struct VoicePacket {
+    VoiceFrame frame;
+    int        copies = 0;
+    VoiceFrame copy[2];  // copy[i].frame_no = frame.frame_no - (i + 1) * D, same voice_id/codec/len
+};
+// copy[0..n) are the frames D and 2D older (n = 0..2). Returns bytes written, 0 if it does not fit
+// or a copy does not match (same voice_id, codec and length; ages D and 2D with D in 1..7).
+size_t write_voice(const VoiceFrame& f, const VoiceFrame* copy, int n, uint8_t* out, size_t max);
+// Validates codec, lengths and (for ADPCM) the step index.
+bool   read_voice(const uint8_t* in, size_t len, VoicePacket& p);
+// A legacy MSG_AUDIO ADPCM payload as a coded frame (writes kAdpcmCodedBytes to out).
+VoiceFrame adpcm_frame(const AudioPayload& a, uint8_t out[kAdpcmCodedBytes]);
+
 // Replay filter per sender: rejects older sessions and seq numbers already seen in the
-// last 64 of the current session. Call only after the packet authenticated.
+// last 64 of the current session. Frames older than the first one heard of a session are
+// rejected too (they cannot be told from a replay). Call only after the packet authenticated.
 class ReplayWindow {
 public:
     bool accept(uint32_t session, uint32_t seq);
     // Same test without recording (to decide whether a packet is worth decrypting).
     bool fresh(uint32_t session, uint32_t seq) const;
     void reset() { session_ = 0; top_ = 0; bits_ = 0; init_ = false; }
+    // Sessions below `session` are never accepted again (the highest session a paired peer was
+    // heard on, restored from NVS at boot: a recording from before a reboot stays rejected).
+    void set_floor(uint32_t session) { floor_ = session; }
+    uint32_t floor() const { return floor_; }
+    // Session of the newest accepted frame, 0 before the first one.
+    uint32_t session() const { return init_ ? session_ : 0; }
 
 private:
+    uint32_t floor_ = 0;
     uint32_t session_ = 0;
     uint32_t top_ = 0;
     uint64_t bits_ = 0;

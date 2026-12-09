@@ -12,7 +12,20 @@ namespace wt {
 
 constexpr uint8_t kDefaultTtl = 3;   // origin + up to 2 relays
 constexpr int     kMaxPeers = 12;    // was 8; each Peer ~60B, +240B total
+// Age of a timestamp taken from the same millisecond clock. Timestamps are written by the radio
+// task and read by others: one taken a moment after `now` must count as age 0, not as a ~49-day
+// wrap of the unsigned difference (that made live peers look lost or prunable).
+inline uint32_t age_ms(uint32_t now, uint32_t t) {
+    int32_t d = static_cast<int32_t>(now - t);
+    return d > 0 ? static_cast<uint32_t>(d) : 0u;
+}
 constexpr uint32_t kPeerTimeoutMs = 120000; // 2 minutes: retain known peer MACs for unicast retries
+// A node relays for a peer only when that peer's link is weak. LR 250k still decodes near
+// -105 dBm, so -92 dBm leaves ~13 dB of fade margin; relaying earlier (it was -78 dBm) doubled
+// the air time of every talker while the direct link was still excellent. Once a link counted
+// as weak it must recover to kRelayStrongDbm before relaying stops (no flapping at the limit).
+constexpr int8_t kRelayWeakDbm = -92;
+constexpr int8_t kRelayStrongDbm = -86;
 
 struct Peer {
     bool     used = false;
@@ -29,6 +42,7 @@ struct Peer {
     uint32_t last_direct_ms = 0;// Timestamp of last direct packet
     int8_t   relay_rssi = 0;    // RSSI from relay when heard via relay
     uint16_t voltage_mv = 0;    // Peer supply/battery voltage in mV (0 = N/A)
+    int8_t   noise_floor = 0;   // receiver noise floor (dBm) when this peer was last heard directly
     bool     pinned = false;    // paired peers survive LRU eviction and timeout pruning
     ReplayWindow replay;
 };
@@ -67,7 +81,11 @@ public:
     const Peer* begin() const { return peers_; }
     const Peer* end() const { return peers_ + kMaxPeers; }
     int count() const;
-    bool should_relay(uint32_t sender_id, int8_t rx_rssi, uint32_t now_ms) const;
+    bool should_relay(uint32_t sender_id, int8_t rx_rssi, uint32_t now_ms);
+    // Floor for a paired peer's session (see ReplayWindow::set_floor). 0 lifts it.
+    void set_session_floor(uint32_t id, uint32_t session);
+    // Session a peer was last heard on, 0 if not heard since boot.
+    uint32_t heard_session(uint32_t id) const;
     bool has_weak_or_remote_peer(uint32_t now_ms, int8_t weak_rssi_dbm = -75) const;
     void set_repeater_mode(bool on) { repeater_mode_ = on; }
     bool is_repeater_mode() const { return repeater_mode_; }
@@ -85,6 +103,7 @@ private:
     Peer peers_[kMaxPeers];
     SessionMemory sessions_;
     bool repeater_mode_ = false;
+    bool relay_needed_ = false;  // hysteresis state of should_relay()
     uint32_t whitelist_[kMaxPeers] = {};
     int whitelist_count_ = 0;
 };

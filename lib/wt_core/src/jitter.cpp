@@ -2,10 +2,6 @@
 
 #include <cstring>
 
-#ifndef IRAM_ATTR
-#define IRAM_ATTR
-#endif
-
 namespace wt {
 namespace {
 
@@ -22,12 +18,16 @@ void JitterBuffer::reset(bool keep_target) {
     over_ = 0;
     clean_frames_ = 0;
     if (!keep_target) target_depth_ = kTargetDepth;
-    tail_ = 0;
-    memset(last_, 0, sizeof(last_));
+    gen_++;
 }
 
 void JitterBuffer::put(const AudioPayload& a) {
-    if (a.data_len != kAdpcmBytes) return;
+    uint8_t coded[kAdpcmCodedBytes];
+    put(adpcm_frame(a, coded));
+}
+
+void JitterBuffer::put(const VoiceFrame& a, bool copy) {
+    if (!a.data || a.len == 0 || a.len > kMaxCodedBytes) return;
     if (have_any_ && a.voice_id != voice_id_) reset(true);  // talker started a new over; keep adapted depth
     if (!have_any_) {
         have_any_ = true;
@@ -36,7 +36,7 @@ void JitterBuffer::put(const AudioPayload& a) {
         newest_ = a.frame_no;
     }
     if (started_ && dist(a.frame_no, next_) < 0) {
-        late_++;
+        if (!copy) late_++;
         return;
     }
     if (dist(a.frame_no, next_) >= kSlots) {
@@ -48,9 +48,9 @@ void JitterBuffer::put(const AudioPayload& a) {
     }
     Slot& s = slots_[a.frame_no % kSlots];
     if (s.full && s.frame_no == a.frame_no) return;  // duplicate
-    s.enc_state.predictor = a.adpcm_pred;
-    s.enc_state.index = static_cast<int8_t>(a.adpcm_index);
-    memcpy(s.adpcm, a.data, a.data_len);
+    s.f.codec = a.codec;
+    s.f.len = a.len;
+    memcpy(s.f.data, a.data, a.len);
     s.frame_no = a.frame_no;
     s.full = true;
     if (dist(a.frame_no, newest_) > 0) newest_ = a.frame_no;
@@ -62,109 +62,101 @@ int JitterBuffer::depth() const {
     return d < 0 ? 0 : d;
 }
 
-bool IRAM_ATTR JitterBuffer::pop(int16_t* out) {
-    if (!have_any_) return false;
+bool JitterBuffer::pop(int16_t* out) {
+    CodedFrame f;
+    Next n = next(f);
+    if (n == Next::Idle) return false;
+    if (dec_gen_ != gen_) {  // new stream since the last frame we decoded
+        dec_.reset();
+        dec_gen_ = gen_;
+    }
+    if (n == Next::Frame) dec_.decode(f, out);
+    else dec_.conceal(out);
+    return true;
+}
+
+JitterBuffer::Next JitterBuffer::next(CodedFrame& f) {
+    if (!have_any_) return Next::Idle;
     int depth = dist(newest_, next_) + 1;
     if (!started_) {
-        if (depth < target_depth_) return false;
+        if (depth < target_depth_) return Next::Idle;
         started_ = true;
     }
     Slot& s = slots_[next_ % kSlots];
     bool have = s.full && s.frame_no == next_;
     if (!have && depth <= 0) {
-        conceal(out);
+        // Waiting for a frame not even sent yet (sender slower / stream ending): conceal, no skip.
         underruns_++;
         clean_frames_ = 0;
         if (target_depth_ < kMaxTargetDepth) target_depth_++;
-        if (concealed_ > 6) {
-            reset(true);
-            return false;
-        }
-        return true;
+        return missing();
     }
-    if (depth > target_depth_ + 1) over_++;
+    // Persistently deeper than wanted (sender clock faster, or holds stacked up under heavy loss):
+    // trim. Never above kMaxTargetDepth, so the delay stays <= 200 ms.
+    int trim_above = target_depth_ + 1 < kMaxTargetDepth ? target_depth_ + 1 : kMaxTargetDepth;
+    if (depth > trim_above) over_++;
     else over_ = 0;
     if (over_ >= 10 && have) {
+        // Persistently too deep (sender clock faster): drop one frame to catch up.
         over_ = 0;
         s.full = false;
         next_++;
         drift_skips_++;
         Slot& n = slots_[next_ % kSlots];
         if (!(n.full && n.frame_no == next_)) {
-            conceal(out);
             lost_++;
             clean_frames_ = 0;
             next_++;
-            return true;
+            return missing();
         }
-        return pop_slot(n, out);
+        return take(n, f);
     }
     if (have) {
+        if (protect_left_ > 0) protect_left_--;
+        int floor = protect_left_ > 0 ? kProtectDepth : kMinTargetDepth;
         if (++clean_frames_ >= 50) {
             clean_frames_ = 0;
-            if (target_depth_ > kMinTargetDepth) target_depth_--;
+            if (target_depth_ > floor) target_depth_--;
         }
-        return pop_slot(s, out);
+        return take(s, f);
     }
-    conceal(out);
-    lost_++;
     clean_frames_ = 0;
-    if (target_depth_ < kMaxTargetDepth) target_depth_++;
-    next_++;
-    if (concealed_ > 6) {
-        reset(true);
-        return false;
+    protect();
+    if (dist(newest_, next_) < kMaxCopyAge) {
+        // A copy of this frame can still arrive (it rides in the packets kCopyDelayFrames and
+        // kMaxCopyAge later): hold one frame instead of skipping it. The delay grows by 40 ms.
+        holds_++;
+        return missing();
     }
-    return true;
+    lost_++;
+    next_++;
+    return missing();
 }
 
-bool IRAM_ATTR JitterBuffer::pop_slot(Slot& s, int16_t* out) {
-    AdpcmState st = s.enc_state;
-    adpcm_decode(s.adpcm, kAdpcmBytes, out, st);
-    if (concealed_ > 0) {
-        const size_t kFade = kFrameSamples / 8;
-        const float inv = 1.f / static_cast<float>(kFade + 1);
-        for (size_t i = 0; i < kFade; i++) {
-            float a = static_cast<float>(i + 1) * inv;
-            out[i] = static_cast<int16_t>(out[i] * a + tail_ * (1.f - a));
-        }
-    }
-    memcpy(last_, out, kFrameSamples * sizeof(int16_t));
-    tail_ = out[kFrameSamples - 1];
+void JitterBuffer::protect() {
+    protect_left_ = kProtectFrames;
+    if (target_depth_ < kProtectDepth) target_depth_ = kProtectDepth;
+}
+
+JitterBuffer::Next JitterBuffer::take(Slot& s, CodedFrame& f) {
+    f = s.f;
     s.full = false;
     concealed_ = 0;
     next_++;
-    return true;
+    return Next::Frame;
 }
 
-void IRAM_ATTR JitterBuffer::conceal(int16_t* out) {
-    concealed_++;
-    if (concealed_ == 1) {
-        const float inv_n = 1.f / static_cast<float>(kFrameSamples);
-        const float inv_8 = 8.f / static_cast<float>(kFrameSamples);
-        const size_t kBlend = kFrameSamples / 8;
-        for (size_t i = 0; i < kFrameSamples; i++) {
-            float g = 1.f - static_cast<float>(i + 1) * inv_n;
-            float x = i < kBlend
-                          ? tail_ + (last_[i] - tail_) * (static_cast<float>(i + 1) * inv_8)
-                          : last_[i];
-            out[i] = static_cast<int16_t>(x * g);
-        }
-    } else {
-        memset(out, 0, kFrameSamples * sizeof(int16_t));
+JitterBuffer::Next JitterBuffer::missing() {
+    if (++concealed_ > 6) {  // 7 frames (280 ms) with nothing: the over has ended
+        reset(true);
+        return Next::Idle;
     }
-    tail_ = out[kFrameSamples - 1];
+    return Next::Missing;
 }
 
 bool JitterBuffer::has_frame(uint16_t frame_no) const {
     const Slot& s = slots_[frame_no % kSlots];
     return s.full && s.frame_no == frame_no;
-}
-
-const uint8_t* JitterBuffer::frame_data(uint16_t frame_no) const {
-    const Slot& s = slots_[frame_no % kSlots];
-    if (s.full && s.frame_no == frame_no) return s.adpcm;
-    return nullptr;
 }
 
 }  // namespace wt

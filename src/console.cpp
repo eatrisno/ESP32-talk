@@ -6,9 +6,12 @@
 #include <cstring>
 
 #include "airtime.hpp"
+#include "voice_test.hpp"
+#include "codec_bench.hpp"
 #include "audio.hpp"
 #include "board_io.hpp"
 #include "distress.hpp"
+#include "esp_heap_caps.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -43,7 +46,7 @@ int snapshot_peers(StatusPeerRow* rows, int max_rows) {
         if (!p->used) continue;
         StatusPeerRow& r = rows[nrows++];
         r.id = p->id;
-        r.age = (now - p->last_ms) / 1000;
+        r.age = wt::age_ms(now, p->last_ms) / 1000;
         memcpy(r.name, p->name, sizeof r.name);
         r.rssi = p->rssi;
         r.uplink_rssi = p->uplink_rssi;
@@ -62,9 +65,9 @@ void print_signal_strength() {
     int count = 0;
     radio::peers_lock();
     for (const wt::Peer* p = radio::peers().begin(); p != radio::peers().end(); ++p) {
-        if (!p->used) continue;
+        if (!p->used || wt::age_ms(now, p->last_ms) > wt::kPeerTimeoutMs) continue;  // skip never-heard paired peers
         count++;
-        uint32_t age_s = (now - p->last_ms) / 1000;
+        uint32_t age_s = wt::age_ms(now, p->last_ms) / 1000;
         int down_pct = wt::rssi_to_percent(p->rssi);
         int up_pct = wt::rssi_to_percent(p->uplink_rssi);
         char name[16] = "";
@@ -88,6 +91,11 @@ void print_signal_strength() {
             printf("    Uplink Return:    %3d%% (Uplink:   %4d dBm)\n", up_pct, p->uplink_rssi);
         }
         printf("    Link Margin:      +%.1f dB above -108 dBm sensitivity floor\n", p->rssi - (-108.0f));
+        if (p->noise_floor != 0 && p->hops == 0) {
+            // SNR is what decides decoding: a raised noise floor (headset/USB noise, busy channel)
+            // costs range exactly like a weaker signal does.
+            printf("    Noise / SNR:      floor %4d dBm, SNR %d dB\n", p->noise_floor, p->rssi - p->noise_floor);
+        }
         printf("    Routing Path:     %s\n", relay_str);
         printf("    Link Quality:     %s\n", quality);
         printf("    Last Heard:       %lu sec ago%s\n", (unsigned long)age_s,
@@ -106,9 +114,9 @@ void print_status() {
     audio::Stats a = audio::stats();
     char name[12];
     board_io::copy_node_name(name, sizeof name);
-    printf("\n%s  node %08lx  ch %u [STATIC LOCK Ch 13, IMA ADPCM]  vol %u%% (pvol %u%%)  "
+    printf("\n%s  node %08lx  ch %u [STATIC LOCK Ch 13, %s]  vol %u%% (pvol %u%%)  "
            "mic %s  mode %s%s%s%s\n",
-           name, (unsigned long)radio::self_id(), radio::channel(),
+           name, (unsigned long)radio::self_id(), radio::channel(), a.opus_tx ? "Opus 12k" : "ADPCM 32k",
            audio::volume(), audio::prompt_volume(), audio::talking() ? "OPEN" : "muted",
            net_ctrl::ptt_mode() ? "PTT" : "VOX Hands-Free",
            net_ctrl::repeater_mode() ? "  [REPEATER]" : "",
@@ -118,7 +126,16 @@ void print_status() {
     printf("  peers:\n");
     StatusPeerRow rows[wt::kMaxPeers];
     int nrows = snapshot_peers(rows, wt::kMaxPeers);
+    int online = 0;
+    for (int i = 0; i < nrows; i++) if (rows[i].age <= 15) online++;
+    printf("  nearby now: %d online, %d paired/offline\n", online, nrows - online);
     for (int i = 0; i < nrows; i++) {
+        if (rows[i].age > 15) {
+            printf("    %-11s %08lx  OFFLINE (paired, %s)\n",
+                   rows[i].name[0] ? rows[i].name : "?", (unsigned long)rows[i].id,
+                   rows[i].age > wt::kPeerTimeoutMs / 1000 ? "not heard" : "last seen > 15 s ago");
+            continue;
+        }
         char relay_str[24] = "direct";
         if (rows[i].relay) {
             snprintf(relay_str, sizeof(relay_str), "relay (via %04lx)",
@@ -162,11 +179,25 @@ void print_status() {
            distress::active() ? "  [DISTRESS ACTIVE]" : "",
            distress::peer_id() != 0 ? "  [REMOTE SOS HEARD]" : "",
            voicemail::outbox_pending() ? "  [VOICE NOTE IN OUTBOX]" : "");
-    printf("  audio: sent %lu gated %lu fec-rec %lu played %lu lost %lu late %lu underrun %lu agc %.1fx\n",
-           (unsigned long)a.frames_sent, (unsigned long)a.frames_gated,
-           (unsigned long)a.fec_recovered, (unsigned long)a.frames_played,
-           (unsigned long)a.lost, (unsigned long)a.late,
-           (unsigned long)a.spk_underrun, a.agc_gain);
+    printf("  audio: sent %lu gated %lu played %lu lost %lu late %lu underrun %lu agc %.1fx\n",
+           (unsigned long)a.frames_sent, (unsigned long)a.frames_gated, (unsigned long)a.frames_played,
+           (unsigned long)a.lost, (unsigned long)a.late, (unsigned long)a.spk_underrun, a.agc_gain);
+    printf("  codec: send %s, Opus decode %s, slowest encode %.1f ms of 40, overload fallbacks %lu\n",
+           a.opus_tx ? "Opus 12k" : "ADPCM 32k", a.opus_rx ? "ready" : "UNAVAILABLE", a.enc_max_us / 1000.f,
+           (unsigned long)a.enc_slow_trips);
+    printf("  playout: delay %lu ms now (80 clean, up to 200 after a loss), waited for copies %lu times\n",
+           (unsigned long)a.delay_ms, (unsigned long)a.holds);
+    // Internal RAM is the scarce one (the line above includes the 8 MB of PSRAM).
+    printf("  internal RAM: free %u B, lowest ever %u B, largest block %u B\n",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    const board_io::BootInfo& bi = board_io::boot_info();
+    printf("  boot: #%lu after %s, up %lu s; crashes so far %lu",
+           (unsigned long)bi.boots, board_io::reset_reason_str(bi.reason),
+           (unsigned long)(board_io::now_ms() / 1000), (unsigned long)bi.crashes);
+    if (bi.crashes) printf(" (last: %s)", board_io::reset_reason_str(bi.last_crash));
+    printf("%s\n", bi.core_dump ? "; CORE DUMP IN FLASH (see README)" : "");
     auto hwm = [](const char* n) -> unsigned {
         TaskHandle_t h = xTaskGetHandle(n);
         return h ? static_cast<unsigned>(uxTaskGetStackHighWaterMark(h)) : 0u;
@@ -190,7 +221,7 @@ void print_telemetry() {
     printf("TELEM {\"node\":\"%s\",\"id\":\"%08lx\",\"ch\":%u,\"espnow_v\":%lu,\"rate\":\"%s\","
            "\"tx_dbm\":%.2f,\"volt_mv\":%u,\"temp_c\":%.1f,"
            "\"tx\":%lu,\"rx\":%lu,\"tx_fail\":%lu,\"tx_retries\":%lu,\"rx_drop\":%lu,\"relayed\":%lu,"
-           "\"max_bulk_b\":%u,\"audio_sent\":%lu,\"audio_gated\":%lu,\"fec_rec\":%lu,"
+           "\"max_bulk_b\":%u,\"audio_sent\":%lu,\"audio_gated\":%lu,\"opus\":%d,\"enc_max_us\":%lu,"
            "\"audio_lost\":%lu,\"audio_underrun\":%lu,\"peers\":[",
            name, (unsigned long)radio::self_id(), radio::channel(),
            (unsigned long)radio::espnow_version(),
@@ -200,7 +231,7 @@ void print_telemetry() {
            (unsigned long)r.tx_retries, (unsigned long)r.rx_drop, (unsigned long)r.relayed,
            static_cast<unsigned>(radio::max_bulk_plain_bytes() + wt::kHeaderLen + wt::kTagLen),
            (unsigned long)a.frames_sent, (unsigned long)a.frames_gated,
-           (unsigned long)a.fec_recovered,
+           a.opus_tx ? 1 : 0, (unsigned long)a.enc_max_us,
            (unsigned long)a.lost, (unsigned long)a.spk_underrun);
     for (int i = 0; i < nrows; i++) {
         printf("%s{\"name\":\"%s\",\"id\":\"%08lx\",\"rssi\":%d,\"up_rssi\":%d,"
@@ -251,9 +282,11 @@ void help() {
     printf(
         "\n  t          talk on/off\n"
         "  m / menu   open/close audio voice menu\n"
+        "  mn mp ms mb  menu: next, previous, select, back (same as the buttons)\n"
         "  ptt        talk mode info\n"
         "  r / c      radar: check peer count and distance\n"
-        "  pair [N]   enter pairing mode for N nodes (default 3)\n"
+        "  pair       pair / add nodes into group (25s window, keeps existing peers)\n"
+        "  pair fresh [N] reset old group and pair fresh for N nodes\n"
         "  pair info  display registered paired nodes\n"
         "  pair clear erase pairing group from NVS (open mesh)\n"
         "  vm         record voice mail / send\n"
@@ -273,7 +306,11 @@ void help() {
         "  rate [X]   PHY rate: 1m, 500k, 250k, auto\n"
         "  plock [X]  bulk payload lock: auto, 250, 1470\n"
         "  log [X]    packet logger: csv, json, off\n"
-        "  airtime    estimated airtime/duty per PHY rate (IMA ADPCM + v2 bulk)\n"
+        "  airtime    estimated airtime/duty per PHY rate (live voice + v2 bulk)\n"
+        "  vtest [S]  stream a test voice signal for S seconds (default 30; 'vtest stop')\n"
+        "  simloss N  bench test: drop N%% of received packets (0 = off, not saved)\n"
+        "  vstat [reset] voice frames received: delivery %%, filled by copies, longest gap\n"
+        "  codecbench  time the voice codec on this chip (Opus encode/decode per 40 ms frame)\n"
         "  name X     set this node's name\n"
         "  loop       loopback test\n"
         "  selftest   check headset streams and audio path\n"
@@ -287,6 +324,14 @@ void handle_line(char* line) {
     } else if (!strcmp(line, "m") || !strcmp(line, "menu")) {
         if (menu::active()) menu::exit();
         else menu::enter();
+    } else if (!strcmp(line, "mn")) {
+        if (!menu::active()) menu::enter(); else menu::next();
+    } else if (!strcmp(line, "mp")) {
+        menu::prev();
+    } else if (!strcmp(line, "ms")) {
+        menu::select();
+    } else if (!strcmp(line, "mb")) {
+        menu::back();
     } else if (!strcmp(line, "ptt")) {
         printf("Talk Mode: Classic PTT (single mode)\n");
         audio::prompt_clear();
@@ -330,14 +375,25 @@ void handle_line(char* line) {
             pairing::clear();
         } else if (!strcmp(arg, "status") || !strcmp(arg, "info")) {
             pairing::print_status();
-        } else {
-            int grp_size = 3;
-            if (isdigit(static_cast<unsigned char>(*arg))) {
-                grp_size = atoi(arg);
+        } else if (!strncmp(arg, "fresh", 5)) {
+            char* farg = arg + 5;
+            while (*farg == ' ') farg++;
+            int grp_size = 0;
+            if (isdigit(static_cast<unsigned char>(*farg))) {
+                grp_size = atoi(farg);
                 if (grp_size < 2) grp_size = 2;
                 if (grp_size > 5) grp_size = 5;
             }
-            pairing::start(static_cast<uint8_t>(grp_size));
+            pairing::start(static_cast<uint8_t>(grp_size), true);
+        } else if (!strcmp(arg, "") || !strcmp(arg, "add") || !strcmp(arg, "join")) {
+            pairing::start(0, false);
+        } else if (isdigit(static_cast<unsigned char>(*arg))) {
+            int grp_size = atoi(arg);
+            if (grp_size < 2) grp_size = 2;
+            if (grp_size > 5) grp_size = 5;
+            pairing::start(static_cast<uint8_t>(grp_size), false);
+        } else {
+            printf("Usage: pair | pair add | pair <2..5> | pair fresh [N] | pair info | pair clear\n");
         }
     } else if (!strcmp(line, "walk")) {
         range_walk::toggle_walk_mode();
@@ -461,21 +517,52 @@ void handle_line(char* line) {
                           : (radio::log_mode() == radio::LogMode::Json ? "json" : "off");
             printf("Packet logger mode: %s\nUsage: log csv | log json | log off\n", m);
         }
+    } else if (!strncmp(line, "vtest", 5) && (line[5] == 0 || line[5] == ' ')) {
+        const char* arg = line[5] ? line + 6 : "";
+        if (!strcmp(arg, "stop")) {
+            voice_test::stop();
+            printf("vtest stopping\n");
+        } else {
+            uint32_t secs = static_cast<uint32_t>(atoi(arg));
+            if (voice_test::start(secs))
+                printf("vtest: streaming test voice for %lu s on %s\n",
+                       (unsigned long)(secs ? secs : 30), radio::rate_mode_str(radio::rate_mode()));
+            else
+                printf("vtest: could not start\n");
+        }
+    } else if (!strcmp(line, "codecbench")) {
+        if (!codec_bench::start()) printf("codecbench: could not start task\n");
+    } else if (!strncmp(line, "simloss", 7)) {
+        radio::set_sim_loss(static_cast<uint8_t>(atoi(line + 7)));
+        printf("simulated RX loss: %u%%\n", radio::sim_loss());
+    } else if (!strncmp(line, "vstat", 5) && (line[5] == 0 || line[5] == ' ')) {
+        if (!strcmp(line, "vstat reset")) {
+            voice_test::reset_stats();
+            printf("vstat cleared\n");
+        } else {
+            voice_test::print_stats();
+        }
     } else if (!strcmp(line, "airtime")) {
-        constexpr size_t kAdpcmPlain = wt::kAudioHdr + wt::kAdpcmBytes;  // 166 B (40 ms live voice)
+        // Live voice, one 40 ms frame: Opus = 1 packet (frame + copy, 124 B); ADPCM fallback =
+        // 2 packets (frame, copy) of 167 B each.
+        constexpr size_t kOpusPlain = wt::kVoiceHdr + 2 * wt::kOpusBytes;
+        constexpr size_t kAdpcmPlain = wt::kVoiceHdr + wt::kAdpcmCodedBytes;
         constexpr size_t kVmBatchPlain = sizeof(wt::VoicemailBatchHeader) +
                                          wt::kMaxVmBatchFrames * sizeof(wt::VoicemailBatchItem);  // 1334 B (320 ms bulk)
         struct Row { const char* name; uint32_t kbps; };
         const Row rows[] = {{"LR 250k", 250}, {"LR 500k", 500}, {"1M", 1000}};
-        printf("%-8s %-10s %7s %7s %10s %11s\n", "PHY", "profile", "us/pkt", "duty", "weak(+FEC)", "weak+relay");
+        printf("%-8s %-12s %7s %7s %11s\n", "PHY", "profile", "us/pkt", "duty", "with relay");
         for (const Row& r : rows) {
-            printf("%-8s %-10s %7lu %6.1f%% %9.1f%% %10.1f%%\n", r.name, "ADPCM 40ms",
+            printf("%-8s %-12s %7lu %6.1f%% %10.1f%%\n", r.name, "Opus 1 pkt",
+                   (unsigned long)wt::airtime_us(kOpusPlain, r.kbps),
+                   100.f * wt::airtime_duty(kOpusPlain, r.kbps),
+                   100.f * wt::airtime_duty(kOpusPlain, r.kbps, 1.f));
+            printf("%-8s %-12s %7lu %6.1f%% %10.1f%%\n", r.name, "ADPCM 2 pkt",
                    (unsigned long)wt::airtime_us(kAdpcmPlain, r.kbps),
-                   100.f * wt::airtime_duty(kAdpcmPlain, r.kbps),
-                   100.f * wt::airtime_duty(kAdpcmPlain, r.kbps, 0.5f),
-                   100.f * wt::airtime_duty(kAdpcmPlain, r.kbps, 2.f));
-            printf("%-8s %-10s %7lu %6s %10s %11s\n", r.name, "VM-v2(8f)",
-                   (unsigned long)wt::airtime_us(kVmBatchPlain, r.kbps), "-", "-", "-");
+                   100.f * wt::airtime_duty(kAdpcmPlain, r.kbps, 1.f),
+                   100.f * wt::airtime_duty(kAdpcmPlain, r.kbps, 3.f));
+            printf("%-8s %-12s %7lu %6s %10s\n", r.name, "VM-v2(8f)",
+                   (unsigned long)wt::airtime_us(kVmBatchPlain, r.kbps), "-", "-");
         }
         printf("Estimates only (192 us preamble, 43 B 802.11 overhead assumed).\n");
     } else if (!strncmp(line, "name ", 5) && line[5]) {

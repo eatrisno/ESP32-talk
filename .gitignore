@@ -29,3 +29,9 @@ sdkconfig.*
 !sdkconfig.defaults
 managed_components/
 build/
+
+# Network key (see secrets.ini.example)
+secrets.ini
+
+# Local link to a private working copy (not part of the project)
+esp32-walkie-talkie

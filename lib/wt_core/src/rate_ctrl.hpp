@@ -24,12 +24,16 @@ struct LinkSample {
     uint32_t tx_ok_delta = 0;
     uint32_t tx_fail_delta = 0;
     uint32_t tx_retry_delta = 0;
+    // Time since the newest packet heard directly from any peer. Voice is broadcast (no ACK), so
+    // silence is the only loss signal at faster rates: a stale link must fall back to LR 250k.
+    uint32_t newest_direct_age_ms = 0;
 };
 
 class AdaptiveRateController {
 public:
     static constexpr uint32_t kPromoteHoldMs = 3000;   // sustained clean signal before promotion
     static constexpr uint32_t kCooldownMs    = 7000;   // 7 s post-demotion cooldown (within 5-10 s)
+    static constexpr uint32_t kStaleMs       = 3000;   // no direct packet this long: back to LR 250k
 
     void reset(PhyRate initial = PhyRate::LR_250K);
     PhyRate update(PhyRate current, const LinkSample& s);

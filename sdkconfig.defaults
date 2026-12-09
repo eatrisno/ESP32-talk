@@ -17,6 +17,12 @@ CONFIG_FREERTOS_HZ=1000
 CONFIG_ESP_WIFI_NVS_ENABLED=n
 CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=n
 CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+# ESP-NOW only: no A-MPDU sessions, so fewer of the 1.6 KB static RX buffers and fewer TX
+# buffers are needed. Frees internal RAM, the scarce resource (watch rx-drop in `s`).
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=n
+CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=n
 CONFIG_ESP_WIFI_ESPNOW_MAX_ENCRYPT_NUM=0
 CONFIG_ESP_WIFI_FTM_INITIATOR_SUPPORT=n
 CONFIG_ESP_WIFI_FTM_RESPONDER_SUPPORT=n
@@ -27,6 +33,9 @@ CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_TYPE_AUTO=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=y
 CONFIG_SPIRAM_USE_MALLOC=y
+# 80 MHz instead of the default 40: all Opus state and scratch memory is in PSRAM, so its speed
+# is encode time.
+CONFIG_SPIRAM_SPEED_80M=y
 
 # USB host
 CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=2048
@@ -45,3 +54,17 @@ CONFIG_ESP_TASK_WDT_TIMEOUT_S=5
 CONFIG_ESP_TASK_WDT_PANIC=y
 CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y
 CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y
+# A panic or watchdog reset stores the state of all tasks in the coredump partition before the
+# reboot (adds well under a second to it), so a reset in the field can be explained afterwards.
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
+CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
+
+# Opus (esphome/micro-opus): FIXED-POINT. Measured on the S3: float build ~38 ms per 40 ms frame
+# (too slow for real time) and 19 KB of stack; fixed-point ~11 ms and 4 KB.
+# Codec state and scratch memory in PSRAM only: internal RAM stays for Wi-Fi/USB/stacks. Without
+# PSRAM Opus does not start and the node uses ADPCM (voice_codec.hpp).
+# CONFIG_OPUS_FLOATING_POINT is not set
+CONFIG_OPUS_THREADSAFE_PSEUDOSTACK=y
+CONFIG_OPUS_STATE_PSRAM_ONLY=y
+CONFIG_OPUS_PSEUDOSTACK_PSRAM_ONLY=y

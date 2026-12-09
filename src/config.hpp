@@ -24,13 +24,34 @@ constexpr int8_t  kTxPowerQdBm = 84;            // 21 dBm (clamped to 20 dBm / 1
 // Send at Espressif LR 250 kbit/s instead of 6 Mbit/s OFDM. Gives up to ~108 dBm sensitivity
 // (vs -90 dBm on OFDM) for dramatically improved range through obstacles and distance.
 constexpr bool    kLongRange = true;
-constexpr bool    kUseFEC = true;              // XOR parity across frame pairs for packet loss recovery
-constexpr bool    kTxPowerBackoff = true;      // reduce TX power when peers are close to save battery
-constexpr const char kCountryCode[3] = "JP";   // Wi-Fi country code (JP: full 20 dBm on Ch 13)
+// Live voice codec: Opus 12 kbit/s (60 B per 40 ms frame, so frame + its 120 ms-delayed copy fit
+// one packet: ~20% of the air per talker instead of ~44% with ADPCM). false = ADPCM 32 kbit/s
+// (frame and copy then go in separate packets). Opus also falls back to ADPCM by itself if it cannot
+// start or runs too slow (voice_codec.hpp); every node decodes both.
+constexpr bool    kVoiceOpus = true;
+// Default for the adaptive PHY rate. Off = stay on robust LR 250k (voice is broadcast with no
+// ACK/retry, so the controller cannot see voice loss and promoted to faster, shorter-range rates).
+constexpr bool    kAdaptiveRateDefault = false;
+constexpr bool    kTxPowerBackoff = false;     // always full TX power (backoff lagged when walking away, hurting range)
+// Wi-Fi country code: where the radios are USED. Set WT_COUNTRY (two letters) in secrets.ini,
+// see README. It is announced as the regulatory domain; channels are limited to 1-13 (channel 14
+// is legal in Japan only, and only for 802.11b). Check that channel 13 and 20 dBm are allowed
+// where you operate, and the EIRP limit before adding antenna gain.
+#ifdef WT_COUNTRY
+constexpr const char kCountryCode[3] = WT_COUNTRY;
+#else
+#warning "WT_COUNTRY not set: building with country code JP (see README)"
+constexpr const char kCountryCode[3] = "JP";
+#endif
+constexpr uint8_t kMaxChannel = 13;
 constexpr uint32_t kBeaconMs = 5000;
 
 // Talk
-constexpr uint32_t kMaxTalkMs = 0;              // 0 = disabled (never auto-mute, stay ON until user turns it OFF)
+// Time-out timer: the mic closes after this long of sending without a pause (0 = never).
+// Counts air time, not how long the mic is open: an open mic that is silent sends nothing.
+constexpr uint32_t kMaxTalkMs = 60000;
+constexpr uint32_t kTalkWarnMs = 10000;         // warning beeps this long before the mic closes
+constexpr uint32_t kTalkPauseMs = 1500;         // a pause this long starts the count again
 // Voice-gate power saving:
 // When false: stops transmitting RF packets during silence, saving ~150mA current and dramatically
 // reducing heat. Resumes transmitting instantly when speech is detected.
@@ -39,8 +60,9 @@ constexpr bool     kContinuousStream = false;
 constexpr uint8_t  kDefaultVolume = 70;
 constexpr uint8_t  kDefaultPromptVolume = 28;   // softer narrative voice prompts (~ -14 dB below full scale)
 
-// Network key: 16 bytes, same on every node. Set WT_NETWORK_KEY_HEX (32 hex chars) as a
-// build flag, see README. The fallback key is public: anyone can join a group using it.
+// Network key: 16 bytes, same on every node. Set WT_NETWORK_KEY_HEX (32 hex chars) in
+// secrets.ini (not in git), see README. The fallback key is public: anyone can join a group
+// using it. Pairing only selects who is listened to; the key is what keeps others out.
 #ifdef WT_NETWORK_KEY_HEX
 constexpr const char* kNetworkKeyHex = WT_NETWORK_KEY_HEX;
 constexpr bool kDefaultKey = false;

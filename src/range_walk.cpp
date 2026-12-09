@@ -205,6 +205,7 @@ void on_rx_resp(const radio::Rx& rx) {
     s_walk_pending = false;
     s_walk_miss_count = 0;
     s_stats.add_sample(resp.req_rssi, rx.rssi);
+    led::flash(led::Color::Green, 80);
 
     const uint32_t id = rx.hdr.sender;
     radio::peers_lock();
@@ -272,11 +273,11 @@ void on_rx_resp(const radio::Rx& rx) {
     const char* zone_str = (new_zone == WALK_ZONE_NEAR) ? "NEAR (Strong)"
                          : (new_zone == WALK_ZONE_MID)  ? "MID (Medium)" : "FAR (Weak)";
     if (est_m < 1.0f) {
-        printf("  probe #%-2u from [%-10s]: OK | %3d%% Link | RSSI: %4d dBm (est. ~%d cm) | Uplink: %4d dBm | Zone: %s\n",
-               resp.seq, who, pct, rx.rssi, static_cast<int>(est_m * 100), resp.req_rssi, zone_str);
+        printf("  probe #%-2u from [%-10s]: OK | %3d%% Link | RSSI: %4d dBm (est. ~%d cm) | Uplink: %4d dBm | SNR %2d dB | Zone: %s\n",
+               resp.seq, who, pct, rx.rssi, static_cast<int>(est_m * 100), resp.req_rssi, rx.rssi - rx.noise_floor, zone_str);
     } else {
-        printf("  probe #%-2u from [%-10s]: OK | %3d%% Link | RSSI: %4d dBm (est. ~%.1f m) | Uplink: %4d dBm | Zone: %s\n",
-               resp.seq, who, pct, rx.rssi, est_m, resp.req_rssi, zone_str);
+        printf("  probe #%-2u from [%-10s]: OK | %3d%% Link | RSSI: %4d dBm (est. ~%.1f m) | Uplink: %4d dBm | SNR %2d dB | Zone: %s\n",
+               resp.seq, who, pct, rx.rssi, est_m, resp.req_rssi, rx.rssi - rx.noise_floor, zone_str);
     }
 }
 

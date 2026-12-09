@@ -17,21 +17,60 @@
 #include "jitter.hpp"
 #include "radio.hpp"
 #include "usb_headset.hpp"
+#include "voice_codec.hpp"
 #include "voice_gate.hpp"
+#include "voice_link.hpp"
 
 namespace audio {
+
+// Puts one frame's packet(s) on air: the frame, with the copy of the frame 120 ms older.
+bool send_voice(wt::VoiceSender& tx, const wt::VoiceFrame& f) {
+    wt::VoicePkt pkts[2];
+    int n = tx.on_frame(f, pkts);
+    bool frame_ok = false;
+    for (int i = 0; i < n; i++) {
+        bool ok = radio::send(pkts[i].type, pkts[i].data, pkts[i].len);
+        if (!pkts[i].redundant) frame_ok = ok;
+    }
+    return frame_ok;
+}
+
+// End of an over: send the resend copies still owed, then forget them.
+void end_over(wt::VoiceSender& tx) {
+    wt::VoicePkt p;
+    while (tx.flush(p)) radio::send(p.type, p.data, p.len);
+    tx.reset();
+}
+
 namespace {
 
 struct Talker {
     bool used = false;
     uint32_t sender = 0;
     uint32_t last_ms = 0;
+    bool roger = false;  // talker released PTT: beep once its buffered voice has played out
     wt::JitterBuffer jb;
 };
+
+// Decoders, owned by the speaker task (index kMaxTalkers = loopback). They run outside s_mtx, so
+// the radio task never waits for a decode.
+struct Stream {
+    voice_codec::Decoder opus;
+    wt::FrameDecoder dec;
+    uint32_t gen = ~0u;  // JitterBuffer::stream_gen() this decoder state belongs to
+};
+constexpr int kLoopStream = kMaxTalkers;
+Stream s_streams[kMaxTalkers + 1];
 
 SemaphoreHandle_t s_mtx;           // guards talkers, tones, loopback buffer
 Talker s_talkers[kMaxTalkers];
 wt::ToneQueue s_tones;
+// Over-ended beep (falling two-tone). Caller holds s_mtx.
+void push_roger_locked() {
+    s_tones.push(880, 25, 250);
+    s_tones.push(0, 15);
+    s_tones.push(587, 35, 250);
+}
 wt::PromptQueue s_prompts;
 wt::JitterBuffer s_loop;           // loopback path
 std::atomic<bool> s_talking{false}, s_ptt_active{false}, s_sending{false}, s_receiving{false}, s_loopback{false};
@@ -41,22 +80,22 @@ std::atomic<uint8_t> s_volume{cfg::kDefaultVolume};
 std::atomic<uint8_t> s_prompt_volume{cfg::kDefaultPromptVolume};
 std::atomic<float> s_cached_gain{0.49f};  // precomputed gain for default volume 70
 Stats s_stats;
+uint32_t s_holds_done = 0;  // holds of talker streams already closed (spk task only)
 
 uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
 
-// --- mic -> radio (1 x 40 ms IMA ADPCM frame per packet, <=250 B OTA) ------------------
+
+// --- mic -> radio (1 packet per 40 ms: Opus frame + copy of the frame 120 ms older) -----
+
+voice_codec::Encoder s_enc;  // mic task only
 
 void mic_task(void*) {
+    s_stats.opus_tx = s_enc.init(cfg::kVoiceOpus);
     static uint8_t raw[4096];
     static int16_t mono[1024];
     static int16_t v8[512];
     static int16_t frame[wt::kFrameSamples];
-    // FEC encoder state: accumulates pairs of ADPCM frames, emits XOR parity
-    static uint8_t fec_buf[wt::kAdpcmBytes];
-    static int16_t fec_pred = 0;
-    static uint8_t fec_idx = 0;
-    static uint16_t fec_frame = 0;
-    static bool fec_have = false;
+    static wt::VoiceSender tx;
     size_t fill = 0;
     wt::Resampler rs;
     wt::DcBlocker dc;
@@ -66,7 +105,7 @@ void mic_task(void*) {
     wt::StereoPick pick;
     int16_t peak_acc = 0;
     int peak_blocks = 0;
-    wt::AdpcmState enc;
+    wt::AdpcmState enc;  // voicemail recording (stored as ADPCM)
     uint32_t cur_rate = 0;
     uint8_t voice_id = static_cast<uint8_t>(esp_random());
     uint16_t frame_no = 0;
@@ -83,7 +122,8 @@ void mic_task(void*) {
                 s_sending = false;
                 voice_id++;
                 enc = wt::AdpcmState();
-                fec_have = false;
+                s_enc.reset();
+                end_over(tx);
             }
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
@@ -167,7 +207,7 @@ void mic_task(void*) {
                     if (was_sending) {
                         was_sending = false;
                         s_sending = false;
-                        fec_have = false;
+                        end_over(tx);
                     }
                     continue;
                 }
@@ -176,54 +216,19 @@ void mic_task(void*) {
             s_sending = true;
             if (!flushing) tail_frames_left = kTailFrames;
 
-            wt::AudioPayload a;
-            uint8_t bytes[wt::kAdpcmBytes];
-            a.voice_id = voice_id;
-            a.frame_no = frame_no++;
-            a.adpcm_pred = enc.predictor;
-            a.adpcm_index = static_cast<uint8_t>(enc.index);
-            a.data_len = wt::adpcm_encode(frame, wt::kFrameSamples, bytes, enc);
-            a.data = bytes;
-            if (s_loopback) {
+            wt::VoiceFrame vf = s_enc.encode(frame, voice_id, frame_no++);
+            s_stats.enc_max_us = s_enc.max_us();
+            s_stats.enc_slow_trips = s_enc.slow_trips();
+            s_stats.opus_tx = s_enc.opus();
+            if (s_loopback) {  // hear yourself through the real codec
                 xSemaphoreTake(s_mtx, portMAX_DELAY);
-                s_loop.put(a);
+                s_loop.put(vf);
                 xSemaphoreGive(s_mtx);
                 continue;
             }
-            uint8_t pkt[wt::kMaxPlainV1];
-            size_t len = wt::write_audio(a, pkt, sizeof pkt);
-            if (radio::send(wt::MSG_AUDIO, pkt, len)) s_stats.frames_sent++;
-
-            // Adaptive XOR FEC: emit parity frames only when a peer link is weak (<-78 dBm) or relayed.
-            if (cfg::kUseFEC && radio::has_weak_or_remote_peer()) {
-                if (fec_have) {
-                    uint8_t fec_parity[wt::kAdpcmBytes];
-                    for (size_t fi = 0; fi < a.data_len && fi < wt::kAdpcmBytes; fi++)
-                        fec_parity[fi] = fec_buf[fi] ^ bytes[fi];
-                    wt::AudioFecPayload fp;
-                    fp.voice_id = voice_id;
-                    fp.frame_a = fec_frame;
-                    fp.frame_b = a.frame_no;
-                    fp.pred_a = fec_pred;
-                    fp.index_a = fec_idx;
-                    fp.pred_b = a.adpcm_pred;
-                    fp.index_b = static_cast<uint8_t>(a.adpcm_index);
-                    fp.parity = fec_parity;
-                    fp.parity_len = a.data_len;
-                    uint8_t fpkt[wt::kMaxPlainV1];
-                    size_t flen = wt::write_audio_fec(fp, fpkt, sizeof fpkt);
-                    if (flen > 0) radio::send(wt::MSG_AUDIO_FEC, fpkt, flen);
-                    fec_have = false;
-                } else {
-                    memcpy(fec_buf, bytes, a.data_len > wt::kAdpcmBytes ? wt::kAdpcmBytes : a.data_len);
-                    fec_pred = a.adpcm_pred;
-                    fec_idx = static_cast<uint8_t>(a.adpcm_index);
-                    fec_frame = a.frame_no;
-                    fec_have = true;
-                }
-            } else {
-                fec_have = false;
-            }
+            // Redundancy is always on: while walking, peer RSSI is only refreshed by sparse
+            // beacons, so switching it on for "weak peers" only reacted too late.
+            if (send_voice(tx, vf)) s_stats.frames_sent++;
         }
         if (!active && was_sending && tail_frames_left <= 0) {
             was_sending = false;
@@ -231,7 +236,8 @@ void mic_task(void*) {
             tail_frames_left = 0;
             voice_id++;
             enc = wt::AdpcmState();
-            fec_have = false;
+            s_enc.reset();
+            end_over(tx);
         }
         s_stats.agc_gain = agc.gain();
         s_stats.noise_floor = gate.noise_floor();
@@ -248,8 +254,16 @@ void spk_task(void*) {
     static int16_t mix[wt::kFrameSamples], one[wt::kFrameSamples];
     static int16_t up[wt::kFrameSamples * 13];
     static uint8_t raw[wt::kFrameSamples * 13 * 8];
+    static wt::CodedFrame coded[kMaxTalkers + 1];
+    wt::JitterBuffer::Next what[kMaxTalkers + 1];
+    uint32_t gen[kMaxTalkers + 1];
     wt::Resampler rs;
     uint32_t cur_rate = 0;
+    // Warm-up: Opus allocates this task's working memory on first use; do it now, not mid-over.
+    if (s_streams[0].opus.ready()) {
+        s_streams[0].opus.decode(nullptr, 0, one, wt::kFrameSamples);
+        s_streams[0].opus.reset();
+    }
     for (;;) {
         if (!usb_headset::spk_ready()) {
             cur_rate = 0;
@@ -265,23 +279,49 @@ void spk_task(void*) {
         bool any = false;
         int talkers = 0;
         uint32_t now = now_ms();
+        // 1) Under the lock: only take the coded frames due now (cheap; the radio task waits on it).
+        uint32_t delay = 0, live_holds = 0;
         xSemaphoreTake(s_mtx, portMAX_DELAY);
-        for (auto& t : s_talkers) {
+        for (int i = 0; i < kMaxTalkers; i++) {
+            Talker& t = s_talkers[i];
+            what[i] = wt::JitterBuffer::Next::Idle;
             if (!t.used) continue;
-            if (t.jb.pop(one)) {
-                wt::mix_into(bus, one, wt::kFrameSamples);
-                any = true;
-                talkers++;
-            } else if (!t.jb.active() && now - t.last_ms > 2000) {
+            what[i] = t.jb.next(coded[i]);
+            gen[i] = t.jb.stream_gen();
+            // Buffered after this pop, plus the frame being played now.
+            uint32_t d = static_cast<uint32_t>(t.jb.depth() + 1) * wt::kFrameMs;
+            if (t.jb.active() && d > delay) delay = d;
+            live_holds += t.jb.holds();
+            if (t.roger && !t.jb.active()) {
+                t.roger = false;
+                push_roger_locked();
+            }
+            if (what[i] == wt::JitterBuffer::Next::Idle && !t.jb.active() && now - t.last_ms > 2000) {
                 s_stats.lost += t.jb.lost();
                 s_stats.late += t.jb.late();
+                s_holds_done += t.jb.holds();
                 t.jb.reset();
                 t.used = false;
             }
         }
-        if (s_loopback && s_loop.pop(one)) {
+        what[kLoopStream] = s_loopback ? s_loop.next(coded[kLoopStream]) : wt::JitterBuffer::Next::Idle;
+        gen[kLoopStream] = s_loop.stream_gen();
+        xSemaphoreGive(s_mtx);
+        s_stats.delay_ms = delay;
+        s_stats.holds = s_holds_done + live_holds;
+        // 2) Outside it: decode (Opus ~2 ms per talker) and mix.
+        for (int i = 0; i <= kMaxTalkers; i++) {
+            if (what[i] == wt::JitterBuffer::Next::Idle) continue;
+            Stream& st = s_streams[i];
+            if (st.gen != gen[i]) {  // a new stream in this slot: start from clean decoder state
+                st.dec.reset();
+                st.gen = gen[i];
+            }
+            if (what[i] == wt::JitterBuffer::Next::Frame) st.dec.decode(coded[i], one);
+            else st.dec.conceal(one);
             wt::mix_into(bus, one, wt::kFrameSamples);
             any = true;
+            if (i != kLoopStream) talkers++;
         }
         float g = s_cached_gain.load(std::memory_order_relaxed);
         for (size_t i = 0; i < wt::kFrameSamples; i++) mix[i] = wt::clip16(wt::soft_limit(bus[i] * g));
@@ -289,6 +329,7 @@ void spk_task(void*) {
         float tone_vol = (g > 0.001f) ? (0.15f + 0.45f * g) : 0.f;
         float pvol = s_prompt_volume.load(std::memory_order_relaxed) / 100.f;
         float prompt_vol = (g > 0.001f) ? (pvol * (0.25f + 0.75f * g)) : 0.f;
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
         s_tones.render(mix, wt::kFrameSamples, tone_vol);
         s_prompts.render(mix, wt::kFrameSamples, prompt_vol);
         xSemaphoreGive(s_mtx);
@@ -326,8 +367,20 @@ void spk_task(void*) {
 
 void start() {
     s_mtx = xSemaphoreCreateMutex();
-    // Core 1: zero-heat IMA ADPCM audio only (8 KB stacks, no Opus pseudostack needed).
-    xTaskCreatePinnedToCore(mic_task, "mic", 8192, nullptr, 8, nullptr, 1);
+    // All decoders are created now, once (PSRAM); nothing is allocated while talking.
+    if (cfg::kVoiceOpus) {
+        int ok = 0;
+        for (auto& st : s_streams) {
+            if (st.opus.init()) {
+                st.dec.set_opus(&st.opus);
+                ok++;
+            }
+        }
+        s_stats.opus_rx = ok == kMaxTalkers + 1;
+        ESP_LOGI("audio", "Opus decoders: %d of %d ready", ok, kMaxTalkers + 1);
+    }
+    // Core 1: audio. Opus uses ~4 KB of task stack (its scratch memory is in PSRAM).
+    xTaskCreatePinnedToCore(mic_task, "mic", 10240, nullptr, 8, nullptr, 1);  // ~2.4 KB spare at 8 KB
     xTaskCreatePinnedToCore(spk_task, "spk", 8192, nullptr, 9, nullptr, 1);
 }
 
@@ -414,41 +467,27 @@ void on_audio(uint32_t sender, const wt::AudioPayload& a) {
     xSemaphoreGive(s_mtx);
 }
 
-void on_fec(uint32_t sender, const wt::AudioFecPayload& f) {
-    if (!f.parity || f.parity_len != wt::kAdpcmBytes) return;
+void on_voice(uint32_t sender, const wt::VoicePacket& p) {
     uint32_t now = now_ms();
     xSemaphoreTake(s_mtx, portMAX_DELAY);
-    Talker* t = nullptr;
-    for (auto& x : s_talkers)
-        if (x.used && x.sender == sender) { t = &x; break; }
-    if (!t) {
-        xSemaphoreGive(s_mtx);
-        return;
+    if (Talker* t = find_or_alloc_talker(sender)) {
+        t->last_ms = now;
+        t->jb.put(p.frame);
+        for (int i = 0; i < p.copies; i++) t->jb.put(p.copy[i], true);  // fills frames lost on air
     }
-    bool have_a = t->jb.has_frame(f.frame_a);
-    bool have_b = t->jb.has_frame(f.frame_b);
-    if (have_a != have_b) {
-        const uint16_t src_frame = have_a ? f.frame_a : f.frame_b;
-        const uint16_t dst_frame = have_a ? f.frame_b : f.frame_a;
-        const int16_t  dst_pred  = have_a ? f.pred_b  : f.pred_a;
-        const uint8_t  dst_index = have_a ? f.index_b : f.index_a;
-        const uint8_t* src_data  = t->jb.frame_data(src_frame);
-        if (src_data) {
-            uint8_t recovered[wt::kAdpcmBytes];
-            for (size_t i = 0; i < wt::kAdpcmBytes; i++)
-                recovered[i] = src_data[i] ^ f.parity[i];
-            wt::AudioPayload rec;
-            rec.voice_id = f.voice_id;
-            rec.frame_no = dst_frame;
-            rec.adpcm_pred = dst_pred;
-            rec.adpcm_index = dst_index;
-            rec.data = recovered;
-            rec.data_len = wt::kAdpcmBytes;
-            t->jb.put(rec);
-            t->last_ms = now;
-            s_stats.fec_recovered++;
+    xSemaphoreGive(s_mtx);
+}
+
+void over_ended(uint32_t sender) {
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    bool deferred = false;
+    for (auto& x : s_talkers) {
+        if (x.used && x.sender == sender && x.jb.active()) {
+            x.roger = true;  // the speaker task beeps when this voice has played out
+            deferred = true;
         }
     }
+    if (!deferred) push_roger_locked();
     xSemaphoreGive(s_mtx);
 }
 

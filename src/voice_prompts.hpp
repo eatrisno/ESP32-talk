@@ -61,6 +61,8 @@ enum PromptId : uint8_t {
     PROMPT_NUM_11,
     PROMPT_NUM_12,
     PROMPT_NUM_13,
+    PROMPT_RADAR,
+    PROMPT_EXIT,
     PROMPT_COUNT
 };
 

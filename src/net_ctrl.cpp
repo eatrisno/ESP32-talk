@@ -1,5 +1,6 @@
 #include "net_ctrl.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -17,8 +18,10 @@
 #include "pairing.hpp"
 #include "protocol.hpp"
 #include "range_test.hpp"
+#include "menu.hpp"
 #include "range_walk.hpp"
 #include "rate_ctrl.hpp"
+#include "voice_test.hpp"
 #include "voicemail.hpp"
 
 namespace net_ctrl {
@@ -32,7 +35,7 @@ bool s_ptt_active = false;
 uint32_t s_last_ptt_ended_ms = 0;
 bool s_repeater_mode = false;
 bool s_debug_audio = false;
-bool s_adaptive_rate = true;
+bool s_adaptive_rate = cfg::kAdaptiveRateDefault;
 wt::AdaptiveRateController s_rate_ctrl;
 uint32_t s_prev_tx_ok = 0;
 uint32_t s_prev_tx_fail = 0;
@@ -52,12 +55,6 @@ void chime_peer_joined() {
     audio::tone(587, 25, 250);
     audio::tone(0, 15);
     audio::tone(880, 35, 250);
-}
-
-void chime_peer_left() {
-    audio::tone(880, 25, 250);
-    audio::tone(0, 15);
-    audio::tone(587, 35, 250);
 }
 
 void build_piggyback_beacon(wt::PiggybackBeacon& pb) {
@@ -80,15 +77,19 @@ void update_adaptive_rate(uint32_t now) {
     int active_direct_peers = 0;
     bool has_relayed_peer = false;
     int8_t worst_rssi = 0;
+    uint32_t newest_direct_age = UINT32_MAX;
 
     radio::peers_lock();
     for (const wt::Peer* p = radio::peers().begin(); p != radio::peers().end(); ++p) {
-        if (!p->used || (now - p->last_ms > wt::kPeerTimeoutMs)) continue;
+        if (!p->used || (wt::age_ms(now, p->last_ms) > wt::kPeerTimeoutMs)) continue;
         if (p->hops > 0) {
             has_relayed_peer = true;
             continue;
         }
         active_direct_peers++;
+        if (p->last_direct_ms != 0 && wt::age_ms(now, p->last_direct_ms) < newest_direct_age) {
+            newest_direct_age = wt::age_ms(now, p->last_direct_ms);
+        }
         int8_t eff = p->rssi;
         if (p->uplink_rssi != 0 && p->uplink_rssi < eff) eff = p->uplink_rssi;
         if (worst_rssi == 0 || eff < worst_rssi) worst_rssi = eff;
@@ -101,6 +102,7 @@ void update_adaptive_rate(uint32_t now) {
     sample.active_direct_peers = active_direct_peers;
     sample.has_relayed_peer = has_relayed_peer;
     sample.worst_rssi_dbm = worst_rssi;
+    sample.newest_direct_age_ms = newest_direct_age;
     sample.tx_ok_delta = rs.tx - s_prev_tx_ok;
     sample.tx_fail_delta = rs.tx_fail - s_prev_tx_fail;
     sample.tx_retry_delta = rs.tx_retries - s_prev_tx_retries;
@@ -143,7 +145,8 @@ void handle_beacon_or_state(const radio::Rx& rx) {
         }
         radio::peers_unlock();
         if (now_talk != was && rx.hdr.type != wt::MSG_BEACON) {
-            now_talk ? chime_peer_joined() : chime_peer_left();
+            if (now_talk) chime_peer_joined();
+            else audio::over_ended(id);  // roger beep after the last words, not over them
             ESP_LOGI(TAG, "%s %s", pb.name, now_talk ? "joined" : "left");
         }
     } else if (rx.len >= 1 + 12) {
@@ -158,7 +161,8 @@ void handle_beacon_or_state(const radio::Rx& rx) {
         radio::peers().set_talking(id, now_talk);
         radio::peers_unlock();
         if (now_talk != was && rx.hdr.type != wt::MSG_BEACON) {
-            now_talk ? chime_peer_joined() : chime_peer_left();
+            if (now_talk) chime_peer_joined();
+            else audio::over_ended(id);  // roger beep after the last words, not over them
             ESP_LOGI(TAG, "%s %s", name, now_talk ? "joined" : "left");
         }
     }
@@ -198,6 +202,8 @@ void handle_pong(const radio::Rx& rx) {
     printf("pong %-11s %3lu ms  %-16s  rssi %d (%d%%)\n",
            name, (unsigned long)(board_io::now_ms() - sent_ms), relay_info,
            rx.rssi, wt::rssi_to_percent(rx.rssi));
+    led::blink(led::Color::Green, 2, 120, 80);
+    audio::tone(988, 25, 250);
 }
 
 // --- group-wide config ------------------------------------------------------------------
@@ -273,7 +279,16 @@ void init(uint8_t primary_ch, uint8_t backup_ch) {
     s_backup_ch = backup_ch;
     s_debug_audio = (board_io::nvs_u8("dbg", 0) != 0);
     s_repeater_mode = (board_io::nvs_u8("rep", 0) != 0);
-    s_adaptive_rate = (board_io::nvs_u8("adap", 1) != 0);
+    // Settings schema 2: boards that ran older firmware stored adap=1 (adaptive PHY on by
+    // default), which overrides the new LR-250k default. Reset the radio settings once.
+    constexpr uint8_t kSettingsSchema = 2;
+    if (board_io::nvs_u8("cfgv", 0) < kSettingsSchema) {
+        board_io::nvs_put_u8("adap", cfg::kAdaptiveRateDefault ? 1 : 0);
+        board_io::nvs_put_u8("rate_m", static_cast<uint8_t>(radio::RATE_LR_250K));
+        board_io::nvs_put_u8("cfgv", kSettingsSchema);
+        ESP_LOGI(TAG, "settings migrated to schema %u: PHY rate reset to LR 250k", kSettingsSchema);
+    }
+    s_adaptive_rate = (board_io::nvs_u8("adap", cfg::kAdaptiveRateDefault ? 1 : 0) != 0);
     if (!s_adaptive_rate) {
         uint8_t saved_rate = board_io::nvs_u8("rate_m", static_cast<uint8_t>(radio::RATE_LR_250K));
         if (saved_rate <= static_cast<uint8_t>(radio::RATE_1M_L)) {
@@ -353,7 +368,10 @@ void toggle_ptt() {
     xSemaphoreGive(s_mtx);
     broadcast_state();
     if (on) {
+        // Rising double beep = mic OPEN
         audio::tone(880, 25, 350);
+        audio::tone(0, 10);
+        audio::tone(1175, 35, 350);
         ESP_LOGI(TAG, "PTT: TX ON");
     } else {
         audio::tone(587, 25, 300);
@@ -452,12 +470,19 @@ void on_rx(const radio::Rx& rx) {
     switch (rx.hdr.type) {
         case wt::MSG_AUDIO: {
             wt::AudioPayload a;
-            if (wt::read_audio(rx.plain, rx.len, a)) audio::on_audio(id, a);
+            if (wt::read_audio(rx.plain, rx.len, a)) {
+                voice_test::on_audio(id, a.frame_no);
+                audio::on_audio(id, a);
+            }
             break;
         }
-        case wt::MSG_AUDIO_FEC: {
-            wt::AudioFecPayload f;
-            if (wt::read_audio_fec(rx.plain, rx.len, f)) audio::on_fec(id, f);
+        case wt::MSG_VOICE: {
+            wt::VoicePacket p;
+            if (wt::read_voice(rx.plain, rx.len, p)) {
+                voice_test::on_audio(id, p.frame.frame_no);
+                for (int i = 0; i < p.copies; i++) voice_test::on_audio(id, p.copy[i].frame_no);
+                audio::on_voice(id, p);
+            }
             break;
         }
         case wt::MSG_BEACON:
@@ -490,12 +515,66 @@ void on_rx(const radio::Rx& rx) {
         case wt::MSG_PAIR_ACK:
             pairing::on_rx_ack(rx.plain, rx.len);
             break;
+        case wt::MSG_PAIR_SYNC:
+            pairing::on_rx_sync(id, rx.plain, rx.len);
+            break;
         case wt::MSG_CONFIG:
             handle_config(rx);
             break;
         default:
             break;
     }
+}
+
+// Peer presence: announce when a node comes online / drops offline.
+// Offline after kOfflineAfterMs of silence (beacons every 5 s, so ~3 missed); back online as soon
+// as a fresh packet (< kOnlineWithinMs) is heard. Paired-but-never-heard peers stay silent.
+static void update_presence(uint32_t now) {
+    constexpr uint32_t kOfflineAfterMs = 15000;
+    constexpr uint32_t kOnlineWithinMs = 6000;
+    struct Pres { uint32_t id; bool online; };
+    static Pres s_pres[wt::kMaxPeers];
+    static bool s_init = false;
+    if (!s_init) { memset(s_pres, 0, sizeof s_pres); s_init = true; }
+
+    enum { EV_NONE, EV_ON, EV_OFF } ev = EV_NONE;
+    char name[12] = "";
+    uint32_t ev_id = 0;
+
+    radio::peers_lock();
+    for (const wt::Peer* p = radio::peers().begin(); p != radio::peers().end(); ++p) {
+        if (!p->used) continue;
+        Pres* slot = nullptr;
+        Pres* free_slot = nullptr;
+        for (auto& s : s_pres) {
+            if (s.id == p->id) { slot = &s; break; }
+            if (s.id == 0 && !free_slot) free_slot = &s;
+        }
+        if (!slot) {
+            slot = free_slot;
+            if (!slot) continue;
+            slot->id = p->id;
+            slot->online = false;
+        }
+        const uint32_t age = wt::age_ms(now, p->last_ms);
+        if (!slot->online && age <= kOnlineWithinMs) {
+            slot->online = true;
+            if (ev == EV_NONE) { ev = EV_ON; ev_id = p->id; memcpy(name, p->name, sizeof name); }
+        } else if (slot->online && age > kOfflineAfterMs) {
+            slot->online = false;
+            if (ev == EV_NONE) { ev = EV_OFF; ev_id = p->id; memcpy(name, p->name, sizeof name); }
+        }
+    }
+    radio::peers_unlock();
+
+    if (ev == EV_NONE) return;
+    name[sizeof name - 1] = 0;
+    char fallback[16];
+    if (!name[0]) {
+        snprintf(fallback, sizeof fallback, "node-%04lx", (unsigned long)(ev_id & 0xFFFF));
+    }
+    printf("[Presence] %s %s\n", name[0] ? name : fallback, ev == EV_ON ? "ONLINE" : "OFFLINE");
+    if (ev == EV_ON) notify_connected(); else notify_disconnected();
 }
 
 void tick(uint32_t now) {
@@ -505,15 +584,53 @@ void tick(uint32_t now) {
         update_adaptive_rate(now);
     }
 
-    static uint32_t talk_since = 0;
-    if (cfg::kMaxTalkMs > 0 && audio::talking()) {
-        if (!talk_since) talk_since = now;
-        if (now - talk_since > cfg::kMaxTalkMs) {
-            ESP_LOGW(TAG, "mic open for %lus, muting", (unsigned long)(cfg::kMaxTalkMs / 1000));
-            toggle_talk();
+    static uint32_t last_presence_check = 0;
+    if (now - last_presence_check >= 1000) {
+        last_presence_check = now;
+        update_presence(now);
+    }
+
+    // Mic-open reminder: a short soft tick every 5 s while the mic is live, so you can tell
+    // it is on without looking (hands-free walking). Skipped while receiving or in a menu.
+    static uint32_t last_mic_reminder = 0;
+    if (audio::talking() && !audio::receiving() && !menu::active()) {
+        if (now - last_mic_reminder >= 5000) {
+            last_mic_reminder = now;
+            audio::tone(660, 18, 120);
         }
     } else {
-        talk_since = 0;
+        last_mic_reminder = now;
+    }
+
+    // Time-out timer: one node sending without a pause (a stuck button, wind or a noisy room
+    // holding the voice gate open) would take a quarter of the air for as long as it lasts.
+    // Two beeps warn the talker kTalkWarnMs before the mic closes; any pause of kTalkPauseMs
+    // starts the count again, so normal speech never reaches it.
+    static uint32_t send_since = 0, send_last = 0;
+    static bool send_warned = false;
+    if (cfg::kMaxTalkMs > 0 && !distress::active()) {  // an SOS keeps its mic open on purpose
+        if (audio::sending()) {
+            if (!send_since) send_since = now;
+            send_last = now;
+            uint32_t sent_ms = now - send_since;
+            if (!send_warned && sent_ms + cfg::kTalkWarnMs > cfg::kMaxTalkMs) {
+                send_warned = true;
+                audio::tone(988, 60, 300);
+                audio::tone(0, 60);
+                audio::tone(988, 60, 300);
+            }
+            if (sent_ms > cfg::kMaxTalkMs) {
+                ESP_LOGW(TAG, "sending for %lus without a pause, closing the mic",
+                         (unsigned long)(cfg::kMaxTalkMs / 1000));
+                send_since = 0;
+                send_warned = false;
+                if (ptt_active()) toggle_ptt();
+                else if (audio::talking()) toggle_talk();
+            }
+        } else if (send_since && now - send_last > cfg::kTalkPauseMs) {
+            send_since = 0;
+            send_warned = false;
+        }
     }
 
     bool active_voice = audio::talking() || audio::sending() || audio::receiving();
@@ -542,12 +659,16 @@ void tick(uint32_t now) {
 
     if (pc == 0) beacon_interval = 8000;
     else if (pairing::all_paired_healthy(now)) beacon_interval = 10000;
-    else if (s_last_peer_rx_ms != 0 && now - s_last_peer_rx_ms < 10000) beacon_interval = 3000;
+    else if (s_last_peer_rx_ms != 0 && wt::age_ms(now, s_last_peer_rx_ms) < 10000) beacon_interval = 3000;
 
+    // While listening, keep beaconing (at most every 5 s, ~0.1% of the air): a listener that went
+    // silent for a long over looked OFFLINE to the talker. While sending, our voice packets
+    // already keep us present, so skip the beacon then.
+    if (audio::receiving() && beacon_interval < 5000) beacon_interval = 5000;
     static uint32_t last_beacon = 0;
     if (now - last_beacon >= beacon_interval) {
         last_beacon = now;
-        if (!active_voice) {
+        if (!audio::sending() || audio::loopback()) {  // loopback: nothing of ours is on air
             wt::PiggybackBeacon pb;
             xSemaphoreTake(s_mtx, portMAX_DELAY);
             build_piggyback_beacon(pb);
@@ -563,7 +684,7 @@ void tick(uint32_t now) {
     if (pairing::count() > 0 && s_last_peer_rx_ms != 0) {
         if (pairing::any_paired_alive(now, 20000)) {
             s_peer_lost_alerted = false;
-        } else if (!s_peer_lost_alerted && (now - s_last_peer_rx_ms > 20000)) {
+        } else if (!s_peer_lost_alerted && (wt::age_ms(now, s_last_peer_rx_ms) > 20000)) {
             s_peer_lost_alerted = true;
             if (!active_voice) {
                 audio::tone(392, 60, 350);

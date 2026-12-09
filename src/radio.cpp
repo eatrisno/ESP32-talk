@@ -41,6 +41,7 @@ struct Raw {
     uint64_t rx_us;
     uint16_t len;
     int8_t   rssi;
+    int8_t   noise_floor;
     uint8_t  mac[6];
     uint8_t  data[wt::kMaxFrame];
 };
@@ -66,6 +67,7 @@ static uint32_t s_espnow_version = 1;
 static std::atomic<PayloadLock> s_payload_lock{PayloadLock::Auto};
 static std::atomic<bool> s_bulk_loss_degraded{false};
 static std::atomic<LogMode> s_log_mode{LogMode::Off};
+static std::atomic<uint8_t> s_sim_loss{0};
 
 QueueHandle_t s_rxq = nullptr;
 QueueHandle_t s_txq_high = nullptr;
@@ -98,6 +100,18 @@ static int8_t s_cur_tx_qdbm = cfg::kTxPowerQdBm;
 
 uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
 
+// Stats are written from the Wi-Fi callbacks and the radio task, read from the console.
+inline void stat_inc(uint32_t Stats::*field) {
+    portENTER_CRITICAL(&s_stats_mux);
+    s_stats.*field += 1;
+    portEXIT_CRITICAL(&s_stats_mux);
+}
+
+// Voice or high-priority control is waiting: don't hold the radio for an app-level retry.
+bool urgent_tx_waiting() {
+    return uxQueueMessagesWaiting(s_txq_high) > 0 || uxQueueMessagesWaiting(s_txq_rt) > 0;
+}
+
 void emit_log(uint64_t ts_us, uint8_t dir, uint8_t msg_type, uint32_t src_id, uint32_t dst_id,
               uint32_t seq_id, uint8_t hops, int8_t rssi, uint8_t status, uint16_t len, uint32_t lat_us) {
     if (s_log_mode.load(std::memory_order_relaxed) == LogMode::Off || !s_logq) return;
@@ -114,11 +128,7 @@ void emit_log(uint64_t ts_us, uint8_t dir, uint8_t msg_type, uint32_t src_id, ui
     ev.rate_mode = static_cast<uint8_t>(s_rate_mode);
     ev.msg_type = msg_type;
     ev.direction = dir;
-    if (xQueueSend(s_logq, &ev, 0) != pdTRUE) {
-        portENTER_CRITICAL(&s_stats_mux);
-        s_stats.log_drop++;
-        portEXIT_CRITICAL(&s_stats_mux);
-    }
+    if (xQueueSend(s_logq, &ev, 0) != pdTRUE) stat_inc(&Stats::log_drop);
 }
 
 // Wi-Fi task context: capture timestamp, copy frame into s_rxq without blocking, and return.
@@ -126,36 +136,29 @@ void on_recv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
     const size_t max_rx = (s_espnow_version >= 2) ? wt::kMaxFrameV2 : wt::kMaxFrameV1;
     if (!data || len < static_cast<int>(wt::kHeaderLen + wt::kTagLen) || len > static_cast<int>(max_rx)) return;
     if (data[0] != wt::kMagic) return;
+    uint8_t sim = s_sim_loss.load(std::memory_order_relaxed);
+    if (sim && esp_random() % 100 < sim) return;  // simulated air loss (bench test)
     uint64_t rx_us = static_cast<uint64_t>(esp_timer_get_time());
     if (s_rx_stage_busy.test_and_set(std::memory_order_acquire)) {
-        portENTER_CRITICAL(&s_stats_mux);
-        s_stats.rx_drop++;
-        portEXIT_CRITICAL(&s_stats_mux);
+        stat_inc(&Stats::rx_drop);
         return;
     }
     s_rx_stage.rx_us = rx_us;
     s_rx_stage.len = static_cast<uint16_t>(len);
     s_rx_stage.rssi = (info && info->rx_ctrl) ? static_cast<int8_t>(info->rx_ctrl->rssi) : 0;
+    s_rx_stage.noise_floor = (info && info->rx_ctrl) ? static_cast<int8_t>(info->rx_ctrl->noise_floor) : 0;
     if (info && info->src_addr) memcpy(s_rx_stage.mac, info->src_addr, 6);
     else memset(s_rx_stage.mac, 0, 6);
     memcpy(s_rx_stage.data, data, static_cast<size_t>(len));
     BaseType_t queued = xQueueSend(s_rxq, &s_rx_stage, 0);
     s_rx_stage_busy.clear(std::memory_order_release);
-    if (queued != pdTRUE) {
-        portENTER_CRITICAL(&s_stats_mux);
-        s_stats.rx_drop++;
-        portEXIT_CRITICAL(&s_stats_mux);
-    }
+    if (queued != pdTRUE) stat_inc(&Stats::rx_drop);
     if (s_task) xTaskNotifyGive(s_task);
 }
 
 void on_sent(const esp_now_send_info_t*, esp_now_send_status_t st) {
     s_last_send_status.store(st == ESP_NOW_SEND_SUCCESS ? 0 : 1, std::memory_order_relaxed);
-    if (st != ESP_NOW_SEND_SUCCESS) {
-        portENTER_CRITICAL(&s_stats_mux);
-        s_stats.tx_fail++;
-        portEXIT_CRITICAL(&s_stats_mux);
-    }
+    if (st != ESP_NOW_SEND_SUCCESS) stat_inc(&Stats::tx_fail);
     if (s_tx_done_sem) xSemaphoreGive(s_tx_done_sem);
 }
 
@@ -245,7 +248,10 @@ bool open(const uint8_t* frame, size_t len, const wt::Header& h, uint8_t* plain,
     return true;
 }
 
-// Paced send with bounded wait on on_sent() and jittered retry backoff on NO_MEM / unicast fail.
+// Paced send: waits (bounded) for on_sent() so the Wi-Fi TX buffers never overflow.
+// Broadcast frames get no ACK and no retry. A unicast frame that failed its ACK has already
+// used the MAC-layer retries, so it gets an app-level retry (after a jittered backoff) only
+// while no voice or high-priority frame is waiting: retries must never delay live audio.
 bool send_espnow(const uint8_t* mac, const uint8_t* frame, size_t len, bool allow_retry, uint8_t log_dir) {
     const bool is_bcast = (!mac || memcmp(mac, kBroadcast, 6) == 0);
     const uint32_t pace_timeout_ms = (len > wt::kMaxFrameV1) ? 60u : 25u;
@@ -256,11 +262,8 @@ bool send_espnow(const uint8_t* mac, const uint8_t* frame, size_t len, bool allo
 
     for (uint8_t attempt = 0; attempt <= max_retries; attempt++) {
         if (attempt > 0) {
-            portENTER_CRITICAL(&s_stats_mux);
-            s_stats.tx_retries++;
-            portEXIT_CRITICAL(&s_stats_mux);
-            uint32_t backoff_ms = wt::compute_retry_backoff_ms(attempt - 1, esp_random());
-            vTaskDelay(pdMS_TO_TICKS(backoff_ms));
+            stat_inc(&Stats::tx_retries);
+            vTaskDelay(pdMS_TO_TICKS(wt::compute_retry_backoff_ms(attempt - 1, esp_random())));
         }
 
         if (s_tx_done_sem) xSemaphoreTake(s_tx_done_sem, 0);
@@ -268,28 +271,18 @@ bool send_espnow(const uint8_t* mac, const uint8_t* frame, size_t len, bool allo
 
         esp_err_t e = esp_now_send(mac, frame, len);
         if (e == ESP_OK) {
-            if (s_tx_done_sem) {
-                xSemaphoreTake(s_tx_done_sem, pdMS_TO_TICKS(pace_timeout_ms));
-            }
+            if (s_tx_done_sem) xSemaphoreTake(s_tx_done_sem, pdMS_TO_TICKS(pace_timeout_ms));
             bool cb_ok = (s_last_send_status.load(std::memory_order_relaxed) == 0);
-            if (cb_ok || is_bcast || !allow_retry) {
+            if (cb_ok || is_bcast || !allow_retry || urgent_tx_waiting()) {
                 delivered = cb_ok;
-                portENTER_CRITICAL(&s_stats_mux);
-                s_stats.tx++;
-                portEXIT_CRITICAL(&s_stats_mux);
+                stat_inc(&Stats::tx);
                 break;
             }
-            // Unicast failed ACK and allow_retry is true: loop for jittered retry.
         } else if (e == ESP_ERR_ESPNOW_NO_MEM) {
-            if (attempt == max_retries) {
-                portENTER_CRITICAL(&s_stats_mux);
-                s_stats.tx_fail++;
-                portEXIT_CRITICAL(&s_stats_mux);
-            }
+            // Wi-Fi TX buffers full: back off and try again (counted as a failure if it never clears).
+            if (attempt == max_retries) stat_inc(&Stats::tx_fail);
         } else {
-            portENTER_CRITICAL(&s_stats_mux);
-            s_stats.tx_fail++;
-            portEXIT_CRITICAL(&s_stats_mux);
+            stat_inc(&Stats::tx_fail);
             break;
         }
     }
@@ -312,7 +305,7 @@ bool transmit(const uint8_t* frame, size_t len, bool force_broadcast = false, ui
         xSemaphoreTake(s_peers_mtx, portMAX_DELAY);
         uint32_t now = now_ms();
         for (const wt::Peer* p = s_peers.begin(); p != s_peers.end(); ++p) {
-            if (p->used && (now - p->last_ms <= kUnicastFreshMs)) {
+            if (p->used && (wt::age_ms(now, p->last_ms) <= kUnicastFreshMs)) {
                 if (mac_valid(p->mac) && n_direct < wt::kMaxPeers) {
                     bool already = false;
                     for (int j = 0; j < n_direct; j++) {
@@ -329,9 +322,10 @@ bool transmit(const uint8_t* frame, size_t len, bool force_broadcast = false, ui
 
     wt::Header h;
     bool has_hdr = wt::read_header(frame, len, h);
-    bool is_audio = has_hdr && (h.type == wt::MSG_AUDIO || h.type == wt::MSG_AUDIO_FEC);
+    bool is_audio = has_hdr && (h.type == wt::MSG_VOICE || h.type == wt::MSG_AUDIO);
     bool is_bcast_type = has_hdr &&
-        (h.type == wt::MSG_BEACON || h.type == wt::MSG_DISTRESS || h.type == wt::MSG_PAIR_BEACON);
+        (h.type == wt::MSG_BEACON || h.type == wt::MSG_DISTRESS ||
+         h.type == wt::MSG_PAIR_BEACON || h.type == wt::MSG_PAIR_ACK || h.type == wt::MSG_PAIR_SYNC);
     // Real-time audio always uses broadcast (zero hardware ACK stalls) so a missed packet
     // never triggers 7-15x 250kbps hardware retries and backs up live voice.
     if (is_bcast_type || is_audio) force_broadcast = true;
@@ -350,6 +344,18 @@ bool transmit(const uint8_t* frame, size_t len, bool force_broadcast = false, ui
         return any_ok;
     }
     return send_espnow(kBroadcast, frame, len, allow_retry, log_dir);
+}
+
+// Voice frames relayed recently: (sender, voice_id, frame_no). Radio task only.
+bool audio_relayed_before(uint32_t sender, uint8_t voice_id, uint16_t frame_no) {
+    struct Key { uint32_t sender; uint16_t frame_no; uint8_t voice_id; bool used; };
+    static Key s_seen[32];
+    static int s_next = 0;
+    for (const Key& k : s_seen)
+        if (k.used && k.sender == sender && k.frame_no == frame_no && k.voice_id == voice_id) return true;
+    s_seen[s_next] = {sender, frame_no, voice_id, true};
+    s_next = (s_next + 1) % 32;
+    return false;
 }
 
 void handle_raw(Raw& r) {
@@ -374,17 +380,18 @@ void handle_raw(Raw& r) {
     bool fresh = s_peers.fresh(h, now_ms());
     xSemaphoreGive(s_peers_mtx);
     if (!fresh) {
-        s_stats.dup++;
+        stat_inc(&Stats::dup);
         return;
     }
     if (!open(r.data, r.len, h, rx.plain, &rx.len)) {
-        s_stats.auth_fail++;
+        stat_inc(&Stats::auth_fail);
         return;
     }
     rx.hdr = h;
     rx.rx_us = r.rx_us;
     rx.hops = static_cast<uint8_t>(wt::kDefaultTtl - h.ttl);
     rx.rssi = r.rssi;
+    rx.noise_floor = r.noise_floor;
     memcpy(rx.mac, r.mac, 6);
     rx.relay_id = (rx.hops > 0) ? (static_cast<uint32_t>(r.mac[2]) << 24 |
                                    static_cast<uint32_t>(r.mac[3]) << 16 |
@@ -392,10 +399,13 @@ void handle_raw(Raw& r) {
                                    static_cast<uint32_t>(r.mac[5])) : 0;
     xSemaphoreTake(s_peers_mtx, portMAX_DELAY);
     bool accepted = s_peers.accept(h, rx.hops, r.rssi, now_ms(), r.mac, rx.relay_id);
+    if (accepted && rx.hops == 0) {
+        if (wt::Peer* p = s_peers.find(h.sender)) p->noise_floor = r.noise_floor;
+    }
     int num_peers = s_peers.count();
     xSemaphoreGive(s_peers_mtx);
     if (!accepted) return;
-    s_stats.rx++;
+    stat_inc(&Stats::rx);
 
     uint64_t proc_done_us = static_cast<uint64_t>(esp_timer_get_time());
     emit_log(r.rx_us, 1, h.type, h.sender, s_self, h.seq, rx.hops, r.rssi, 0,
@@ -412,6 +422,12 @@ void handle_raw(Raw& r) {
             xSemaphoreTake(s_peers_mtx, portMAX_DELAY);
             do_relay = s_peers.should_relay(h.sender, r.rssi, now_ms());
             xSemaphoreGive(s_peers_mtx);
+        }
+        // A voice frame goes out twice (in its own packet, and as the copy in a later one; the
+        // last copies of an over alone): forward each frame number once, so relaying never doubles.
+        if (do_relay && (h.type == wt::MSG_VOICE || h.type == wt::MSG_AUDIO) && rx.len >= 3) {
+            do_relay = !audio_relayed_before(h.sender, rx.plain[0],
+                                             static_cast<uint16_t>(rx.plain[1] | rx.plain[2] << 8));
         }
         if (do_relay) {
             r.data[3] = h.ttl - 1;
@@ -435,7 +451,7 @@ void send_tx_item(uint8_t type, const uint8_t* dest_mac, const uint8_t* plain, u
     bool is_explicit_dest = mac_valid(dest_mac);
     if (is_explicit_dest) {
         register_unicast_peer(dest_mac);
-        send_espnow(dest_mac, frame, n, type != wt::MSG_AUDIO, 0);
+        send_espnow(dest_mac, frame, n, type != wt::MSG_AUDIO && type != wt::MSG_VOICE, 0);
     } else {
         bool force_bcast = (type == wt::MSG_BEACON || type == wt::MSG_DISTRESS);
         transmit(frame, n, force_bcast, 0);
@@ -480,9 +496,9 @@ void task(void*) {
         uint32_t now = now_ms();
         size_t n = 0;
         while ((n = s_relay.pop_due(now, frame)) > 0) {
-            if (transmit(frame, n, true, 2)) s_stats.relayed++;
+            if (transmit(frame, n, true, 2)) stat_inc(&Stats::relayed);
             // Re-check High/RT queues between relays so voice is never delayed by flood bursts
-            if (uxQueueMessagesWaiting(s_txq_high) > 0 || uxQueueMessagesWaiting(s_txq_rt) > 0) break;
+            if (urgent_tx_waiting()) break;
         }
         if (total_tx_waiting() > 0 || uxQueueMessagesWaiting(s_rxq) > 0) {
             xTaskNotifyGive(s_task);
@@ -552,8 +568,8 @@ bool start(uint8_t ch, uint32_t session, RxHandler on_rx) {
     wifi_country_t country = {
         .cc = {cfg::kCountryCode[0], cfg::kCountryCode[1], cfg::kCountryCode[2]},
         .schan = 1,
-        .nchan = 14,
-        .max_tx_power = cfg::kTxPowerQdBm,
+        .nchan = cfg::kMaxChannel,
+        .max_tx_power = 20,  // dBm (the real limit is set below, in quarter dBm)
         .policy = WIFI_COUNTRY_POLICY_MANUAL
     };
     esp_wifi_set_country(&country);
@@ -606,7 +622,7 @@ bool start(uint8_t ch, uint32_t session, RxHandler on_rx) {
 }
 
 bool set_channel(uint8_t ch) {
-    if (ch < 1 || ch > 13) return false;
+    if (ch < 1 || ch > cfg::kMaxChannel) return false;
     if (esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE) != ESP_OK) return false;
     s_channel = ch;
     return true;
@@ -665,6 +681,9 @@ void set_repeater_mode(bool on) {
     }
 }
 
+void set_sim_loss(uint8_t percent) { s_sim_loss.store(percent > 90 ? 90 : percent); }
+uint8_t sim_loss() { return s_sim_loss.load(); }
+
 bool is_repeater_mode() {
     return s_repeater_mode;
 }
@@ -679,8 +698,8 @@ bool send_to(wt::MsgType type, const uint8_t* dest_mac, const uint8_t* plain, si
 
     wt::TxPriority prio = wt::classify_tx_priority(type, len);
 
-    // Bound real-time audio backlog to 3 frames (120 ms) so TX stalls never accumulate lag.
-    if (type == wt::MSG_AUDIO && uxQueueMessagesWaiting(s_txq_rt) >= 3) {
+    // Bound the real-time voice backlog (~3 frames, ~25 ms of air) so TX stalls never pile up lag.
+    if ((type == wt::MSG_VOICE || type == wt::MSG_AUDIO) && uxQueueMessagesWaiting(s_txq_rt) >= 4) {
         return false;
     }
 
@@ -731,6 +750,19 @@ void set_group_whitelist(const uint32_t* ids, int count) {
     peers_lock();
     s_peers.set_whitelist(ids, count);
     peers_unlock();
+}
+
+void set_session_floor(uint32_t id, uint32_t session) {
+    peers_lock();
+    s_peers.set_session_floor(id, session);
+    peers_unlock();
+}
+
+uint32_t heard_session(uint32_t id) {
+    peers_lock();
+    uint32_t s = s_peers.heard_session(id);
+    peers_unlock();
+    return s;
 }
 
 bool has_weak_or_remote_peer() {

@@ -15,6 +15,8 @@ Press ButtonDetector::update(bool down, uint32_t now_ms) {
             hold_sent_ = false;
         } else if (!long_sent_ && !hold_sent_) {
             return Press::Click;
+        } else if (!hold_sent_) {
+            return Press::LongUp;
         }
     }
     if (stable_ && !long_sent_ && now_ms - pressed_ms_ >= kLongMs) {

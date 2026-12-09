@@ -12,6 +12,19 @@ void update_led(uint32_t now);
 uint32_t now_ms();
 uint32_t next_session();
 
+// Why this boot happened, and how often the node has reset by itself (kept in NVS), so a reset
+// in the field is noticed afterwards. Shown by the console command `s`.
+struct BootInfo {
+    uint32_t boots = 0;         // all boots since the flash was erased
+    uint32_t crashes = 0;       // of those: panic, watchdog or brownout
+    uint8_t  reason = 0;        // esp_reset_reason() of this boot
+    uint8_t  last_crash = 0;    // reason of the most recent crash, 0 = none yet
+    bool     crashed = false;   // this boot followed a crash
+    bool     core_dump = false; // a core dump of the last panic is in flash
+};
+const BootInfo& boot_info();
+const char* reset_reason_str(uint8_t reason);
+
 uint8_t nvs_u8(const char* key, uint8_t def);
 void nvs_put_u8(const char* key, uint8_t value);
 void nvs_get_blob(const char* key, void* out, size_t* len);

@@ -98,6 +98,7 @@ bool read_audio(const uint8_t* in, size_t len, AudioPayload& a) {
 }
 
 bool ReplayWindow::fresh(uint32_t session, uint32_t seq) const {
+    if (session < floor_) return false;
     if (!init_ || session > session_) return true;
     if (session < session_) return false;
     if (seq > top_) return true;
@@ -111,7 +112,7 @@ bool ReplayWindow::accept(uint32_t session, uint32_t seq) {
         init_ = true;
         session_ = session;
         top_ = seq;
-        bits_ = 1;
+        bits_ = ~0ULL;  // everything before the first frame heard counts as seen
         return true;
     }
     if (seq > top_) {
@@ -128,36 +129,73 @@ bool ReplayWindow::accept(uint32_t session, uint32_t seq) {
     return true;
 }
 
-size_t write_audio_fec(const AudioFecPayload& f, uint8_t* out, size_t max) {
-    if (kFecHdr + f.parity_len > max) return 0;
+namespace {
+bool coded_len_ok(uint8_t codec, size_t len, const uint8_t* data) {
+    if (codec == CODEC_ADPCM) return len == kAdpcmCodedBytes && data[2] <= 88;
+    if (codec == CODEC_OPUS) return len >= 1 && len <= kMaxCodedBytes;
+    return false;
+}
+}  // namespace
+
+size_t write_voice(const VoiceFrame& f, const VoiceFrame* copy, int n, uint8_t* out, size_t max) {
+    if (!f.data || !coded_len_ok(f.codec, f.len, f.data) || f.codec > 7 || n < 0 || n > 2) return 0;
+    unsigned d = 0;
+    if (n > 0) d = static_cast<uint16_t>(f.frame_no - copy[0].frame_no);
+    if (n > 0 && (d < 1 || d > 7)) return 0;
+    for (int i = 0; i < n; i++) {
+        const VoiceFrame& c = copy[i];
+        if (static_cast<uint16_t>(f.frame_no - c.frame_no) != d * (i + 1) || c.voice_id != f.voice_id ||
+            c.codec != f.codec || c.len != f.len || !c.data)
+            return 0;
+    }
+    size_t total = kVoiceHdr + static_cast<size_t>(f.len) * (1 + n);
+    if (total > max) return 0;
     out[0] = f.voice_id;
-    out[1] = f.frame_a;
-    out[2] = f.frame_a >> 8;
-    out[3] = f.frame_b;
-    out[4] = f.frame_b >> 8;
-    out[5] = static_cast<uint16_t>(f.pred_a);
-    out[6] = static_cast<uint16_t>(f.pred_a) >> 8;
-    out[7] = f.index_a;
-    out[8] = static_cast<uint16_t>(f.pred_b);
-    out[9] = static_cast<uint16_t>(f.pred_b) >> 8;
-    out[10] = f.index_b;
-    memcpy(out + kFecHdr, f.parity, f.parity_len);
-    return kFecHdr + f.parity_len;
+    out[1] = f.frame_no;
+    out[2] = f.frame_no >> 8;
+    out[3] = static_cast<uint8_t>(f.codec | n << 3 | d << 5);
+    memcpy(out + kVoiceHdr, f.data, f.len);
+    for (int i = 0; i < n; i++) memcpy(out + kVoiceHdr + f.len * (1 + i), copy[i].data, f.len);
+    return total;
 }
 
-bool read_audio_fec(const uint8_t* in, size_t len, AudioFecPayload& f) {
-    if (len < kFecHdr + 1) return false;
-    f.voice_id = in[0];
-    f.frame_a = static_cast<uint16_t>(in[1] | (in[2] << 8));
-    f.frame_b = static_cast<uint16_t>(in[3] | (in[4] << 8));
-    f.pred_a = static_cast<int16_t>(in[5] | (in[6] << 8));
-    f.index_a = in[7];
-    f.pred_b = static_cast<int16_t>(in[8] | (in[9] << 8));
-    f.index_b = in[10];
-    if (f.index_a > 88 || f.index_b > 88) return false;
-    f.parity = in + kFecHdr;
-    f.parity_len = len - kFecHdr;
+bool read_voice(const uint8_t* in, size_t len, VoicePacket& p) {
+    if (len < kVoiceHdr + 1) return false;
+    uint8_t codec = in[3] & 0x07, n = (in[3] >> 3) & 0x03, d = in[3] >> 5;
+    if (n > 2 || (n > 0 && d == 0)) return false;
+    size_t body = len - kVoiceHdr;
+    if (body % (1 + n)) return false;
+    size_t flen = body / (1 + n);
+    if (flen > kMaxCodedBytes) return false;
+    p.frame.voice_id = in[0];
+    p.frame.frame_no = static_cast<uint16_t>(in[1] | (in[2] << 8));
+    p.frame.codec = codec;
+    p.frame.len = static_cast<uint8_t>(flen);
+    p.frame.data = in + kVoiceHdr;
+    if (!coded_len_ok(codec, flen, p.frame.data)) return false;
+    p.copies = n;
+    for (int i = 0; i < n; i++) {
+        p.copy[i] = p.frame;
+        p.copy[i].frame_no = static_cast<uint16_t>(p.frame.frame_no - d * (i + 1));
+        p.copy[i].data = in + kVoiceHdr + flen * (1 + i);
+        if (!coded_len_ok(codec, flen, p.copy[i].data)) return false;
+    }
     return true;
+}
+
+VoiceFrame adpcm_frame(const AudioPayload& a, uint8_t out[kAdpcmCodedBytes]) {
+    VoiceFrame f;
+    f.voice_id = a.voice_id;
+    f.frame_no = a.frame_no;
+    f.codec = CODEC_ADPCM;
+    if (!a.data || a.data_len != kAdpcmBytes) return f;  // len 0: rejected downstream
+    out[0] = static_cast<uint16_t>(a.adpcm_pred);
+    out[1] = static_cast<uint16_t>(a.adpcm_pred) >> 8;
+    out[2] = a.adpcm_index;
+    memcpy(out + 3, a.data, kAdpcmBytes);
+    f.len = kAdpcmCodedBytes;
+    f.data = out;
+    return f;
 }
 
 }  // namespace wt
