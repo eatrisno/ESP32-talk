@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "airtime.hpp"
+#include "voice_test.hpp"
 #include "audio.hpp"
 #include "board_io.hpp"
 #include "distress.hpp"
@@ -284,6 +285,8 @@ void help() {
         "  plock [X]  bulk payload lock: auto, 250, 1470\n"
         "  log [X]    packet logger: csv, json, off\n"
         "  airtime    estimated airtime/duty per PHY rate (IMA ADPCM + v2 bulk)\n"
+        "  vtest [S]  stream a test voice signal for S seconds (default 30; 'vtest stop')\n"
+        "  vstat [reset] voice frames received: delivery %%, parity recovery, longest gap\n"
         "  name X     set this node's name\n"
         "  loop       loopback test\n"
         "  selftest   check headset streams and audio path\n"
@@ -481,6 +484,26 @@ void handle_line(char* line) {
             const char* m = radio::log_mode() == radio::LogMode::Csv ? "csv"
                           : (radio::log_mode() == radio::LogMode::Json ? "json" : "off");
             printf("Packet logger mode: %s\nUsage: log csv | log json | log off\n", m);
+        }
+    } else if (!strncmp(line, "vtest", 5) && (line[5] == 0 || line[5] == ' ')) {
+        const char* arg = line[5] ? line + 6 : "";
+        if (!strcmp(arg, "stop")) {
+            voice_test::stop();
+            printf("vtest stopping\n");
+        } else {
+            uint32_t secs = static_cast<uint32_t>(atoi(arg));
+            if (voice_test::start(secs))
+                printf("vtest: streaming test voice for %lu s on %s\n",
+                       (unsigned long)(secs ? secs : 30), radio::rate_mode_str(radio::rate_mode()));
+            else
+                printf("vtest: could not start\n");
+        }
+    } else if (!strncmp(line, "vstat", 5) && (line[5] == 0 || line[5] == ' ')) {
+        if (!strcmp(line, "vstat reset")) {
+            voice_test::reset_stats();
+            printf("vstat cleared\n");
+        } else {
+            voice_test::print_stats();
         }
     } else if (!strcmp(line, "airtime")) {
         constexpr size_t kAdpcmPlain = wt::kAudioHdr + wt::kAdpcmBytes;  // 166 B (40 ms live voice)

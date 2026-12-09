@@ -21,6 +21,7 @@
 #include "range_test.hpp"
 #include "rate_ctrl.hpp"
 #include "voice_gate.hpp"
+#include "voice_link.hpp"
 
 using namespace wt;
 
@@ -1480,9 +1481,9 @@ void test_peer_table_seed_pinned_and_whitelist() {
 
 void test_airtime_model_and_config_payload() {
     // ADPCM frame at LR 250k: (16 hdr + 166 plain + 4 tag + 43 air overhead) B * 32 us + 192 us preamble.
-    TEST_ASSERT_EQUAL_UINT32(7520, airtime_us(kAudioHdr + kAdpcmBytes, 250));
-    TEST_ASSERT_EQUAL_UINT32(3856, airtime_us(kAudioHdr + kAdpcmBytes, 500));
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.188f, airtime_duty(kAudioHdr + kAdpcmBytes, 250));
+    TEST_ASSERT_EQUAL_UINT32(9028, airtime_us(kAudioHdr + kAdpcmBytes, 250));  // measured ~8.8 ms
+    TEST_ASSERT_EQUAL_UINT32(5364, airtime_us(kAudioHdr + kAdpcmBytes, 500));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.226f, airtime_duty(kAudioHdr + kAdpcmBytes, 250));
     // ESP-NOW v2.0 8-frame voicemail batch saves substantial preamble/MAC overhead vs 8 x v1 packets.
     constexpr size_t kVmBatchPlain = sizeof(VoicemailBatchHeader) + kMaxVmBatchFrames * sizeof(VoicemailBatchItem);
     TEST_ASSERT_LESS_THAN_UINT32(8 * airtime_us(sizeof(VoicemailPayload), 500), airtime_us(kVmBatchPlain, 500));
@@ -1790,6 +1791,121 @@ void test_additive_pair_roster_gossip_and_sync_payload() {
 void setUp() {}
 void tearDown() {}
 
+// A direct link that goes quiet at a fast rate must fall back to LR 250k: voice is broadcast
+// (no ACK), so the last RSSI stays "good" while the peer may only be out of reach at 1 Mbps.
+void test_adaptive_rate_falls_back_when_direct_link_goes_quiet() {
+    AdaptiveRateController ctrl;
+    PhyRate rate = PhyRate::LR_250K;
+    uint32_t now = 1000;
+    for (int i = 0; i < 40; i++) {  // strong, fresh: climbs to 1M
+        now += 200;
+        LinkSample s{now, 1, false, -45, 10, 0, 0, 100};
+        rate = ctrl.update(rate, s);
+    }
+    TEST_ASSERT_EQUAL(static_cast<int>(PhyRate::R_1M_L), static_cast<int>(rate));
+
+    // Peer still "active" (heard within 120 s) with a good stale RSSI, but nothing for 3.2 s.
+    LinkSample quiet{now + 200, 1, false, -45, 0, 0, 0, 3200};
+    rate = ctrl.update(rate, quiet);
+    TEST_ASSERT_EQUAL(static_cast<int>(PhyRate::LR_250K), static_cast<int>(rate));
+
+    // Stays on LR 250k while quiet, however good the remembered RSSI, even past the cooldown.
+    now += 200;
+    for (int i = 0; i < 80; i++) {
+        now += 200;
+        LinkSample s{now, 1, false, -45, 0, 0, 0, 5000 + static_cast<uint32_t>(i) * 200};
+        rate = ctrl.update(rate, s);
+        TEST_ASSERT_EQUAL(static_cast<int>(PhyRate::LR_250K), static_cast<int>(rate));
+    }
+}
+
+void test_fec_pairer_pairs_frames_and_parity_recovers_either() {
+    uint8_t da[kAdpcmBytes], db[kAdpcmBytes];
+    for (size_t i = 0; i < kAdpcmBytes; i++) {
+        da[i] = static_cast<uint8_t>(i * 7 + 1);
+        db[i] = static_cast<uint8_t>(255 - i * 3);
+    }
+    AudioPayload a, b;
+    a.voice_id = b.voice_id = 9;
+    a.frame_no = 100; a.adpcm_pred = -1234; a.adpcm_index = 17; a.data = da; a.data_len = kAdpcmBytes;
+    b.frame_no = 101; b.adpcm_pred = 555;   b.adpcm_index = 42; b.data = db; b.data_len = kAdpcmBytes;
+
+    FecPairer p;
+    AudioFecPayload f;
+    TEST_ASSERT_FALSE(p.push(a, f));  // first of the pair: nothing to send yet
+    TEST_ASSERT_TRUE(p.push(b, f));
+    TEST_ASSERT_EQUAL_UINT16(100, f.frame_a);
+    TEST_ASSERT_EQUAL_UINT16(101, f.frame_b);
+    TEST_ASSERT_EQUAL_INT16(-1234, f.pred_a);
+    TEST_ASSERT_EQUAL_UINT8(42, f.index_b);
+    for (size_t i = 0; i < kAdpcmBytes; i++) {
+        TEST_ASSERT_EQUAL_UINT8(da[i], f.parity[i] ^ db[i]);
+        TEST_ASSERT_EQUAL_UINT8(db[i], f.parity[i] ^ da[i]);
+    }
+
+    // Serialized and parsed back, the parity is unchanged.
+    uint8_t pkt[kMaxPlainV1];
+    size_t n = write_audio_fec(f, pkt, sizeof pkt);
+    TEST_ASSERT_EQUAL_size_t(kFecHdr + kAdpcmBytes, n);
+    AudioFecPayload g;
+    TEST_ASSERT_TRUE(read_audio_fec(pkt, n, g));
+    TEST_ASSERT_EQUAL_MEMORY(f.parity, g.parity, kAdpcmBytes);
+
+    // Next pair starts fresh; a talk-spurt change (voice_id) restarts the pairing.
+    TEST_ASSERT_FALSE(p.push(a, f));
+    b.voice_id = 10;
+    TEST_ASSERT_FALSE(p.push(b, f));
+    a.voice_id = 10;
+    a.frame_no = 102;
+    TEST_ASSERT_TRUE(p.push(a, f));
+    TEST_ASSERT_EQUAL_UINT16(101, f.frame_a);
+    TEST_ASSERT_EQUAL_UINT16(102, f.frame_b);
+
+    // A short frame never pairs (receiver only accepts full-size parity).
+    a.data_len = kAdpcmBytes - 1;
+    TEST_ASSERT_FALSE(p.push(a, f));
+}
+
+void test_stream_stats_counts_loss_recovery_and_gaps() {
+    StreamStats st;
+    TEST_ASSERT_EQUAL_FLOAT(100.f, st.pdr_raw());
+
+    // 0..9 sent with parity pairs (0,1) (2,3) ... ; lose 3, and 6 and 7 together.
+    const uint16_t base = 65530;  // crosses the uint16 wrap
+    for (uint16_t k = 0; k < 10; k++) {
+        uint16_t fn = static_cast<uint16_t>(base + k);
+        if (k != 3 && k != 6 && k != 7) st.on_frame(fn);
+        if (k % 2 == 1) st.on_fec(static_cast<uint16_t>(fn - 1), fn);
+    }
+    TEST_ASSERT_EQUAL_UINT32(10, st.expected());
+    TEST_ASSERT_EQUAL_UINT32(7, st.received());
+    TEST_ASSERT_EQUAL_UINT32(1, st.recovered());   // 3 via (2,3); 6+7 both lost: unrecoverable
+    TEST_ASSERT_EQUAL_UINT32(2, st.lost());
+    TEST_ASSERT_EQUAL_UINT16(2, st.max_gap());
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 70.f, st.pdr_raw());
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 80.f, st.pdr_fec());
+
+    // Duplicates are not counted twice; a late frame inside the window still counts.
+    st.on_frame(static_cast<uint16_t>(base + 9));
+    TEST_ASSERT_EQUAL_UINT32(1, st.duplicates());
+    st.on_frame(static_cast<uint16_t>(base + 7));
+    TEST_ASSERT_EQUAL_UINT32(8, st.received());
+    TEST_ASSERT_EQUAL_UINT32(1, st.lost());
+
+    // Lost second frame of a pair: the parity frame alone reveals and recovers it.
+    StreamStats t;
+    t.on_frame(10);
+    t.on_fec(10, 11);
+    TEST_ASSERT_EQUAL_UINT32(2, t.expected());
+    TEST_ASSERT_EQUAL_UINT32(1, t.recovered());
+    TEST_ASSERT_EQUAL_UINT32(0, t.lost());
+
+    // A jump longer than the window still counts every skipped frame as lost.
+    t.on_frame(10 + 2 + 100);
+    TEST_ASSERT_EQUAL_UINT32(103, t.expected());
+    TEST_ASSERT_EQUAL_UINT32(100, t.lost());
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_adpcm_roundtrip_snr);
@@ -1869,5 +1985,8 @@ int main() {
     RUN_TEST(test_voice_gate_rejects_wind_gust_and_opens_on_speech);
     RUN_TEST(test_tx_power_backoff_close_mid_far_and_loss_override);
     RUN_TEST(test_additive_pair_roster_gossip_and_sync_payload);
+    RUN_TEST(test_adaptive_rate_falls_back_when_direct_link_goes_quiet);
+    RUN_TEST(test_fec_pairer_pairs_frames_and_parity_recovers_either);
+    RUN_TEST(test_stream_stats_counts_loss_recovery_and_gaps);
     return UNITY_END();
 }

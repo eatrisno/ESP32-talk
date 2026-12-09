@@ -18,6 +18,7 @@
 #include "radio.hpp"
 #include "usb_headset.hpp"
 #include "voice_gate.hpp"
+#include "voice_link.hpp"
 
 namespace audio {
 namespace {
@@ -51,12 +52,7 @@ void mic_task(void*) {
     static int16_t mono[1024];
     static int16_t v8[512];
     static int16_t frame[wt::kFrameSamples];
-    // FEC encoder state: accumulates pairs of ADPCM frames, emits XOR parity
-    static uint8_t fec_buf[wt::kAdpcmBytes];
-    static int16_t fec_pred = 0;
-    static uint8_t fec_idx = 0;
-    static uint16_t fec_frame = 0;
-    static bool fec_have = false;
+    static wt::FecPairer fec;  // pairs consecutive frames and emits their XOR parity
     size_t fill = 0;
     wt::Resampler rs;
     wt::DcBlocker dc;
@@ -83,7 +79,7 @@ void mic_task(void*) {
                 s_sending = false;
                 voice_id++;
                 enc = wt::AdpcmState();
-                fec_have = false;
+                fec.reset();
             }
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
@@ -167,7 +163,7 @@ void mic_task(void*) {
                     if (was_sending) {
                         was_sending = false;
                         s_sending = false;
-                        fec_have = false;
+                        fec.reset();
                     }
                     continue;
                 }
@@ -194,37 +190,13 @@ void mic_task(void*) {
             size_t len = wt::write_audio(a, pkt, sizeof pkt);
             if (radio::send(wt::MSG_AUDIO, pkt, len)) s_stats.frames_sent++;
 
-            // Adaptive XOR FEC: emit parity frames only when a peer link is weak (<-78 dBm) or relayed.
-            // FEC is always on: while walking, peer RSSI is only refreshed by sparse beacons, so
-            // gating FEC on "weak peer" reacted too late and single lost frames became noise.
-            if (cfg::kUseFEC) {
-                if (fec_have) {
-                    uint8_t fec_parity[wt::kAdpcmBytes];
-                    for (size_t fi = 0; fi < a.data_len && fi < wt::kAdpcmBytes; fi++)
-                        fec_parity[fi] = fec_buf[fi] ^ bytes[fi];
-                    wt::AudioFecPayload fp;
-                    fp.voice_id = voice_id;
-                    fp.frame_a = fec_frame;
-                    fp.frame_b = a.frame_no;
-                    fp.pred_a = fec_pred;
-                    fp.index_a = fec_idx;
-                    fp.pred_b = a.adpcm_pred;
-                    fp.index_b = static_cast<uint8_t>(a.adpcm_index);
-                    fp.parity = fec_parity;
-                    fp.parity_len = a.data_len;
-                    uint8_t fpkt[wt::kMaxPlainV1];
-                    size_t flen = wt::write_audio_fec(fp, fpkt, sizeof fpkt);
-                    if (flen > 0) radio::send(wt::MSG_AUDIO_FEC, fpkt, flen);
-                    fec_have = false;
-                } else {
-                    memcpy(fec_buf, bytes, a.data_len > wt::kAdpcmBytes ? wt::kAdpcmBytes : a.data_len);
-                    fec_pred = a.adpcm_pred;
-                    fec_idx = static_cast<uint8_t>(a.adpcm_index);
-                    fec_frame = a.frame_no;
-                    fec_have = true;
-                }
-            } else {
-                fec_have = false;
+            // Parity for every pair of frames (+50% airtime). Always on: while walking, peer RSSI is
+            // only refreshed by sparse beacons, so gating it on "weak peer" reacted too late.
+            wt::AudioFecPayload fp;
+            if (cfg::kUseFEC && fec.push(a, fp)) {
+                uint8_t fpkt[wt::kMaxPlainV1];
+                size_t flen = wt::write_audio_fec(fp, fpkt, sizeof fpkt);
+                if (flen > 0) radio::send(wt::MSG_AUDIO_FEC, fpkt, flen);
             }
         }
         if (!active && was_sending && tail_frames_left <= 0) {
@@ -233,7 +205,7 @@ void mic_task(void*) {
             tail_frames_left = 0;
             voice_id++;
             enc = wt::AdpcmState();
-            fec_have = false;
+            fec.reset();
         }
         s_stats.agc_gain = agc.gain();
         s_stats.noise_floor = gate.noise_floor();

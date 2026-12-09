@@ -98,6 +98,18 @@ static int8_t s_cur_tx_qdbm = cfg::kTxPowerQdBm;
 
 uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
 
+// Stats are written from the Wi-Fi callbacks and the radio task, read from the console.
+inline void stat_inc(uint32_t Stats::*field) {
+    portENTER_CRITICAL(&s_stats_mux);
+    s_stats.*field += 1;
+    portEXIT_CRITICAL(&s_stats_mux);
+}
+
+// Voice or high-priority control is waiting: don't hold the radio for an app-level retry.
+bool urgent_tx_waiting() {
+    return uxQueueMessagesWaiting(s_txq_high) > 0 || uxQueueMessagesWaiting(s_txq_rt) > 0;
+}
+
 void emit_log(uint64_t ts_us, uint8_t dir, uint8_t msg_type, uint32_t src_id, uint32_t dst_id,
               uint32_t seq_id, uint8_t hops, int8_t rssi, uint8_t status, uint16_t len, uint32_t lat_us) {
     if (s_log_mode.load(std::memory_order_relaxed) == LogMode::Off || !s_logq) return;
@@ -114,11 +126,7 @@ void emit_log(uint64_t ts_us, uint8_t dir, uint8_t msg_type, uint32_t src_id, ui
     ev.rate_mode = static_cast<uint8_t>(s_rate_mode);
     ev.msg_type = msg_type;
     ev.direction = dir;
-    if (xQueueSend(s_logq, &ev, 0) != pdTRUE) {
-        portENTER_CRITICAL(&s_stats_mux);
-        s_stats.log_drop++;
-        portEXIT_CRITICAL(&s_stats_mux);
-    }
+    if (xQueueSend(s_logq, &ev, 0) != pdTRUE) stat_inc(&Stats::log_drop);
 }
 
 // Wi-Fi task context: capture timestamp, copy frame into s_rxq without blocking, and return.
@@ -128,9 +136,7 @@ void on_recv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
     if (data[0] != wt::kMagic) return;
     uint64_t rx_us = static_cast<uint64_t>(esp_timer_get_time());
     if (s_rx_stage_busy.test_and_set(std::memory_order_acquire)) {
-        portENTER_CRITICAL(&s_stats_mux);
-        s_stats.rx_drop++;
-        portEXIT_CRITICAL(&s_stats_mux);
+        stat_inc(&Stats::rx_drop);
         return;
     }
     s_rx_stage.rx_us = rx_us;
@@ -141,21 +147,13 @@ void on_recv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
     memcpy(s_rx_stage.data, data, static_cast<size_t>(len));
     BaseType_t queued = xQueueSend(s_rxq, &s_rx_stage, 0);
     s_rx_stage_busy.clear(std::memory_order_release);
-    if (queued != pdTRUE) {
-        portENTER_CRITICAL(&s_stats_mux);
-        s_stats.rx_drop++;
-        portEXIT_CRITICAL(&s_stats_mux);
-    }
+    if (queued != pdTRUE) stat_inc(&Stats::rx_drop);
     if (s_task) xTaskNotifyGive(s_task);
 }
 
 void on_sent(const esp_now_send_info_t*, esp_now_send_status_t st) {
     s_last_send_status.store(st == ESP_NOW_SEND_SUCCESS ? 0 : 1, std::memory_order_relaxed);
-    if (st != ESP_NOW_SEND_SUCCESS) {
-        portENTER_CRITICAL(&s_stats_mux);
-        s_stats.tx_fail++;
-        portEXIT_CRITICAL(&s_stats_mux);
-    }
+    if (st != ESP_NOW_SEND_SUCCESS) stat_inc(&Stats::tx_fail);
     if (s_tx_done_sem) xSemaphoreGive(s_tx_done_sem);
 }
 
@@ -245,7 +243,10 @@ bool open(const uint8_t* frame, size_t len, const wt::Header& h, uint8_t* plain,
     return true;
 }
 
-// Paced send with bounded wait on on_sent() and jittered retry backoff on NO_MEM / unicast fail.
+// Paced send: waits (bounded) for on_sent() so the Wi-Fi TX buffers never overflow.
+// Broadcast frames get no ACK and no retry. A unicast frame that failed its ACK has already
+// used the MAC-layer retries, so it gets an app-level retry (after a jittered backoff) only
+// while no voice or high-priority frame is waiting: retries must never delay live audio.
 bool send_espnow(const uint8_t* mac, const uint8_t* frame, size_t len, bool allow_retry, uint8_t log_dir) {
     const bool is_bcast = (!mac || memcmp(mac, kBroadcast, 6) == 0);
     const uint32_t pace_timeout_ms = (len > wt::kMaxFrameV1) ? 60u : 25u;
@@ -256,11 +257,8 @@ bool send_espnow(const uint8_t* mac, const uint8_t* frame, size_t len, bool allo
 
     for (uint8_t attempt = 0; attempt <= max_retries; attempt++) {
         if (attempt > 0) {
-            portENTER_CRITICAL(&s_stats_mux);
-            s_stats.tx_retries++;
-            portEXIT_CRITICAL(&s_stats_mux);
-            uint32_t backoff_ms = wt::compute_retry_backoff_ms(attempt - 1, esp_random());
-            vTaskDelay(pdMS_TO_TICKS(backoff_ms));
+            stat_inc(&Stats::tx_retries);
+            vTaskDelay(pdMS_TO_TICKS(wt::compute_retry_backoff_ms(attempt - 1, esp_random())));
         }
 
         if (s_tx_done_sem) xSemaphoreTake(s_tx_done_sem, 0);
@@ -268,28 +266,18 @@ bool send_espnow(const uint8_t* mac, const uint8_t* frame, size_t len, bool allo
 
         esp_err_t e = esp_now_send(mac, frame, len);
         if (e == ESP_OK) {
-            if (s_tx_done_sem) {
-                xSemaphoreTake(s_tx_done_sem, pdMS_TO_TICKS(pace_timeout_ms));
-            }
+            if (s_tx_done_sem) xSemaphoreTake(s_tx_done_sem, pdMS_TO_TICKS(pace_timeout_ms));
             bool cb_ok = (s_last_send_status.load(std::memory_order_relaxed) == 0);
-            if (cb_ok || is_bcast || !allow_retry) {
+            if (cb_ok || is_bcast || !allow_retry || urgent_tx_waiting()) {
                 delivered = cb_ok;
-                portENTER_CRITICAL(&s_stats_mux);
-                s_stats.tx++;
-                portEXIT_CRITICAL(&s_stats_mux);
+                stat_inc(&Stats::tx);
                 break;
             }
-            // Unicast failed ACK and allow_retry is true: loop for jittered retry.
         } else if (e == ESP_ERR_ESPNOW_NO_MEM) {
-            if (attempt == max_retries) {
-                portENTER_CRITICAL(&s_stats_mux);
-                s_stats.tx_fail++;
-                portEXIT_CRITICAL(&s_stats_mux);
-            }
+            // Wi-Fi TX buffers full: back off and try again (counted as a failure if it never clears).
+            if (attempt == max_retries) stat_inc(&Stats::tx_fail);
         } else {
-            portENTER_CRITICAL(&s_stats_mux);
-            s_stats.tx_fail++;
-            portEXIT_CRITICAL(&s_stats_mux);
+            stat_inc(&Stats::tx_fail);
             break;
         }
     }
@@ -375,11 +363,11 @@ void handle_raw(Raw& r) {
     bool fresh = s_peers.fresh(h, now_ms());
     xSemaphoreGive(s_peers_mtx);
     if (!fresh) {
-        s_stats.dup++;
+        stat_inc(&Stats::dup);
         return;
     }
     if (!open(r.data, r.len, h, rx.plain, &rx.len)) {
-        s_stats.auth_fail++;
+        stat_inc(&Stats::auth_fail);
         return;
     }
     rx.hdr = h;
@@ -396,7 +384,7 @@ void handle_raw(Raw& r) {
     int num_peers = s_peers.count();
     xSemaphoreGive(s_peers_mtx);
     if (!accepted) return;
-    s_stats.rx++;
+    stat_inc(&Stats::rx);
 
     uint64_t proc_done_us = static_cast<uint64_t>(esp_timer_get_time());
     emit_log(r.rx_us, 1, h.type, h.sender, s_self, h.seq, rx.hops, r.rssi, 0,
@@ -481,9 +469,9 @@ void task(void*) {
         uint32_t now = now_ms();
         size_t n = 0;
         while ((n = s_relay.pop_due(now, frame)) > 0) {
-            if (transmit(frame, n, true, 2)) s_stats.relayed++;
+            if (transmit(frame, n, true, 2)) stat_inc(&Stats::relayed);
             // Re-check High/RT queues between relays so voice is never delayed by flood bursts
-            if (uxQueueMessagesWaiting(s_txq_high) > 0 || uxQueueMessagesWaiting(s_txq_rt) > 0) break;
+            if (urgent_tx_waiting()) break;
         }
         if (total_tx_waiting() > 0 || uxQueueMessagesWaiting(s_rxq) > 0) {
             xTaskNotifyGive(s_task);

@@ -28,8 +28,9 @@ PhyRate AdaptiveRateController::update(PhyRate current, const LinkSample& s) {
         retry_ema_ += (0.0f - retry_ema_) * 0.05f;
     }
 
-    // Multi-hop or zero direct peers: immediately drop to maximum-sensitivity LR 250k.
-    if (s.active_direct_peers <= 0 || s.has_relayed_peer) {
+    // Multi-hop, zero direct peers, or a direct link gone quiet (its last RSSI is stale and the
+    // peer may only be out of reach at this faster rate): drop to maximum-sensitivity LR 250k.
+    if (s.active_direct_peers <= 0 || s.has_relayed_peer || s.newest_direct_age_ms > kStaleMs) {
         promote_start_ms_ = 0;
         if (current != PhyRate::LR_250K) {
             has_demoted_ = true;

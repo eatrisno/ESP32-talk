@@ -1,5 +1,6 @@
 #include "net_ctrl.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -20,6 +21,7 @@
 #include "menu.hpp"
 #include "range_walk.hpp"
 #include "rate_ctrl.hpp"
+#include "voice_test.hpp"
 #include "voicemail.hpp"
 
 namespace net_ctrl {
@@ -33,7 +35,7 @@ bool s_ptt_active = false;
 uint32_t s_last_ptt_ended_ms = 0;
 bool s_repeater_mode = false;
 bool s_debug_audio = false;
-bool s_adaptive_rate = true;
+bool s_adaptive_rate = cfg::kAdaptiveRateDefault;
 wt::AdaptiveRateController s_rate_ctrl;
 uint32_t s_prev_tx_ok = 0;
 uint32_t s_prev_tx_fail = 0;
@@ -81,6 +83,7 @@ void update_adaptive_rate(uint32_t now) {
     int active_direct_peers = 0;
     bool has_relayed_peer = false;
     int8_t worst_rssi = 0;
+    uint32_t newest_direct_age = UINT32_MAX;
 
     radio::peers_lock();
     for (const wt::Peer* p = radio::peers().begin(); p != radio::peers().end(); ++p) {
@@ -90,6 +93,9 @@ void update_adaptive_rate(uint32_t now) {
             continue;
         }
         active_direct_peers++;
+        if (p->last_direct_ms != 0 && now - p->last_direct_ms < newest_direct_age) {
+            newest_direct_age = now - p->last_direct_ms;
+        }
         int8_t eff = p->rssi;
         if (p->uplink_rssi != 0 && p->uplink_rssi < eff) eff = p->uplink_rssi;
         if (worst_rssi == 0 || eff < worst_rssi) worst_rssi = eff;
@@ -102,6 +108,7 @@ void update_adaptive_rate(uint32_t now) {
     sample.active_direct_peers = active_direct_peers;
     sample.has_relayed_peer = has_relayed_peer;
     sample.worst_rssi_dbm = worst_rssi;
+    sample.newest_direct_age_ms = newest_direct_age;
     sample.tx_ok_delta = rs.tx - s_prev_tx_ok;
     sample.tx_fail_delta = rs.tx_fail - s_prev_tx_fail;
     sample.tx_retry_delta = rs.tx_retries - s_prev_tx_retries;
@@ -276,6 +283,15 @@ void init(uint8_t primary_ch, uint8_t backup_ch) {
     s_backup_ch = backup_ch;
     s_debug_audio = (board_io::nvs_u8("dbg", 0) != 0);
     s_repeater_mode = (board_io::nvs_u8("rep", 0) != 0);
+    // Settings schema 2: boards that ran older firmware stored adap=1 (adaptive PHY on by
+    // default), which overrides the new LR-250k default. Reset the radio settings once.
+    constexpr uint8_t kSettingsSchema = 2;
+    if (board_io::nvs_u8("cfgv", 0) < kSettingsSchema) {
+        board_io::nvs_put_u8("adap", cfg::kAdaptiveRateDefault ? 1 : 0);
+        board_io::nvs_put_u8("rate_m", static_cast<uint8_t>(radio::RATE_LR_250K));
+        board_io::nvs_put_u8("cfgv", kSettingsSchema);
+        ESP_LOGI(TAG, "settings migrated to schema %u: PHY rate reset to LR 250k", kSettingsSchema);
+    }
     s_adaptive_rate = (board_io::nvs_u8("adap", cfg::kAdaptiveRateDefault ? 1 : 0) != 0);
     if (!s_adaptive_rate) {
         uint8_t saved_rate = board_io::nvs_u8("rate_m", static_cast<uint8_t>(radio::RATE_LR_250K));
@@ -458,12 +474,18 @@ void on_rx(const radio::Rx& rx) {
     switch (rx.hdr.type) {
         case wt::MSG_AUDIO: {
             wt::AudioPayload a;
-            if (wt::read_audio(rx.plain, rx.len, a)) audio::on_audio(id, a);
+            if (wt::read_audio(rx.plain, rx.len, a)) {
+                voice_test::on_audio(id, a.frame_no);
+                audio::on_audio(id, a);
+            }
             break;
         }
         case wt::MSG_AUDIO_FEC: {
             wt::AudioFecPayload f;
-            if (wt::read_audio_fec(rx.plain, rx.len, f)) audio::on_fec(id, f);
+            if (wt::read_audio_fec(rx.plain, rx.len, f)) {
+                voice_test::on_fec(id, f.frame_a, f.frame_b);
+                audio::on_fec(id, f);
+            }
             break;
         }
         case wt::MSG_BEACON:
