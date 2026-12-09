@@ -19,8 +19,8 @@ reached through the others (mesh relay, up to 2 hops).
 | Mesh | Each node rebroadcasts new packets once (ttl 3). A node skips its relay if a neighbour already sent it. |
 | Headset | Any USB Audio Class 1.0 headset. It picks the best format the headset offers (48/44.1/32/16 kHz…, mono or stereo, 16/24/32-bit, any container size) and starts exactly that alternate setting. Asynchronous headsets (own DAC clock) are fed at the rate they report, so they do not drift or click. |
 | Headset buttons | Play/Pause and Mute on the headset act the same as the BOOT button. A latching Hook / Phone-mute control toggles the mic on every change. Vol+ and Vol- change volume. |
-| Voice | 8 kHz, IMA-ADPCM (32 kbit/s), 40 ms frames. Mic has a DC filter, automatic gain (adapts only on speech, so hiss between words is not pumped up) and a voice gate that learns the room noise, so silence is not sent. Talkers are summed in float and soft-limited once, so several loud voices compress instead of clipping. |
-| Losses | Each frame carries its own decoder state, so a lost packet costs 40 ms and does not corrupt the frames after it. |
+| Voice | 8 kHz, Opus 12 kbit/s (fixed-point; IMA-ADPCM 32 kbit/s fallback), 40 ms frames. Each packet carries the new frame and a copy of the frame 120 ms older, so a fade up to 120 ms loses nothing and one talker uses ~19% of the air. Mic has a DC filter, automatic gain (adapts only on speech, so hiss between words is not pumped up) and a voice gate that learns the room noise, so silence is not sent. Talkers are summed in float and soft-limited once, so several loud voices compress instead of clipping. |
+| Losses | A frame lost on air usually still arrives as the copy in a later packet. One that never arrives is concealed (Opus's own concealment, or pitch repetition for ADPCM). |
 | Security | AES-128-CCM on every frame (encryption and authentication). Replay protection per sender, kept for 10 minutes after the sender goes quiet. |
 
 ## Hardware
@@ -89,7 +89,7 @@ loop      hear yourself through the codec (headset check, no second node needed)
 selftest  check the headset streams and the audio path, prints PASS/FAIL
 range N   N unicast probes, RSSI both ways   sig       peer signal strength
 vtest S   stream test voice for S seconds    vstat     voice frames received, delivery %
-simloss N bench: drop N% of received packets
+simloss N bench: drop N% of received packets  codecbench  time the codec on this chip
 walk      audible signal-zone tone each 1 s  rate X    PHY: 250k (default), 500k, 1m, auto
 log csv   per-packet log (airtime, RSSI)     repeater  forward everything (range extender)
 reboot    restart                    anything else prints this list (h)
@@ -100,8 +100,10 @@ Range design, measured airtime and the field test procedure: [RANGE.md](RANGE.md
 ## Testing
 
 ```bash
-pio test -e native     # 96 host tests (core + driver + voice-quality bench), no hardware
-pio test -e native -f test_quality -v   # prints the voice-quality table (RANGE.md section 4)
+pio test -e native     # 100 host tests (core + driver + voice-quality bench), no hardware
+pio test -e native -f test_quality -v   # prints the redundancy table (RANGE.md section 4)
+# codec comparison on real speech, ADPCM vs Opus (RANGE.md section 4b); needs one firmware build first
+cmake -S tools/codec_compare -B /tmp/cc && cmake --build /tmp/cc -j && /tmp/cc/codec_compare assets/audio
 ```
 
 The host tests run the same code as the firmware. A 1 kHz tone goes from the mic rate through 8 kHz, ADPCM,
@@ -136,21 +138,24 @@ bug report.
 ```
 lib/wt_core/src/   hardware-free core, built for both the ESP32 and the host tests
   dsp           resampler, filters, AGC, limiter, feedback tones
-  adpcm         IMA-ADPCM codec
+  adpcm         IMA-ADPCM codec (fallback, voicemail)
   format        pick a USB stream format, PCM <-> mono
-  jitter        per-talker jitter buffer, loss concealment, drift control
+  jitter        per-talker jitter buffer of coded frames, drift control
+  voice_decoder coded frame -> PCM for one stream (Opus via the firmware, ADPCM, concealment)
   protocol      wire format, replay window
   mesh          peer table, relay queue
   hid_buttons   HID report descriptor parser
   button        debounce, click, long press
   voice_gate    voice detection, pipeline self-test
-  voice_link    voice sender (frame + resend 3 frames later), parity, delivery statistics
+  voice_link    voice sender (frame + copy of the frame 3 back, one packet), delivery statistics
   plc           pitch-synchronous packet-loss concealment
   rate_ctrl     PHY rate controller (off by default), airtime model (airtime.hpp)
 components/usb_host_uac/  Espressif UAC host driver 1.5.0 + local patches (PATCHES.md)
 src/               ESP-IDF firmware
   usb_headset   USB host: UAC mic + speaker, HID buttons
-  audio         mic task, speaker task, mixer
+  audio         mic task, speaker task, mixer (decodes outside the radio's lock)
+  voice_codec   Opus encoder/decoder, ADPCM fallback, overload guard
+  codec_bench   codecbench command (Opus timing on the chip)
   radio         ESP-NOW, AES-CCM, priority TX queues, relay
   net_ctrl      packet router, beacons, group config, rate control
   voice_test    vtest / vstat field test
@@ -158,6 +163,7 @@ src/               ESP-IDF firmware
 test/test_core/    host tests for the core
 test/test_uac/     host tests for the driver patches (rate feedback, alt selection)
 test/test_quality/ voice-quality bench: loss channels x redundancy x concealment
+tools/codec_compare/ ADPCM vs Opus on real speech (host build of the firmware's libopus)
 ```
 
 ## Protocol (v3)
@@ -167,6 +173,10 @@ test/test_quality/ voice-quality bench: loss channels x redundancy x concealment
 higher ttl cannot travel further than 2 relays. The nonce is `sender|session|seq`. `session` is a boot counter
 in NVS that starts at a random value in [2^30, 2^31) after a flash erase, and the radio stays off if the new
 value cannot be stored, so a nonce is not reused. Not compatible with firmware 2.x.
+
+Live voice is `MSG_VOICE` (type 20): `voice_id frame_no info frame [copy]`, where `info` holds the codec
+and the copy's age in frames (see `protocol.hpp`). Nodes on the previous v3 firmware ignore it (they
+send `MSG_AUDIO`, which this firmware still plays), so update every node.
 
 ## Limits
 
@@ -183,5 +193,6 @@ value cannot be stored, so a nonce is not reused. Not compatible with firmware 2
 * UAC 2.0-only headsets are not supported (the ESP-IDF UAC host driver is UAC 1.0). Most USB-C headsets
   are UAC 1.0.
 * Range: Espressif LR 250 kbit/s at 20 dBm, fixed by default. Each voice frame is sent twice (120 ms
-  apart): one talker uses ~44% of the air (measured), two at once ~88%. Playout delay is 160 ms. Field range is not measured yet: see RANGE.md. Check the transmit power
+  apart, the copy inside the next packet): one talker uses ~19% of the air (measured). Playout delay
+  is 160 ms. Field range is not measured yet: see RANGE.md. Check the transmit power
   and channel rules where you use it (`cfg::kTxPowerQdBm`, `cfg::kCountryCode`).

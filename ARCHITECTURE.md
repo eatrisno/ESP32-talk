@@ -6,23 +6,26 @@ ESP32-S3 mesh walkie-talkie using ESP-IDF + FreeRTOS, USB Audio Class (UAC) + HI
 
 ### Pure Portable Core (`lib/wt_core/src/`)
 Host-testable C++17 (no ESP-IDF or FreeRTOS dependencies):
-- `adpcm.hpp/.cpp` — IMA ADPCM 32 kbps codec (160 B / 40 ms frame)
+- `adpcm.hpp/.cpp` — IMA ADPCM 32 kbps codec (160 B / 40 ms frame): fallback and voicemail
 - `dsp.hpp/.cpp` — `Resampler` (with precomputed `inv_out_`), `Biquad`, `LowPass8`, `DcBlocker`, `Agc`, `soft_limit`, `ToneQueue`
-- `jitter.hpp/.cpp` — Per-talker `JitterBuffer` (160–240 ms adaptive depth so resend copies arrive in time, deferred decode, PLC)
+- `jitter.hpp/.cpp` — Per-talker `JitterBuffer` of coded frames, any codec (160–240 ms adaptive depth so copies arrive in time); `next()` hands out the due frame or "missing"
+- `voice_decoder.hpp/.cpp` — `FrameDecoder`: coded frame -> PCM for one stream (Opus through `OpusBackend`, ADPCM, concealment); never fails
 - `voice_gate.hpp/.cpp` — Adaptive noise-floor `VoiceGate` + `pipeline_selftest`
 - `protocol.hpp/.cpp` — Wire packet headers, CCM nonce/AAD, `ReplayWindow`, payload serializers
 - `mesh.hpp/.cpp` — `PeerTable` (LRU + pinned paired peers) & `RelayQueue`
 - `format.hpp/.cpp` — USB audio format selection & PCM-to-mono/mono-to-PCM converters
 - `button.hpp/.cpp`, `hid_buttons.hpp/.cpp` — Debounced GPIO button & USB HID report parser
 - `range_test.hpp` — Range test statistics & link margin helpers
-- `voice_link.hpp/.cpp` — `VoiceSender` (frame + resend 3 frames later, or XOR parity), `FecPairer`, `StreamStats` (voice delivery accounting)
-- `plc.hpp/.cpp` — `Plc`: pitch-synchronous loss concealment (used by `JitterBuffer`)
+- `voice_link.hpp/.cpp` — `VoiceSender` (one `MSG_VOICE` packet per frame: frame + copy of the frame 3 back) & `StreamStats` (voice delivery accounting)
+- `plc.hpp/.cpp` — `Plc`: pitch-synchronous loss concealment (ADPCM streams)
 - `rate_ctrl.hpp/.cpp`, `airtime.hpp` — PHY rate controller (off by default, stale-link fallback) & measured airtime model
 
 ### Firmware Application (`src/`)
 - `main.cpp` (~95 lines) — Composition root: `app_main()` initialization + 10 ms `tick(now)` loop
 - `config.hpp` — Hardware pins, radio defaults (Ch 13, 20 dBm, LR 250k), network key
-- `audio.hpp/.cpp` — `mic_task` & `spk_task` (Core 1), IMA ADPCM encode/decode, XOR parity, mixer
+- `audio.hpp/.cpp` — `mic_task` & `spk_task` (Core 1), mixer; frames are taken from the jitter buffers under `s_mtx` and decoded outside it
+- `voice_codec.hpp/.cpp` — Opus 12k encoder/decoder (allocated once at boot, PSRAM), ADPCM fallback, overload guard
+- `codec_bench.hpp/.cpp` — `codecbench` console command
 - `radio.hpp/.cpp` — ESP-NOW transport, AES-128-CCM seal/open, broadcast audio, selective flood relay
 - `usb_headset.hpp/.cpp` — USB Host UAC audio streams + HID headset buttons
 - `net_ctrl.hpp/.cpp` — PTT/VOX state, adaptive PHY rate, adaptive beacons, `on_rx()` packet router
@@ -41,8 +44,8 @@ Host-testable C++17 (no ESP-IDF or FreeRTOS dependencies):
 
 | Task | Core | Priority | Stack (B) | Role |
 | :--- | :--- | :--- | :--- | :--- |
-| `mic` | 1 | 8 | 8192 | USB mic read, resample, HPF/DC/AGC, ADPCM encode, parity |
-| `spk` | 1 | 9 | 8192 | Jitter buffer pop/decode, mix, tones/prompts, resample, USB spk write |
+| `mic` | 1 | 8 | 10240 | USB mic read, resample, HPF/DC/AGC, Opus encode (~11 ms per 40 ms frame) |
+| `spk` | 1 | 9 | 8192 | Jitter buffer next, Opus decode (~1.7 ms per talker), mix, tones/prompts, resample, USB spk write |
 | `radio` | 0 | 7 | 12288 | ESP-NOW RX decrypt/dispatch, TX encrypt/broadcast, flood relay |
 | `usb_lib` | 0 | 10 | 4096 | `usb_host_lib_handle_events` |
 | `uac_host` | 0 | 9 | 4096 | UAC isochronous USB transfers |
@@ -50,6 +53,10 @@ Host-testable C++17 (no ESP-IDF or FreeRTOS dependencies):
 | `hid_host` | 0 | 5 | 4096 | USB HID interrupt reports |
 | `console` | 0 | 3 | 8192 | UART CLI input & status printing |
 | `vm_send` / `vm_play` | any | 4 | 4096 | Transient voicemail TX / inbox playback workers |
+| `vtest` | 1 | 8 | 8192 | Transient: `vtest` generator (own Opus encoder) |
+
+Opus scratch memory is per task and in PSRAM (`CONFIG_OPUS_PSEUDOSTACK_PSRAM_ONLY`); task stacks only
+need ~4 KB for it. Stack high-water marks are in `s`.
 
 ## Mutex Lock Ordering (Never Reverse)
 1. `audio.cpp`: `s_mtx` is a leaf lock (tones, prompts, talkers, loopback).

@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.16)
+project(codec_compare C CXX)
+set(CMAKE_CXX_STANDARD 17)
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+set(REPO ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+# Host (fixed-point) build of the same libopus the firmware uses.
+set(OPUS_ALLOCATION_MODE "USE_ALLOCA" CACHE STRING "" FORCE)
+add_subdirectory(${REPO}/managed_components/esphome__micro-opus ${CMAKE_BINARY_DIR}/micro-opus)
+add_executable(codec_compare codec_compare.cpp ${REPO}/lib/wt_core/src/adpcm.cpp ${REPO}/lib/wt_core/src/plc.cpp)
+target_include_directories(codec_compare PRIVATE ${REPO}/lib/wt_core/src)
+target_link_libraries(codec_compare PRIVATE micro_opus)
