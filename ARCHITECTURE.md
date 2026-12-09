@@ -8,7 +8,7 @@ ESP32-S3 mesh walkie-talkie using ESP-IDF + FreeRTOS, USB Audio Class (UAC) + HI
 Host-testable C++17 (no ESP-IDF or FreeRTOS dependencies):
 - `adpcm.hpp/.cpp` — IMA ADPCM 32 kbps codec (160 B / 40 ms frame): fallback and voicemail
 - `dsp.hpp/.cpp` — `Resampler` (with precomputed `inv_out_`), `Biquad`, `LowPass8`, `DcBlocker`, `Agc`, `soft_limit`, `ToneQueue`
-- `jitter.hpp/.cpp` — Per-talker `JitterBuffer` of coded frames, any codec (160–240 ms adaptive depth so copies arrive in time); `next()` hands out the due frame or "missing"
+- `jitter.hpp/.cpp` — Per-talker `JitterBuffer` of coded frames, any codec (adaptive delay: 80 ms clean, up to 200 ms after a loss, holding for a frame's copy instead of skipping it); `next()` hands out the due frame or "missing"
 - `voice_decoder.hpp/.cpp` — `FrameDecoder`: coded frame -> PCM for one stream (Opus through `OpusBackend`, ADPCM, concealment); never fails
 - `voice_gate.hpp/.cpp` — Adaptive noise-floor `VoiceGate` + `pipeline_selftest`
 - `protocol.hpp/.cpp` — Wire packet headers, CCM nonce/AAD, `ReplayWindow`, payload serializers
@@ -16,7 +16,7 @@ Host-testable C++17 (no ESP-IDF or FreeRTOS dependencies):
 - `format.hpp/.cpp` — USB audio format selection & PCM-to-mono/mono-to-PCM converters
 - `button.hpp/.cpp`, `hid_buttons.hpp/.cpp` — Debounced GPIO button & USB HID report parser
 - `range_test.hpp` — Range test statistics & link margin helpers
-- `voice_link.hpp/.cpp` — `VoiceSender` (one `MSG_VOICE` packet per frame: frame + copy of the frame 3 back) & `StreamStats` (voice delivery accounting)
+- `voice_link.hpp/.cpp` — `VoiceSender` (one `MSG_VOICE` packet per frame: frame + copies of the frames 2 and 4 back) & `StreamStats` (voice delivery accounting)
 - `plc.hpp/.cpp` — `Plc`: pitch-synchronous loss concealment (ADPCM streams)
 - `rate_ctrl.hpp/.cpp`, `airtime.hpp` — PHY rate controller (off by default, stale-link fallback) & measured airtime model
 

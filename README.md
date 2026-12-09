@@ -19,7 +19,7 @@ reached through the others (mesh relay, up to 2 hops).
 | Mesh | Each node rebroadcasts new packets once (ttl 3). A node skips its relay if a neighbour already sent it. |
 | Headset | Any USB Audio Class 1.0 headset. It picks the best format the headset offers (48/44.1/32/16 kHz…, mono or stereo, 16/24/32-bit, any container size) and starts exactly that alternate setting. Asynchronous headsets (own DAC clock) are fed at the rate they report, so they do not drift or click. |
 | Headset buttons | Play/Pause and Mute on the headset act the same as the BOOT button. A latching Hook / Phone-mute control toggles the mic on every change. Vol+ and Vol- change volume. |
-| Voice | 8 kHz, Opus 12 kbit/s (fixed-point; IMA-ADPCM 32 kbit/s fallback), 40 ms frames. Each packet carries the new frame and a copy of the frame 120 ms older, so a fade up to 120 ms loses nothing and one talker uses ~19% of the air. Mic has a DC filter, automatic gain (adapts only on speech, so hiss between words is not pumped up) and a voice gate that learns the room noise, so silence is not sent. Talkers are summed in float and soft-limited once, so several loud voices compress instead of clipping. |
+| Voice | 8 kHz, Opus 12 kbit/s (fixed-point; IMA-ADPCM 32 kbit/s fallback), 40 ms frames. Each packet carries the new frame and copies of the frames 80 and 160 ms older, so every frame goes out three times in one packet per 40 ms; one talker uses ~24% of the air. Playout delay adapts: 80 ms on a clean link, up to 200 ms after a loss. Mic has a DC filter, automatic gain (adapts only on speech, so hiss between words is not pumped up) and a voice gate that learns the room noise, so silence is not sent. Talkers are summed in float and soft-limited once, so several loud voices compress instead of clipping. |
 | Losses | A frame lost on air usually still arrives as the copy in a later packet. One that never arrives is concealed (Opus's own concealment, or pitch repetition for ADPCM). |
 | Security | AES-128-CCM on every frame (encryption and authentication). Replay protection per sender, kept for 10 minutes after the sender goes quiet. |
 
@@ -147,7 +147,7 @@ lib/wt_core/src/   hardware-free core, built for both the ESP32 and the host tes
   hid_buttons   HID report descriptor parser
   button        debounce, click, long press
   voice_gate    voice detection, pipeline self-test
-  voice_link    voice sender (frame + copy of the frame 3 back, one packet), delivery statistics
+  voice_link    voice sender (frame + copies 2 and 4 back, one packet), delivery statistics
   plc           pitch-synchronous packet-loss concealment
   rate_ctrl     PHY rate controller (off by default), airtime model (airtime.hpp)
 components/usb_host_uac/  Espressif UAC host driver 1.5.0 + local patches (PATCHES.md)
@@ -174,8 +174,8 @@ higher ttl cannot travel further than 2 relays. The nonce is `sender|session|seq
 in NVS that starts at a random value in [2^30, 2^31) after a flash erase, and the radio stays off if the new
 value cannot be stored, so a nonce is not reused. Not compatible with firmware 2.x.
 
-Live voice is `MSG_VOICE` (type 20): `voice_id frame_no info frame [copy]`, where `info` holds the codec
-and the copy's age in frames (see `protocol.hpp`). Nodes on the previous v3 firmware ignore it (they
+Live voice is `MSG_VOICE` (type 20): `voice_id frame_no info frame [copy] [copy]`, where `info` holds
+the codec, the number of copies and their spacing in frames (see `protocol.hpp`). Nodes on the previous v3 firmware ignore it (they
 send `MSG_AUDIO`, which this firmware still plays), so update every node.
 
 ## Limits
@@ -192,7 +192,7 @@ send `MSG_AUDIO`, which this firmware still plays), so update every node.
 * No OTA update yet (the partition table keeps a second slot for it). Flash over USB.
 * UAC 2.0-only headsets are not supported (the ESP-IDF UAC host driver is UAC 1.0). Most USB-C headsets
   are UAC 1.0.
-* Range: Espressif LR 250 kbit/s at 20 dBm, fixed by default. Each voice frame is sent twice (120 ms
-  apart, the copy inside the next packet): one talker uses ~19% of the air (measured). Playout delay
-  is 160 ms. Field range is not measured yet: see RANGE.md. Check the transmit power
+* Range: Espressif LR 250 kbit/s at 20 dBm, fixed by default. Each voice frame is sent three times
+  (inside the packets 80 and 160 ms later): one talker uses ~24% of the air (measured). Playout delay
+  80–200 ms (adaptive). Field range is not measured yet: see RANGE.md. Check the transmit power
   and channel rules where you use it (`cfg::kTxPowerQdBm`, `cfg::kCountryCode`).

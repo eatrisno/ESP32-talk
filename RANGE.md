@@ -13,8 +13,9 @@ controls only two of those terms; the rest is hardware and how you carry the nod
 | :--- | :--- | :--- |
 | PHY rate | **LR 250k, fixed** (`cfg::kAdaptiveRateDefault = false`) | ~-108 dBm sensitivity vs ~-98 dBm at 1 Mbps 11b: ~10 dB, roughly 3x the free-space distance |
 | TX power | **20 dBm always** (`cfg::kTxPowerBackoff = false`) | Backoff reacted too slowly when walking away |
-| Voice codec | **Opus 12 kbit/s, fixed-point** (`cfg::kVoiceOpus`; ADPCM 32k fallback) | 60 B per 40 ms instead of 160 B: frame + copy fit **one** packet, 19% air per talker instead of 44% (section 4b) |
-| Voice redundancy | **Every frame sent again 3 frames (120 ms) later, inside the next packet** | At the edge ~7% of frames missing instead of ~17% with XOR parity (section 4) |
+| Voice codec | **Opus 12 kbit/s, fixed-point** (`cfg::kVoiceOpus`; ADPCM 32k fallback) | 60 B per 40 ms instead of 160 B: frame + 2 copies fit **one** packet, 24% air per talker (section 4b) |
+| Voice redundancy | **Every frame rides again inside the packets 80 and 160 ms later** (`kCopyDelayFrames`, `kCopies`) | At the edge ~4% of frames never recovered, vs ~8% with one copy and ~17% with XOR parity (section 4) |
+| Playout delay | **Adaptive: 80 ms on a clean link, up to 200 ms after a loss** (`JitterBuffer`) | On a loss playback waits for the copy instead of skipping, so even the first lost frame is recovered |
 | Loss concealment | Opus's own concealment; pitch-synchronous repetition (`wt::Plc`) for ADPCM | Gaps keep the voice going instead of clicking to silence |
 | Antenna | PCB antenna on WROOM-1 | **Biggest remaining lever**: a WROOM-1U + external 5 dBi dipole on both ends is +6–10 dB (≈2–3x distance) |
 | Height / body | — | Hold the node high and away from the body (hand/body loss 10–15 dB). At 500 m the first Fresnel zone is ~4 m in radius: raising both ends helps more than any firmware change |
@@ -30,8 +31,8 @@ desk, and a peer that went quiet kept its last (good) RSSI for 120 s, so a node 
 
 ### Why voice is broadcast, not unicast
 A unicast frame at LR that misses its ACK is retried by the MAC; each attempt costs ~8 ms of air, so a
-weak link would stall the 40 ms voice cadence. Broadcast + an in-packet copy costs a fixed, predictable
-60 B per packet instead.
+weak link would stall the 40 ms voice cadence. Broadcast + in-packet copies cost a fixed, predictable
+120 B per packet instead.
 Control frames (ping/pong, range probes) are unicast; their app-level retries now run only while no voice
 or high-priority frame is queued (`radio.cpp: send_espnow`).
 
@@ -42,13 +43,14 @@ or high-priority frame is queued (`radio.cpp: send_espnow`).
 | Frame | OTA bytes | Median | p95 |
 | :--- | ---: | ---: | ---: |
 | Beacon | 44 | 4.42 ms | 4.46 ms |
-| **Voice now** (`MSG_VOICE`: Opus frame + copy, 124 B plain) | 144 | **7.46 ms** | – |
+| **Voice now** (`MSG_VOICE`: Opus frame + 2 copies, 184 B plain) | 204 | **9.36 ms** | – |
+| Opus frame + 1 copy (intermediate step) | 144 | 7.46 ms | – |
 | Voice before (`MSG_AUDIO`, 40 ms ADPCM, sent twice) | 186 | 8.77 ms | 9.16 ms |
 
 ≈32 µs per byte plus ≈3 ms per packet, so the fixed per-packet cost dominates: **fewer packets** is the
 efficient way to carry redundancy. `airtime.hpp` is calibrated to these numbers (`airtime` command).
-One talker now uses **18.9% of the air** (measured, 500 frames in 503 packets) instead of 44%: room for
-four talkers at once, or a relay hop (2x) with two talkers.
+One talker now uses **23.7% of the air** (measured, 500 frames in 504 packets) instead of 44%, while
+carrying every frame three times: room for three to four talkers at once, or a relay hop (2x) with two.
 
 ## 3. Bench results (20 cm apart, this branch)
 
@@ -58,9 +60,9 @@ four talkers at once, or a relay hop (2x) with two talkers.
 | Ping | 12 ms RTT |
 | `vtest 20` one way | 500/500 voice frames, 250 parity, 0 TX rejects |
 | `vtest 15` both ways at once + `range 10` | 375/375 each way, 10/10 probes, 0 tx-fail / rx-drop |
-| Opus voice on air, `vtest 20` | 503 packets for 500 frames, **18.9% duty**, 500/500 delivered, encode ≤ 12.7 ms |
-| `simloss 20` / `simloss 30` at the receiver | **96.0% / 91.8%** delivered (ADPCM with 2 packets per frame: 95.7% / 90.0%) |
-| Both nodes streaming 2 min at once + `range 20` | 3000/3000 each way, 20/20 probes, no reset |
+| Opus voice on air, `vtest 20` | 504 packets for 500 frames, **23.7% duty**, 500/500 delivered, delay 80 ms |
+| `simloss 20` / `simloss 30` at the receiver | **99.4% / 97.0%** delivered (one copy: 96.0% / 91.8%; ADPCM 2 packets: 95.7% / 90.0%) |
+| Both nodes streaming 2 min at once, one dropping 10% + `range 20` | 99.9% / 100%, no reset, no false peer-lost alerts |
 | Talk (mic → Opus) + hear yourself (loopback) + receive the other node, 70 s | 1750/1750, worst encode 27.7 ms of 40, no fallback |
 | Overload (two Opus encoders on one core, not a real use case) | encodes hit 32–59 ms; both fell back to ADPCM, 100% delivered, no reset |
 | Host tests | 100/100 (incl. quality bench) |
@@ -80,19 +82,24 @@ and log-spectral distance LSD, which follows what is heard). Fades are identical
 | none | 1.0x | 0 | 20.0% / 2.30 | 10.1% / 1.49 | 23.3% / 3.42 |
 | XOR parity pairs (before) | 1.5x | 40 ms | 6.9% / 0.83 | 7.4% / 1.12 | 17.0% / 2.53 |
 | parity spread D=4 | 1.5x | 160 ms | 7.1% / 0.85 | 5.3% / 0.70 | 13.9% / 2.00 |
-| **resend +3 frames (now)** | 2.0x | 120 ms | 3.9% / 0.45 | 2.3% / 0.31 | **6.8% / 0.93** |
-| resend +4 frames | 2.0x | 160 ms | 3.7% / 0.36 | 1.9% / 0.21 | 6.7% / 0.86 |
+| resend +3 frames, own packet | 2.0x | 120 ms | 3.9% / 0.45 | 2.3% / 0.31 | 6.8% / 0.93 |
+| in-packet copy +3 | 1 pkt | 120 ms | 4.2% / 0.49 | 2.8% / 0.37 | 7.8% / 1.05 |
+| in-packet +3 and +6 | 1 pkt | 240 ms | 1.2% / 0.14 | 0.9% / 0.10 | 3.3% / 0.41 |
+| **in-packet +2 and +4 (now)** | 1 pkt | 160 ms | **0.9% / 0.12** | **1.6% / 0.23** | **4.3% / 0.57** |
 
 * Parity pairs fail exactly where range ends: a fade takes out both frames of a pair. Re-sending each
-  frame 120 ms later spreads it across fades. +3 is as good as +4 at the edge with 40 ms less delay.
+  frame later spreads it across fades. Two in-packet copies (+2, +4) halve what one copy leaves at the
+  edge and cut random 20% loss from 4.2% to 0.9%; +3/+6 is slightly better on long fades but needs
+  240 ms of delay.
 * Pitch concealment vs the old "repeat last 40 ms once, then silence": never worse, LSD −0.35 dB on
   average without redundancy (−0.7 dB at 30% loss).
-* Cost: the receiver buffers 4 frames (160 ms) instead of 2 so a copy arrives before its turn; with
-  ~60 ms of framing and USB, mouth-to-ear is ~220 ms, normal for digital push-to-talk radios.
+* Delay is adaptive: 80 ms while the link is clean; the first missing frame makes playback hold until
+  its copy arrives (one concealed frame, nothing skipped), and the delay stays up to 200 ms until
+  10 s without loss. With ~60 ms of framing and USB, mouth-to-ear is ~140 ms clean, ~260 ms at the edge.
 * Relays forward each voice frame once (whichever copy arrives first), so relaying does not double.
 
-On the boards, `simloss N` drops N% of received packets: 20% gave 96.0% delivery, 30% gave 91.8%,
-matching the model (96% / 91%).
+On the boards, `simloss N` drops N% of received packets: 20% gave 99.4% delivery, 30% gave 97.0%,
+matching the model (99.1% / 97.6%).
 
 ## 4b. Codec: why Opus 12 kbit/s, and why it is safe on the ESP32-S3
 
@@ -109,7 +116,7 @@ LSD dB (lower = closer to the original spectrum):
 
 Waveform SNR is not used to compare: Opus does not reproduce the waveform, so it scores low there while
 sounding fine. `codec_compare ... wav` writes 20 s listening samples to compare by ear. 12k is the
-best quality whose frame + copy (124 B) still fits one ESP-NOW v1 packet with room to spare.
+best quality whose frame + 2 copies (184 B) still fit one ESP-NOW v1 packet (230 B).
 
 **CPU and memory, measured on the chip (`codecbench`)**:
 
@@ -146,8 +153,8 @@ are not internal RAM). So all Opus state and scratch memory is in **PSRAM only**
 2. **Field-measure the edge** with `vtest`/`vstat` and `sig` (SNR) (6), and record RSSI, SNR and delivery
    at each distance. Check `sig` with the headset plugged in and out: a higher noise floor with it in
    means the USB headset is deafening the receiver.
-3. **Longer copy delay or a second copy**: the air freed by Opus allows e.g. copies at +3 and +6
-   frames in one 184 B packet, against fades longer than 120 ms. Decide on field data (fade lengths).
+3. **Copy spacing from field data**: if fades longer than ~160 ms dominate, +3/+6 (240 ms delay) is
+   the next step; it is one constant (`kCopyDelayFrames`) and the bench already has it.
 4. **Regulatory**: `cfg::kCountryCode` is `JP` (channels 1–14). Set it to where the radios are used
    (e.g. `ID` for Indonesia: channels 1–13) and keep channel 13 only if it is allowed and quiet there.
 
