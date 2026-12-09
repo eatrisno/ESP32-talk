@@ -8,14 +8,15 @@ ESP32-S3 mesh walkie-talkie using ESP-IDF + FreeRTOS, USB Audio Class (UAC) + HI
 Host-testable C++17 (no ESP-IDF or FreeRTOS dependencies):
 - `adpcm.hpp/.cpp` — IMA ADPCM 32 kbps codec (160 B / 40 ms frame)
 - `dsp.hpp/.cpp` — `Resampler` (with precomputed `inv_out_`), `Biquad`, `LowPass8`, `DcBlocker`, `Agc`, `soft_limit`, `ToneQueue`
-- `jitter.hpp/.cpp` — Per-talker `JitterBuffer` (40–160 ms adaptive depth, deferred decode, PLC)
+- `jitter.hpp/.cpp` — Per-talker `JitterBuffer` (160–240 ms adaptive depth so resend copies arrive in time, deferred decode, PLC)
 - `voice_gate.hpp/.cpp` — Adaptive noise-floor `VoiceGate` + `pipeline_selftest`
 - `protocol.hpp/.cpp` — Wire packet headers, CCM nonce/AAD, `ReplayWindow`, payload serializers
 - `mesh.hpp/.cpp` — `PeerTable` (LRU + pinned paired peers) & `RelayQueue`
 - `format.hpp/.cpp` — USB audio format selection & PCM-to-mono/mono-to-PCM converters
 - `button.hpp/.cpp`, `hid_buttons.hpp/.cpp` — Debounced GPIO button & USB HID report parser
 - `range_test.hpp` — Range test statistics & link margin helpers
-- `voice_link.hpp/.cpp` — `FecPairer` (XOR parity of frame pairs) & `StreamStats` (voice delivery accounting)
+- `voice_link.hpp/.cpp` — `VoiceSender` (frame + resend 3 frames later, or XOR parity), `FecPairer`, `StreamStats` (voice delivery accounting)
+- `plc.hpp/.cpp` — `Plc`: pitch-synchronous loss concealment (used by `JitterBuffer`)
 - `rate_ctrl.hpp/.cpp`, `airtime.hpp` — PHY rate controller (off by default, stale-link fallback) & measured airtime model
 
 ### Firmware Application (`src/`)

@@ -89,6 +89,7 @@ loop      hear yourself through the codec (headset check, no second node needed)
 selftest  check the headset streams and the audio path, prints PASS/FAIL
 range N   N unicast probes, RSSI both ways   sig       peer signal strength
 vtest S   stream test voice for S seconds    vstat     voice frames received, delivery %
+simloss N bench: drop N% of received packets
 walk      audible signal-zone tone each 1 s  rate X    PHY: 250k (default), 500k, 1m, auto
 log csv   per-packet log (airtime, RSSI)     repeater  forward everything (range extender)
 reboot    restart                    anything else prints this list (h)
@@ -99,7 +100,8 @@ Range design, measured airtime and the field test procedure: [RANGE.md](RANGE.md
 ## Testing
 
 ```bash
-pio test -e native     # 89 host tests (core + driver), no hardware
+pio test -e native     # 96 host tests (core + driver + voice-quality bench), no hardware
+pio test -e native -f test_quality -v   # prints the voice-quality table (RANGE.md section 4)
 ```
 
 The host tests run the same code as the firmware. A 1 kHz tone goes from the mic rate through 8 kHz, ADPCM,
@@ -142,7 +144,8 @@ lib/wt_core/src/   hardware-free core, built for both the ESP32 and the host tes
   hid_buttons   HID report descriptor parser
   button        debounce, click, long press
   voice_gate    voice detection, pipeline self-test
-  voice_link    parity-pair encoder, voice delivery statistics
+  voice_link    voice sender (frame + resend 3 frames later), parity, delivery statistics
+  plc           pitch-synchronous packet-loss concealment
   rate_ctrl     PHY rate controller (off by default), airtime model (airtime.hpp)
 components/usb_host_uac/  Espressif UAC host driver 1.5.0 + local patches (PATCHES.md)
 src/               ESP-IDF firmware
@@ -154,6 +157,7 @@ src/               ESP-IDF firmware
   led, config, main (buttons, beacons, console)
 test/test_core/    host tests for the core
 test/test_uac/     host tests for the driver patches (rate feedback, alt selection)
+test/test_quality/ voice-quality bench: loss channels x redundancy x concealment
 ```
 
 ## Protocol (v3)
@@ -178,6 +182,6 @@ value cannot be stored, so a nonce is not reused. Not compatible with firmware 2
 * No OTA update yet (the partition table keeps a second slot for it). Flash over USB.
 * UAC 2.0-only headsets are not supported (the ESP-IDF UAC host driver is UAC 1.0). Most USB-C headsets
   are UAC 1.0.
-* Range: Espressif LR 250 kbit/s at 20 dBm, fixed by default. One talker uses ~33% of the air (measured),
-  so about two can talk at once. Field range is not measured yet: see RANGE.md. Check the transmit power
+* Range: Espressif LR 250 kbit/s at 20 dBm, fixed by default. Each voice frame is sent twice (120 ms
+  apart): one talker uses ~44% of the air (measured), two at once ~88%. Playout delay is 160 ms. Field range is not measured yet: see RANGE.md. Check the transmit power
   and channel rules where you use it (`cfg::kTxPowerQdBm`, `cfg::kCountryCode`).

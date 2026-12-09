@@ -13,7 +13,8 @@ controls only two of those terms; the rest is hardware and how you carry the nod
 | :--- | :--- | :--- |
 | PHY rate | **LR 250k, fixed** (`cfg::kAdaptiveRateDefault = false`) | ~-108 dBm sensitivity vs ~-98 dBm at 1 Mbps 11b: ~10 dB, roughly 3x the free-space distance |
 | TX power | **20 dBm always** (`cfg::kTxPowerBackoff = false`) | Backoff reacted too slowly when walking away |
-| Voice loss recovery | XOR parity on every frame pair (`cfg::kUseFEC`) | Any single lost frame of a pair is rebuilt; +50% airtime |
+| Voice redundancy | **Every frame resent 3 frames (120 ms) later** (`cfg::kVoiceRedundancy`) | At the edge ~7% of frames missing instead of ~17% with XOR parity (section 4) |
+| Loss concealment | Pitch-synchronous repetition (`wt::Plc`, after G.711 App. I) | Gaps keep the voice's pitch instead of warbling, fade over 80 ms |
 | Antenna | PCB antenna on WROOM-1 | **Biggest remaining lever**: a WROOM-1U + external 5 dBi dipole on both ends is +6–10 dB (≈2–3x distance) |
 | Height / body | — | Hold the node high and away from the body (hand/body loss 10–15 dB). At 500 m the first Fresnel zone is ~4 m in radius: raising both ends helps more than any firmware change |
 
@@ -42,9 +43,9 @@ or high-priority frame is queued (`radio.cpp: send_espnow`).
 | Voice (`MSG_AUDIO`, 40 ms ADPCM) | 186 | 8.77 ms | 9.16 ms |
 | Parity (`MSG_AUDIO_FEC`) | 191 | 8.87 ms | 9.13 ms |
 
-≈32 µs per byte plus ≈3.1 ms per packet. One talker uses **~33% of the air**; two at once ~66%. The fixed
-per-packet cost means **fewer, larger packets** are the efficient way to add redundancy at LR (see 4).
-`airtime.hpp` is calibrated to these numbers.
+≈32 µs per byte plus ≈3.1 ms per packet. `airtime.hpp` is calibrated to these numbers. With the
+resend scheme each frame is sent twice: one talker uses **44% of the air** (measured), two talking at
+once ~88% (measured working: 100% delivery both ways). Push-to-talk normally has one talker.
 
 ## 3. Bench results (20 cm apart, this branch)
 
@@ -54,30 +55,60 @@ per-packet cost means **fewer, larger packets** are the efficient way to add red
 | Ping | 12 ms RTT |
 | `vtest 20` one way | 500/500 voice frames, 250 parity, 0 TX rejects |
 | `vtest 15` both ways at once + `range 10` | 375/375 each way, 10/10 probes, 0 tx-fail / rx-drop |
-| Host tests | 89/89 |
+| Resend scheme on air | 1000 packets per 500 frames, 44% duty, 100% delivered |
+| `simloss 20` / `simloss 30` at the receiver | 95.7% / 90.0% delivered (copies filled ~17% of frames) |
+| Two-way at once (88% air) + `range 10` | 100% both ways (1 collision each way filled by its copy), 10/10 |
+| Host tests | 96/96 (incl. quality bench) |
 
 The bench proves the pipeline, not the range. Range has to be measured in the field (5).
 
-## 4. Next steps, in order of expected gain
+## 4. Voice quality bench: how the redundancy and concealment were chosen
+
+`pio test -e native -f test_quality -v` runs synthetic speech (varying pitch, vowels, unvoiced onsets,
+pauses) through the real ADPCM encoder, a simulated channel in real time (random loss, and fades of
+30/100/300 ms), redundancy, and concealment, and scores it against the clean decode (segmental SNR,
+and log-spectral distance LSD, which follows what is heard). Fades are identical for every scheme;
+3 seeds averaged. Frames still missing / LSD dB (pitch concealment):
+
+| Scheme | Air | +Delay | random 20% | fades 100 ms 10% | **edge: fades 100 ms 20% + 5%** |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| none | 1.0x | 0 | 20.0% / 2.30 | 10.1% / 1.49 | 23.3% / 3.42 |
+| XOR parity pairs (before) | 1.5x | 40 ms | 6.9% / 0.83 | 7.4% / 1.12 | 17.0% / 2.53 |
+| parity spread D=4 | 1.5x | 160 ms | 7.1% / 0.85 | 5.3% / 0.70 | 13.9% / 2.00 |
+| **resend +3 frames (now)** | 2.0x | 120 ms | 3.9% / 0.45 | 2.3% / 0.31 | **6.8% / 0.93** |
+| resend +4 frames | 2.0x | 160 ms | 3.7% / 0.36 | 1.9% / 0.21 | 6.7% / 0.86 |
+
+* Parity pairs fail exactly where range ends: a fade takes out both frames of a pair. Re-sending each
+  frame 120 ms later spreads it across fades. +3 is as good as +4 at the edge with 40 ms less delay.
+* Pitch concealment vs the old "repeat last 40 ms once, then silence": never worse, LSD −0.35 dB on
+  average without redundancy (−0.7 dB at 30% loss).
+* Cost: the receiver buffers 4 frames (160 ms) instead of 2 so a copy arrives before its turn; with
+  ~60 ms of framing and USB, mouth-to-ear is ~220 ms, normal for digital push-to-talk radios.
+* Relays forward each voice frame once (whichever copy arrives first), so relaying does not double.
+
+On the boards, `simloss N` drops N% of received packets: 20% gave 95.7% delivery, 30% gave 90.0%,
+matching the model (96% / 91%).
+
+## 5. Next steps, in order of expected gain
 
 1. **Hardware**: WROOM-1U modules + external antennas, enclosure that keeps hands off the antenna.
-2. **Field-measure the edge** with `vtest`/`vstat` (5) and record RSSI vs delivery at each distance.
-3. **Redundancy inside the packet** if the field data shows lone losses dominate: carry the previous frame
-   in each packet (needs ESP-NOW v2 >250 B frames or a lower-rate codec, e.g. 3-bit ADPCM) instead of
-   separate parity packets; saves the ~3 ms per-packet overhead. Decide on measured data, not before.
+2. **Field-measure the edge** with `vtest`/`vstat` and `sig` (SNR) (6), and record RSSI, SNR and delivery
+   at each distance. Check `sig` with the headset plugged in and out: a higher noise floor with it in
+   means the USB headset is deafening the receiver.
+3. **Low-bitrate codec** (e.g. Codec2) only if the field data shows the link, not fades, is the limit:
+   smaller packets survive a weaker signal slightly better and free air for more redundancy.
 4. **Regulatory**: `cfg::kCountryCode` is `JP` (channels 1–14). Set it to where the radios are used
    (e.g. `ID` for Indonesia: channels 1–13) and keep channel 13 only if it is allowed and quiet there.
 
-## 5. Field test procedure
+## 6. Field test procedure
 
 Two nodes, one laptop or two (115200 baud on the UART port; `terminal.py` drives both).
 
 1. Both: `s` – check `rate LR 250k ... (Adaptive: OFF)` and `tx-power 80 (20.00 dBm)`.
 2. Receiver: `vstat reset`. Sender: `vtest 30`.
-3. Receiver after 30 s: `vstat` – prints expected / received / parity-recovered / lost and the longest gap.
-   Then `sig` for RSSI. Repeat at each distance.
-4. Speech stays intelligible down to roughly 90–95% delivery after parity with gaps ≤ 2 frames (80 ms);
-   below that you hear dropouts. Treat this as the usable edge.
+3. Receiver after 30 s: `vstat` – prints expected / received (and how many only via the late copy) /
+   lost and the longest gap. Then `sig` for RSSI and SNR. Repeat at each distance.
+4. Treat ~90% delivery as the usable edge: concealment hides short gaps, longer ones are heard.
 5. `walk` gives an audible signal-zone tone every second for walking the edge without a laptop.
 6. With a third node, `repeater on` on a high middle point; `s` shows peers as `relay`.
 
