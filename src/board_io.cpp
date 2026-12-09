@@ -21,6 +21,7 @@
 #include "menu.hpp"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "pairing.hpp"
 #include "usb_headset.hpp"
 #include "voicemail.hpp"
 
@@ -156,6 +157,16 @@ void update_led(uint32_t now) {
         led::set(s_led_distress_red_on ? Color::Red : Color::Off);
         return;
     }
+    if (pairing::active()) {
+        static uint32_t s_pair_led_ms = 0;
+        static bool s_pair_cyan = false;
+        if (now - s_pair_led_ms >= 220) {
+            s_pair_led_ms = now;
+            s_pair_cyan = !s_pair_cyan;
+            led::flash(s_pair_cyan ? Color::Cyan : Color::Blue, 180);
+        }
+        return;
+    }
     if (menu::active()) {
         led::set(Color::White);
         return;
@@ -179,6 +190,7 @@ void update_led(uint32_t now) {
     s_was_receiving = receiving;
 
     if (audio::loopback()) led::set(Color::White);
+    else if (audio::talking()) led::set(Color::Red);   // solid red = mic open
     else if (!usb_headset::spk_ready()) led::set(Color::Blue);
     else led::set(Color::Off);
 }

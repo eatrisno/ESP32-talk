@@ -62,7 +62,7 @@ void print_signal_strength() {
     int count = 0;
     radio::peers_lock();
     for (const wt::Peer* p = radio::peers().begin(); p != radio::peers().end(); ++p) {
-        if (!p->used) continue;
+        if (!p->used || (now - p->last_ms) > wt::kPeerTimeoutMs) continue;  // skip never-heard paired peers
         count++;
         uint32_t age_s = (now - p->last_ms) / 1000;
         int down_pct = wt::rssi_to_percent(p->rssi);
@@ -118,7 +118,16 @@ void print_status() {
     printf("  peers:\n");
     StatusPeerRow rows[wt::kMaxPeers];
     int nrows = snapshot_peers(rows, wt::kMaxPeers);
+    int online = 0;
+    for (int i = 0; i < nrows; i++) if (rows[i].age <= 15) online++;
+    printf("  nearby now: %d online, %d paired/offline\n", online, nrows - online);
     for (int i = 0; i < nrows; i++) {
+        if (rows[i].age > 15) {
+            printf("    %-11s %08lx  OFFLINE (paired, %s)\n",
+                   rows[i].name[0] ? rows[i].name : "?", (unsigned long)rows[i].id,
+                   rows[i].age > wt::kPeerTimeoutMs / 1000 ? "not heard" : "last seen > 15 s ago");
+            continue;
+        }
         char relay_str[24] = "direct";
         if (rows[i].relay) {
             snprintf(relay_str, sizeof(relay_str), "relay (via %04lx)",
@@ -253,7 +262,8 @@ void help() {
         "  m / menu   open/close audio voice menu\n"
         "  ptt        talk mode info\n"
         "  r / c      radar: check peer count and distance\n"
-        "  pair [N]   enter pairing mode for N nodes (default 3)\n"
+        "  pair       pair / add nodes into group (25s window, keeps existing peers)\n"
+        "  pair fresh [N] reset old group and pair fresh for N nodes\n"
         "  pair info  display registered paired nodes\n"
         "  pair clear erase pairing group from NVS (open mesh)\n"
         "  vm         record voice mail / send\n"
@@ -330,14 +340,25 @@ void handle_line(char* line) {
             pairing::clear();
         } else if (!strcmp(arg, "status") || !strcmp(arg, "info")) {
             pairing::print_status();
-        } else {
-            int grp_size = 3;
-            if (isdigit(static_cast<unsigned char>(*arg))) {
-                grp_size = atoi(arg);
+        } else if (!strncmp(arg, "fresh", 5)) {
+            char* farg = arg + 5;
+            while (*farg == ' ') farg++;
+            int grp_size = 0;
+            if (isdigit(static_cast<unsigned char>(*farg))) {
+                grp_size = atoi(farg);
                 if (grp_size < 2) grp_size = 2;
                 if (grp_size > 5) grp_size = 5;
             }
-            pairing::start(static_cast<uint8_t>(grp_size));
+            pairing::start(static_cast<uint8_t>(grp_size), true);
+        } else if (!strcmp(arg, "") || !strcmp(arg, "add") || !strcmp(arg, "join")) {
+            pairing::start(0, false);
+        } else if (isdigit(static_cast<unsigned char>(*arg))) {
+            int grp_size = atoi(arg);
+            if (grp_size < 2) grp_size = 2;
+            if (grp_size > 5) grp_size = 5;
+            pairing::start(static_cast<uint8_t>(grp_size), false);
+        } else {
+            printf("Usage: pair | pair add | pair <2..5> | pair fresh [N] | pair info | pair clear\n");
         }
     } else if (!strcmp(line, "walk")) {
         range_walk::toggle_walk_mode();

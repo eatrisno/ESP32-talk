@@ -176,11 +176,15 @@ bool PeerTable::has_weak_or_remote_peer(uint32_t now_ms, int8_t weak_rssi_dbm) c
 }
 
 void PeerTable::seed_pinned(uint32_t id, const uint8_t* mac, const char* name, uint32_t now_ms) {
-    Peer* p = slot_for(id, now_ms);
+    Peer* p = find(id);
+    const bool was_known = (p != nullptr);
+    if (!p) p = slot_for(id, now_ms);
     if (!p) return;
     p->pinned = true;
     p->hops = 0;
-    p->last_ms = now_ms;
+    // A freshly seeded paired peer has not been heard yet: mark it stale (unsigned wrap is
+    // intentional) so radar/status/unicast don't treat a powered-off peer as present.
+    if (!was_known) p->last_ms = now_ms - (kPeerTimeoutMs + 1);
     if (mac) memcpy(p->mac, mac, 6);
     if (name && name[0]) {
         strncpy(p->name, name, sizeof(p->name) - 1);
@@ -262,6 +266,7 @@ TxPriority classify_tx_priority(uint8_t msg_type, size_t plain_len) {
         case MSG_CONFIG:
         case MSG_PAIR_BEACON:
         case MSG_PAIR_ACK:
+        case MSG_PAIR_SYNC:
             return TxPriority::High;
         case MSG_AUDIO:
         case MSG_AUDIO_FEC:

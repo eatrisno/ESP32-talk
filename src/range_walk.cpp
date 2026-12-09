@@ -205,6 +205,7 @@ void on_rx_resp(const radio::Rx& rx) {
     s_walk_pending = false;
     s_walk_miss_count = 0;
     s_stats.add_sample(resp.req_rssi, rx.rssi);
+    led::flash(led::Color::Green, 80);
 
     const uint32_t id = rx.hdr.sender;
     radio::peers_lock();

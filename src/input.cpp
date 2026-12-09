@@ -12,6 +12,7 @@
 #include "hid_buttons.hpp"
 #include "menu.hpp"
 #include "net_ctrl.hpp"
+#include "pairing.hpp"
 #include "voicemail.hpp"
 
 namespace input {
@@ -24,6 +25,8 @@ wt::ButtonDetector s_headset_btn, s_boot_btn, s_up_btn, s_down_btn;
 
 uint32_t s_last_talk_click_ms = 0;
 uint8_t s_talk_click_count = 0;
+uint32_t s_last_boot_click_ms = 0;
+uint8_t s_boot_click_count = 0;
 constexpr uint32_t kMultiClickWindowMs = 600;
 
 void init_gpio(gpio_num_t pin) {
@@ -41,7 +44,8 @@ void handle_press(wt::Press p, int which) {
     if (p == wt::Press::None) return;
     ESP_LOGI(TAG, "Button %d event: %d", which, static_cast<int>(p));
 
-    if (which == 3) {  // ESP32 BOOT button: Settings & Audio Menu
+    if (which == 3) {  // ESP32 BOOT button: 3x rapid click = Pair, 1x click = Menu, Long = Ping
+        uint32_t now = board_io::now_ms();
         if (distress::active()) {
             distress::toggle();
             return;
@@ -50,8 +54,24 @@ void handle_press(wt::Press p, int which) {
             if (p == wt::Press::Click) voicemail::send();
             return;
         }
+        if (p == wt::Press::Click) {
+            if (s_boot_click_count > 0 && (now - s_last_boot_click_ms <= 550)) {
+                s_boot_click_count++;
+            } else {
+                s_boot_click_count = 1;
+            }
+            s_last_boot_click_ms = now;
+            if (s_boot_click_count >= 3) {
+                s_boot_click_count = 0;
+                if (menu::active()) menu::exit(false);
+                ESP_LOGI(TAG, "3 rapid BOOT clicks -> Pairing Mode activated!");
+                pairing::start(0, false);
+                return;
+            }
+        }
         if (!menu::active()) {
             if (p == wt::Press::Click) menu::enter();
+            else if (p == wt::Press::Long) net_ctrl::send_ping();
             return;
         }
         if (p == wt::Press::Hold) menu::exit(true);

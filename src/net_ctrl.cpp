@@ -17,6 +17,7 @@
 #include "pairing.hpp"
 #include "protocol.hpp"
 #include "range_test.hpp"
+#include "menu.hpp"
 #include "range_walk.hpp"
 #include "rate_ctrl.hpp"
 #include "voicemail.hpp"
@@ -198,6 +199,8 @@ void handle_pong(const radio::Rx& rx) {
     printf("pong %-11s %3lu ms  %-16s  rssi %d (%d%%)\n",
            name, (unsigned long)(board_io::now_ms() - sent_ms), relay_info,
            rx.rssi, wt::rssi_to_percent(rx.rssi));
+    led::blink(led::Color::Green, 2, 120, 80);
+    audio::tone(988, 25, 250);
 }
 
 // --- group-wide config ------------------------------------------------------------------
@@ -273,7 +276,7 @@ void init(uint8_t primary_ch, uint8_t backup_ch) {
     s_backup_ch = backup_ch;
     s_debug_audio = (board_io::nvs_u8("dbg", 0) != 0);
     s_repeater_mode = (board_io::nvs_u8("rep", 0) != 0);
-    s_adaptive_rate = (board_io::nvs_u8("adap", 1) != 0);
+    s_adaptive_rate = (board_io::nvs_u8("adap", cfg::kAdaptiveRateDefault ? 1 : 0) != 0);
     if (!s_adaptive_rate) {
         uint8_t saved_rate = board_io::nvs_u8("rate_m", static_cast<uint8_t>(radio::RATE_LR_250K));
         if (saved_rate <= static_cast<uint8_t>(radio::RATE_1M_L)) {
@@ -353,7 +356,10 @@ void toggle_ptt() {
     xSemaphoreGive(s_mtx);
     broadcast_state();
     if (on) {
+        // Rising double beep = mic OPEN
         audio::tone(880, 25, 350);
+        audio::tone(0, 10);
+        audio::tone(1175, 35, 350);
         ESP_LOGI(TAG, "PTT: TX ON");
     } else {
         audio::tone(587, 25, 300);
@@ -490,6 +496,9 @@ void on_rx(const radio::Rx& rx) {
         case wt::MSG_PAIR_ACK:
             pairing::on_rx_ack(rx.plain, rx.len);
             break;
+        case wt::MSG_PAIR_SYNC:
+            pairing::on_rx_sync(id, rx.plain, rx.len);
+            break;
         case wt::MSG_CONFIG:
             handle_config(rx);
             break;
@@ -498,11 +507,80 @@ void on_rx(const radio::Rx& rx) {
     }
 }
 
+// Peer presence: announce when a node comes online / drops offline.
+// Offline after kOfflineAfterMs of silence (beacons every 5 s, so ~3 missed); back online as soon
+// as a fresh packet (< kOnlineWithinMs) is heard. Paired-but-never-heard peers stay silent.
+static void update_presence(uint32_t now) {
+    constexpr uint32_t kOfflineAfterMs = 15000;
+    constexpr uint32_t kOnlineWithinMs = 6000;
+    struct Pres { uint32_t id; bool online; };
+    static Pres s_pres[wt::kMaxPeers];
+    static bool s_init = false;
+    if (!s_init) { memset(s_pres, 0, sizeof s_pres); s_init = true; }
+
+    enum { EV_NONE, EV_ON, EV_OFF } ev = EV_NONE;
+    char name[12] = "";
+    uint32_t ev_id = 0;
+
+    radio::peers_lock();
+    for (const wt::Peer* p = radio::peers().begin(); p != radio::peers().end(); ++p) {
+        if (!p->used) continue;
+        Pres* slot = nullptr;
+        Pres* free_slot = nullptr;
+        for (auto& s : s_pres) {
+            if (s.id == p->id) { slot = &s; break; }
+            if (s.id == 0 && !free_slot) free_slot = &s;
+        }
+        if (!slot) {
+            slot = free_slot;
+            if (!slot) continue;
+            slot->id = p->id;
+            slot->online = false;
+        }
+        const uint32_t age = now - p->last_ms;
+        if (!slot->online && age <= kOnlineWithinMs) {
+            slot->online = true;
+            if (ev == EV_NONE) { ev = EV_ON; ev_id = p->id; memcpy(name, p->name, sizeof name); }
+        } else if (slot->online && age > kOfflineAfterMs) {
+            slot->online = false;
+            if (ev == EV_NONE) { ev = EV_OFF; ev_id = p->id; memcpy(name, p->name, sizeof name); }
+        }
+    }
+    radio::peers_unlock();
+
+    if (ev == EV_NONE) return;
+    name[sizeof name - 1] = 0;
+    char fallback[16];
+    if (!name[0]) {
+        snprintf(fallback, sizeof fallback, "node-%04lx", (unsigned long)(ev_id & 0xFFFF));
+    }
+    printf("[Presence] %s %s\n", name[0] ? name : fallback, ev == EV_ON ? "ONLINE" : "OFFLINE");
+    if (ev == EV_ON) notify_connected(); else notify_disconnected();
+}
+
 void tick(uint32_t now) {
     static uint32_t last_rate_check = 0;
     if (now - last_rate_check >= 200) {
         last_rate_check = now;
         update_adaptive_rate(now);
+    }
+
+    static uint32_t last_presence_check = 0;
+    if (now - last_presence_check >= 1000) {
+        last_presence_check = now;
+        update_presence(now);
+    }
+
+    // Mic-open reminder: a short soft tick every 5 s while the mic is live, so you can tell
+    // it is on without looking (hands-free walking). Skipped while receiving or in a menu.
+    static uint32_t last_mic_reminder = 0;
+    if (audio::talking() && !audio::receiving() && !menu::active()) {
+        if (now - last_mic_reminder >= 5000) {
+            last_mic_reminder = now;
+            audio::tone(660, 18, 120);
+        }
+    } else {
+        last_mic_reminder = now;
     }
 
     static uint32_t talk_since = 0;

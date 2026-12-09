@@ -1467,6 +1467,8 @@ void test_peer_table_seed_pinned_and_whitelist() {
     TEST_ASSERT_TRUE(p->pinned);
     TEST_ASSERT_EQUAL_UINT8_ARRAY(mac, p->mac, 6);
     TEST_ASSERT_EQUAL_STRING("rider1", p->name);
+    // Seeded but never heard: must look stale, not "just seen".
+    TEST_ASSERT_TRUE(5000 - p->last_ms > wt::kPeerTimeoutMs);
 
     TEST_ASSERT_TRUE(table.is_allowed(0x1234));
     TEST_ASSERT_FALSE(table.is_allowed(0x9999));
@@ -1750,6 +1752,39 @@ void test_tx_power_backoff_close_mid_far_and_loss_override() {
     TEST_ASSERT_EQUAL_INT8(84, ctrl.recommended_tx_power_qdbm(84, relay_s));
 }
 
+void test_additive_pair_roster_gossip_and_sync_payload() {
+    TEST_ASSERT_EQUAL_UINT(27, kLegacyPairPayloadLen);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT(kMaxPlainV1, sizeof(PairPayload));
+    TEST_ASSERT_LESS_OR_EQUAL_UINT(kMaxPlainV1, sizeof(PairSyncPayload));
+    TEST_ASSERT_EQUAL(static_cast<int>(TxPriority::High),
+                      static_cast<int>(classify_tx_priority(MSG_PAIR_SYNC, sizeof(PairSyncPayload))));
+
+    // Verify PairPayload carries gossiped roster cleanly and legacy 27 B prefix matches offset 0..26
+    PairPayload pp = {};
+    pp.sender = 0x11112222;
+    const uint8_t mac_a[6] = {0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x01};
+    const uint8_t mac_b[6] = {0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x02};
+    memcpy(pp.mac, mac_a, 6);
+    strncpy(pp.name, "node-A", sizeof(pp.name) - 1);
+    pp.expected_group = 3;
+    pp.roster_count = 1;
+    pp.roster[0].id = 0x33334444;
+    memcpy(pp.roster[0].mac, mac_b, 6);
+    strncpy(pp.roster[0].name, "node-B", sizeof(pp.roster[0].name) - 1);
+
+    TEST_ASSERT_EQUAL_UINT(kLegacyPairPayloadLen, offsetof(PairPayload, roster_count));
+
+    PairSyncPayload sp = {};
+    sp.sender = 0x11112222;
+    sp.stamp = 7;
+    sp.member_count = 3;
+    sp.members[0].id = 0x11112222;
+    sp.members[1].id = 0x33334444;
+    sp.members[2].id = 0x55556666;
+    TEST_ASSERT_EQUAL_UINT8(3, sp.member_count);
+    TEST_ASSERT_EQUAL_HEX32(0x55556666, sp.members[2].id);
+}
+
 }  // namespace
 
 void setUp() {}
@@ -1833,5 +1868,6 @@ int main() {
     RUN_TEST(test_voicemail_v2_batch_roundtrip_and_v1_distinction);
     RUN_TEST(test_voice_gate_rejects_wind_gust_and_opens_on_speech);
     RUN_TEST(test_tx_power_backoff_close_mid_far_and_loss_override);
+    RUN_TEST(test_additive_pair_roster_gossip_and_sync_payload);
     return UNITY_END();
 }

@@ -195,7 +195,9 @@ void mic_task(void*) {
             if (radio::send(wt::MSG_AUDIO, pkt, len)) s_stats.frames_sent++;
 
             // Adaptive XOR FEC: emit parity frames only when a peer link is weak (<-78 dBm) or relayed.
-            if (cfg::kUseFEC && radio::has_weak_or_remote_peer()) {
+            // FEC is always on: while walking, peer RSSI is only refreshed by sparse beacons, so
+            // gating FEC on "weak peer" reacted too late and single lost frames became noise.
+            if (cfg::kUseFEC) {
                 if (fec_have) {
                     uint8_t fec_parity[wt::kAdpcmBytes];
                     for (size_t fi = 0; fi < a.data_len && fi < wt::kAdpcmBytes; fi++)

@@ -331,7 +331,8 @@ bool transmit(const uint8_t* frame, size_t len, bool force_broadcast = false, ui
     bool has_hdr = wt::read_header(frame, len, h);
     bool is_audio = has_hdr && (h.type == wt::MSG_AUDIO || h.type == wt::MSG_AUDIO_FEC);
     bool is_bcast_type = has_hdr &&
-        (h.type == wt::MSG_BEACON || h.type == wt::MSG_DISTRESS || h.type == wt::MSG_PAIR_BEACON);
+        (h.type == wt::MSG_BEACON || h.type == wt::MSG_DISTRESS ||
+         h.type == wt::MSG_PAIR_BEACON || h.type == wt::MSG_PAIR_ACK || h.type == wt::MSG_PAIR_SYNC);
     // Real-time audio always uses broadcast (zero hardware ACK stalls) so a missed packet
     // never triggers 7-15x 250kbps hardware retries and backs up live voice.
     if (is_bcast_type || is_audio) force_broadcast = true;

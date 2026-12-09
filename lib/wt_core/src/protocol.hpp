@@ -55,6 +55,7 @@ enum MsgType : uint8_t {
     MSG_PAIR_ACK       = 15,
     MSG_AUDIO_FEC  = 16,  // XOR parity of 2 consecutive audio frames
     MSG_CONFIG     = 18,  // group-wide PHY rate settings set from any node
+    MSG_PAIR_SYNC  = 19,  // authenticated group-roster sync from an already-paired teammate
 };
 
 #pragma pack(push, 1)
@@ -66,11 +67,27 @@ struct ConfigPayload {
     uint8_t  adaptive;   // 1 = adaptive PHY rate
 };
 
+struct PairRosterEntry {
+    uint32_t id;
+    uint8_t  mac[6];
+    char     name[12];
+};
+
+constexpr size_t kLegacyPairPayloadLen = 4 + 6 + 16 + 1;  // 27 B (v1 PairPayload without roster)
 struct PairPayload {
     uint32_t sender;
     uint8_t  mac[6];
     char     name[16];
     uint8_t  expected_group;
+    uint8_t  roster_count;       // 0..4 peers already known/staged by sender
+    PairRosterEntry roster[4];   // gossiped so multi-node & additive pairing always converge
+};
+
+struct PairSyncPayload {
+    uint32_t sender;             // must already be in receiver's paired group
+    uint32_t stamp;              // monotonic roster revision
+    uint8_t  member_count;       // 2..5 total group members (sender + all paired peers)
+    PairRosterEntry members[5];
 };
 
 struct ChannelSwitchPayload {
@@ -142,6 +159,8 @@ struct PiggybackBeacon {
 static_assert(sizeof(VoicemailPayload) + 10 <= kMaxPlainV1, "VoicemailPayload within 10 B of v1 frame limit");
 static_assert(sizeof(VoicemailContPayload) + 10 <= kMaxPlainV1, "VoicemailContPayload within 10 B of v1 frame limit");
 static_assert(sizeof(PiggybackBeacon) <= kMaxPlainV1, "PiggybackBeacon exceeds v1 plain size");
+static_assert(sizeof(PairPayload) <= kMaxPlainV1, "PairPayload exceeds v1 plain size");
+static_assert(sizeof(PairSyncPayload) <= kMaxPlainV1, "PairSyncPayload exceeds v1 plain size");
 static_assert(sizeof(VoicemailBatchHeader) != sizeof(VoicemailPayload), "batch header size distinct");
 static_assert(sizeof(VoicemailBatchHeader) + kMaxVmBatchFrames * sizeof(VoicemailBatchItem) <= kMaxPlainV2,
               "Voicemail v2 batch must fit in ESP-NOW v2.0 plaintext");

@@ -25,12 +25,14 @@ enum MenuLevel : uint8_t {
     MENU_LEVEL_VOICEMAIL,
     MENU_LEVEL_INBOX,
     MENU_LEVEL_INBOX_ACTION,
+    MENU_LEVEL_PAIR,
     MENU_LEVEL_CONFIG,
     MENU_LEVEL_CONFIG_AUDIO
 };
 
 enum CfgMenuItem : uint8_t { CFG_AUDIO = 0, CFG_COUNT };
 enum AudioModeItem : uint8_t { AUDIO_MODE_1 = 0, AUDIO_MODE_COUNT };
+enum PairMenuItem : uint8_t { PAIR_MENU_JOIN = 0, PAIR_MENU_CLEAR, PAIR_MENU_COUNT };
 enum VmMenuItem : uint8_t { VM_MENU_RECORD = 0, VM_MENU_INBOX, VM_MENU_DELETE_ALL, VM_MENU_COUNT };
 enum InboxActionItem : uint8_t { INBOX_ACT_DELETE = 0, INBOX_ACT_CANCEL, INBOX_ACT_COUNT };
 
@@ -39,6 +41,7 @@ MenuLevel s_level = MENU_LEVEL_MAIN;
 MenuItem s_item = MENU_VOICE_NOTE;
 VmMenuItem s_vm_item = VM_MENU_RECORD;
 InboxActionItem s_inbox_act = INBOX_ACT_DELETE;
+PairMenuItem s_pair_item = PAIR_MENU_JOIN;
 CfgMenuItem s_cfg_item = CFG_AUDIO;
 AudioModeItem s_audio_mode = AUDIO_MODE_1;
 uint32_t s_last_activity_ms = 0;
@@ -71,6 +74,9 @@ void announce_current_item() {
             break;
         case MENU_LEVEL_INBOX_ACTION:
             audio::prompt(s_inbox_act == INBOX_ACT_DELETE ? wt::PROMPT_VM_DELETE : wt::PROMPT_VM_CANCEL);
+            break;
+        case MENU_LEVEL_PAIR:
+            audio::prompt(s_pair_item == PAIR_MENU_JOIN ? wt::PROMPT_MENU_PAIR : wt::PROMPT_VM_DELETE_ALL);
             break;
         case MENU_LEVEL_CONFIG:
             if (s_cfg_item == CFG_AUDIO) audio::prompt(wt::PROMPT_CFG_AUDIO);
@@ -109,6 +115,11 @@ void step(int delta) {
         case MENU_LEVEL_INBOX_ACTION:
             s_inbox_act = wrap_step(s_inbox_act, INBOX_ACT_COUNT, delta);
             printf("[Menu -> Inbox Action] Item: %s\n", s_inbox_act == INBOX_ACT_DELETE ? "Delete" : "Cancel");
+            announce_current_item();
+            break;
+        case MENU_LEVEL_PAIR:
+            s_pair_item = wrap_step(s_pair_item, PAIR_MENU_COUNT, delta);
+            printf("[Menu -> Pair] Item: %s\n", s_pair_item == PAIR_MENU_JOIN ? "Pair / Add Node" : "Clear Pair (Open Mesh)");
             announce_current_item();
             break;
         case MENU_LEVEL_CONFIG:
@@ -175,8 +186,10 @@ void action() {
                     printf("[Menu] Walk mode toggled: %s\n", range_walk::walk_mode() ? "ON" : "OFF");
                     break;
                 case MENU_PAIR:
-                    exit(false);
-                    pairing::start(3);
+                    s_level = MENU_LEVEL_PAIR;
+                    s_pair_item = PAIR_MENU_JOIN;
+                    printf("[Menu -> Pair] 1: Pair / Add node, 2: Clear pair (Open Mesh)\n");
+                    announce_current_item();
                     break;
                 case MENU_CONFIG:
                     s_level = MENU_LEVEL_CONFIG;
@@ -250,6 +263,17 @@ void action() {
                 if (voicemail::inbox_count() > 0) {
                     voicemail::play_inbox(voicemail::inbox_idx(), false);
                 }
+            }
+            break;
+
+        case MENU_LEVEL_PAIR:
+            exit(false);
+            if (s_pair_item == PAIR_MENU_JOIN) {
+                pairing::start(0, false);
+            } else {
+                pairing::clear();
+                audio::prompt_clear();
+                audio::prompt(wt::PROMPT_VM_DELETED);
             }
             break;
 
