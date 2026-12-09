@@ -29,3 +29,6 @@ sdkconfig.*
 !sdkconfig.defaults
 managed_components/
 build/
+
+# Local link to a private working copy (not part of the project)
+esp32-walkie-talkie

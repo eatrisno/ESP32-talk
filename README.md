@@ -87,13 +87,19 @@ t         mic on/off                 s         status, peers, counters
 p         ping                       name X    node name, up to 11 chars (saved)
 loop      hear yourself through the codec (headset check, no second node needed)
 selftest  check the headset streams and the audio path, prints PASS/FAIL
-reboot    restart                    anything else prints this list
+range N   N unicast probes, RSSI both ways   sig       peer signal strength
+vtest S   stream test voice for S seconds    vstat     voice frames received, delivery %
+walk      audible signal-zone tone each 1 s  rate X    PHY: 250k (default), 500k, 1m, auto
+log csv   per-packet log (airtime, RSSI)     repeater  forward everything (range extender)
+reboot    restart                    anything else prints this list (h)
 ```
+
+Range design, measured airtime and the field test procedure: [RANGE.md](RANGE.md).
 
 ## Testing
 
 ```bash
-pio test -e native     # 55 host tests (46 core + 9 driver), no hardware
+pio test -e native     # 89 host tests (core + driver), no hardware
 ```
 
 The host tests run the same code as the firmware. A 1 kHz tone goes from the mic rate through 8 kHz, ADPCM,
@@ -136,11 +142,15 @@ lib/wt_core/src/   hardware-free core, built for both the ESP32 and the host tes
   hid_buttons   HID report descriptor parser
   button        debounce, click, long press
   voice_gate    voice detection, pipeline self-test
+  voice_link    parity-pair encoder, voice delivery statistics
+  rate_ctrl     PHY rate controller (off by default), airtime model (airtime.hpp)
 components/usb_host_uac/  Espressif UAC host driver 1.5.0 + local patches (PATCHES.md)
 src/               ESP-IDF firmware
   usb_headset   USB host: UAC mic + speaker, HID buttons
   audio         mic task, speaker task, mixer
-  radio         ESP-NOW, AES-CCM, relay
+  radio         ESP-NOW, AES-CCM, priority TX queues, relay
+  net_ctrl      packet router, beacons, group config, rate control
+  voice_test    vtest / vstat field test
   led, config, main (buttons, beacons, console)
 test/test_core/    host tests for the core
 test/test_uac/     host tests for the driver patches (rate feedback, alt selection)
@@ -148,15 +158,15 @@ test/test_uac/     host tests for the driver patches (rate feedback, alt selecti
 
 ## Protocol (v3)
 
-16-byte header `'W' ver type ttl sender[4] session[4] seq[4]`, then the AES-128-CCM ciphertext and an
-8-byte tag. The header with ttl zeroed is authenticated; receivers clamp ttl to 3, so a rebroadcast with a
+16-byte header `'W' ver type ttl sender[4] session[4] seq[4]`, then the AES-128-CCM ciphertext and a
+4-byte tag. The header with ttl zeroed is authenticated; receivers clamp ttl to 3, so a rebroadcast with a
 higher ttl cannot travel further than 2 relays. The nonce is `sender|session|seq`. `session` is a boot counter
 in NVS that starts at a random value in [2^30, 2^31) after a flash erase, and the radio stays off if the new
 value cannot be stored, so a nonce is not reused. Not compatible with firmware 2.x.
 
 ## Limits
 
-* Untested on hardware. Everything in `src/` (USB host, ESP-NOW, tasks) has only been compiled and reviewed.
+* The ESP-IDF layer in `src/` is tested on two boards (see RANGE.md), not by host tests.
 * One shared key per group. A node that leaks the key lets anyone join. Use your own key and keep it out
   of the repo.
 * 4 simultaneous talkers. A fifth is dropped until one stops. Peer list holds 8 nodes; larger groups still
@@ -168,6 +178,6 @@ value cannot be stored, so a nonce is not reused. Not compatible with firmware 2
 * No OTA update yet (the partition table keeps a second slot for it). Flash over USB.
 * UAC 2.0-only headsets are not supported (the ESP-IDF UAC host driver is UAC 1.0). Most USB-C headsets
   are UAC 1.0.
-* Range: 6 Mbit/s ESP-NOW at 20 dBm reaches roughly 100-300 m line of sight per hop (not measured with this
-  build). `cfg::kLongRange` switches to Espressif LR (about 2x range, but roughly 12x the airtime per
-  frame, so fewer talkers fit). Check the transmit power limit where you use it (`cfg::kTxPowerQdBm`).
+* Range: Espressif LR 250 kbit/s at 20 dBm, fixed by default. One talker uses ~33% of the air (measured),
+  so about two can talk at once. Field range is not measured yet: see RANGE.md. Check the transmit power
+  and channel rules where you use it (`cfg::kTxPowerQdBm`, `cfg::kCountryCode`).
