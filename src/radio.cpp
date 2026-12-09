@@ -41,6 +41,7 @@ struct Raw {
     uint64_t rx_us;
     uint16_t len;
     int8_t   rssi;
+    int8_t   noise_floor;
     uint8_t  mac[6];
     uint8_t  data[wt::kMaxFrame];
 };
@@ -66,6 +67,7 @@ static uint32_t s_espnow_version = 1;
 static std::atomic<PayloadLock> s_payload_lock{PayloadLock::Auto};
 static std::atomic<bool> s_bulk_loss_degraded{false};
 static std::atomic<LogMode> s_log_mode{LogMode::Off};
+static std::atomic<uint8_t> s_sim_loss{0};
 
 QueueHandle_t s_rxq = nullptr;
 QueueHandle_t s_txq_high = nullptr;
@@ -134,6 +136,8 @@ void on_recv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
     const size_t max_rx = (s_espnow_version >= 2) ? wt::kMaxFrameV2 : wt::kMaxFrameV1;
     if (!data || len < static_cast<int>(wt::kHeaderLen + wt::kTagLen) || len > static_cast<int>(max_rx)) return;
     if (data[0] != wt::kMagic) return;
+    uint8_t sim = s_sim_loss.load(std::memory_order_relaxed);
+    if (sim && esp_random() % 100 < sim) return;  // simulated air loss (bench test)
     uint64_t rx_us = static_cast<uint64_t>(esp_timer_get_time());
     if (s_rx_stage_busy.test_and_set(std::memory_order_acquire)) {
         stat_inc(&Stats::rx_drop);
@@ -142,6 +146,7 @@ void on_recv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
     s_rx_stage.rx_us = rx_us;
     s_rx_stage.len = static_cast<uint16_t>(len);
     s_rx_stage.rssi = (info && info->rx_ctrl) ? static_cast<int8_t>(info->rx_ctrl->rssi) : 0;
+    s_rx_stage.noise_floor = (info && info->rx_ctrl) ? static_cast<int8_t>(info->rx_ctrl->noise_floor) : 0;
     if (info && info->src_addr) memcpy(s_rx_stage.mac, info->src_addr, 6);
     else memset(s_rx_stage.mac, 0, 6);
     memcpy(s_rx_stage.data, data, static_cast<size_t>(len));
@@ -341,6 +346,18 @@ bool transmit(const uint8_t* frame, size_t len, bool force_broadcast = false, ui
     return send_espnow(kBroadcast, frame, len, allow_retry, log_dir);
 }
 
+// Voice frames relayed recently: (sender, voice_id, frame_no). Radio task only.
+bool audio_relayed_before(uint32_t sender, uint8_t voice_id, uint16_t frame_no) {
+    struct Key { uint32_t sender; uint16_t frame_no; uint8_t voice_id; bool used; };
+    static Key s_seen[32];
+    static int s_next = 0;
+    for (const Key& k : s_seen)
+        if (k.used && k.sender == sender && k.frame_no == frame_no && k.voice_id == voice_id) return true;
+    s_seen[s_next] = {sender, frame_no, voice_id, true};
+    s_next = (s_next + 1) % 32;
+    return false;
+}
+
 void handle_raw(Raw& r) {
     static Rx rx;  // radio task only: keep 1.5 KB buffer off stack
     wt::Header h;
@@ -374,6 +391,7 @@ void handle_raw(Raw& r) {
     rx.rx_us = r.rx_us;
     rx.hops = static_cast<uint8_t>(wt::kDefaultTtl - h.ttl);
     rx.rssi = r.rssi;
+    rx.noise_floor = r.noise_floor;
     memcpy(rx.mac, r.mac, 6);
     rx.relay_id = (rx.hops > 0) ? (static_cast<uint32_t>(r.mac[2]) << 24 |
                                    static_cast<uint32_t>(r.mac[3]) << 16 |
@@ -381,6 +399,9 @@ void handle_raw(Raw& r) {
                                    static_cast<uint32_t>(r.mac[5])) : 0;
     xSemaphoreTake(s_peers_mtx, portMAX_DELAY);
     bool accepted = s_peers.accept(h, rx.hops, r.rssi, now_ms(), r.mac, rx.relay_id);
+    if (accepted && rx.hops == 0) {
+        if (wt::Peer* p = s_peers.find(h.sender)) p->noise_floor = r.noise_floor;
+    }
     int num_peers = s_peers.count();
     xSemaphoreGive(s_peers_mtx);
     if (!accepted) return;
@@ -401,6 +422,12 @@ void handle_raw(Raw& r) {
             xSemaphoreTake(s_peers_mtx, portMAX_DELAY);
             do_relay = s_peers.should_relay(h.sender, r.rssi, now_ms());
             xSemaphoreGive(s_peers_mtx);
+        }
+        // A voice frame goes out twice (frame + resend copy): forward it only once, whichever copy
+        // arrives first, so relaying does not double the airtime.
+        if (do_relay && h.type == wt::MSG_AUDIO && rx.len >= 3) {
+            do_relay = !audio_relayed_before(h.sender, rx.plain[0],
+                                             static_cast<uint16_t>(rx.plain[1] | rx.plain[2] << 8));
         }
         if (do_relay) {
             r.data[3] = h.ttl - 1;
@@ -654,6 +681,9 @@ void set_repeater_mode(bool on) {
     }
 }
 
+void set_sim_loss(uint8_t percent) { s_sim_loss.store(percent > 90 ? 90 : percent); }
+uint8_t sim_loss() { return s_sim_loss.load(); }
+
 bool is_repeater_mode() {
     return s_repeater_mode;
 }
@@ -668,8 +698,9 @@ bool send_to(wt::MsgType type, const uint8_t* dest_mac, const uint8_t* plain, si
 
     wt::TxPriority prio = wt::classify_tx_priority(type, len);
 
-    // Bound real-time audio backlog to 3 frames (120 ms) so TX stalls never accumulate lag.
-    if (type == wt::MSG_AUDIO && uxQueueMessagesWaiting(s_txq_rt) >= 3) {
+    // Bound the real-time audio backlog (~2.5 frames of frame + resend packets, ~50 ms of air)
+    // so TX stalls never accumulate lag.
+    if (type == wt::MSG_AUDIO && uxQueueMessagesWaiting(s_txq_rt) >= 5) {
         return false;
     }
 

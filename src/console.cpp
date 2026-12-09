@@ -89,6 +89,11 @@ void print_signal_strength() {
             printf("    Uplink Return:    %3d%% (Uplink:   %4d dBm)\n", up_pct, p->uplink_rssi);
         }
         printf("    Link Margin:      +%.1f dB above -108 dBm sensitivity floor\n", p->rssi - (-108.0f));
+        if (p->noise_floor != 0 && p->hops == 0) {
+            // SNR is what decides decoding: a raised noise floor (headset/USB noise, busy channel)
+            // costs range exactly like a weaker signal does.
+            printf("    Noise / SNR:      floor %4d dBm, SNR %d dB\n", p->noise_floor, p->rssi - p->noise_floor);
+        }
         printf("    Routing Path:     %s\n", relay_str);
         printf("    Link Quality:     %s\n", quality);
         printf("    Last Heard:       %lu sec ago%s\n", (unsigned long)age_s,
@@ -286,6 +291,7 @@ void help() {
         "  log [X]    packet logger: csv, json, off\n"
         "  airtime    estimated airtime/duty per PHY rate (IMA ADPCM + v2 bulk)\n"
         "  vtest [S]  stream a test voice signal for S seconds (default 30; 'vtest stop')\n"
+        "  simloss N  bench test: drop N%% of received packets (0 = off, not saved)\n"
         "  vstat [reset] voice frames received: delivery %%, parity recovery, longest gap\n"
         "  name X     set this node's name\n"
         "  loop       loopback test\n"
@@ -498,6 +504,9 @@ void handle_line(char* line) {
             else
                 printf("vtest: could not start\n");
         }
+    } else if (!strncmp(line, "simloss", 7)) {
+        radio::set_sim_loss(static_cast<uint8_t>(atoi(line + 7)));
+        printf("simulated RX loss: %u%%\n", radio::sim_loss());
     } else if (!strncmp(line, "vstat", 5) && (line[5] == 0 || line[5] == ' ')) {
         if (!strcmp(line, "vstat reset")) {
             voice_test::reset_stats();

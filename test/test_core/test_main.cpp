@@ -320,8 +320,7 @@ void test_jitter_prebuffers_then_ends_after_silence() {
     int16_t out[kFrameSamples];
     jb.put(frame_payload(1, 100, b));
     TEST_ASSERT_FALSE(jb.pop(out));  // waiting for kTargetDepth frames
-    jb.put(frame_payload(1, 101, b));
-    jb.put(frame_payload(1, 102, b));
+    for (uint16_t no = 101; no < 100 + JitterBuffer::kTargetDepth; no++) jb.put(frame_payload(1, no, b));
     TEST_ASSERT_TRUE(jb.pop(out));
     int n = 0;
     while (jb.pop(out) && n < 100) n++;
@@ -349,13 +348,12 @@ void test_jitter_resync_after_long_gap_prebuffers_again() {
     JitterBuffer jb;
     uint8_t b[kAdpcmBytes];
     int16_t out[kFrameSamples];
-    for (uint16_t no = 0; no < 4; no++) jb.put(frame_payload(1, no, b));
+    for (uint16_t no = 0; no < JitterBuffer::kTargetDepth; no++) jb.put(frame_payload(1, no, b));
     TEST_ASSERT_TRUE(jb.pop(out));
     uint32_t lost0 = jb.lost();
     jb.put(frame_payload(1, 200, b));
     TEST_ASSERT_FALSE(jb.pop(out));  // pre-buffering again, not playing stale slots
-    jb.put(frame_payload(1, 201, b));
-    jb.put(frame_payload(1, 202, b));
+    for (uint16_t no = 201; no < 200 + JitterBuffer::kTargetDepth; no++) jb.put(frame_payload(1, no, b));
     for (uint16_t no = 200; no <= 202; no++) {
         TEST_ASSERT_TRUE(jb.pop(out));
         int16_t want[kFrameSamples];
@@ -836,7 +834,7 @@ void test_jitter_dynamic_depth_adapts() {
     uint8_t b[kAdpcmBytes];
     int16_t out[kFrameSamples];
     TEST_ASSERT_EQUAL(JitterBuffer::kTargetDepth, jb.target_depth());
-    // 60 clean frames -> should step down to kMinTargetDepth (1 = 40 ms)
+    // 60 clean frames -> stays at / steps down to kMinTargetDepth (room for resend copies)
     uint16_t no = 0;
     for (int i = 0; i < 60; i++) {
         jb.put(frame_payload(1, no++, b));
@@ -846,8 +844,7 @@ void test_jitter_dynamic_depth_adapts() {
     // Simulate a lost frame (skip no) -> pop remaining buffered frame, then hit lost frame
     no++;
     jb.put(frame_payload(1, no++, b));
-    jb.pop(out);
-    jb.pop(out);
+    for (int i = 0; i <= JitterBuffer::kMinTargetDepth; i++) jb.pop(out);  // play up to the hole
     TEST_ASSERT_GREATER_THAN(JitterBuffer::kMinTargetDepth, jb.target_depth());
 }
 
@@ -1906,6 +1903,84 @@ void test_stream_stats_counts_loss_recovery_and_gaps() {
     TEST_ASSERT_EQUAL_UINT32(100, t.lost());
 }
 
+void test_voice_sender_resend_order_delay_and_flush() {
+    VoiceSender tx(VoiceSender::Mode::Resend);
+    uint8_t d[kAdpcmBytes];
+    VoicePkt out[2];
+    auto frame = [&](uint8_t voice, uint16_t no) {
+        memset(d, no & 0xFF, sizeof d);
+        AudioPayload a;
+        a.voice_id = voice; a.frame_no = no; a.data = d; a.data_len = kAdpcmBytes;
+        return a;
+    };
+    // First kResendDelayFrames frames: only the frame itself.
+    for (uint16_t no = 10; no < 10 + kResendDelayFrames; no++) {
+        TEST_ASSERT_EQUAL(1, tx.on_frame(frame(1, no), out));
+        TEST_ASSERT_FALSE(out[0].redundant);
+    }
+    // Then: copy of frame (no - D) first, byte-identical to when it was sent, then the new frame.
+    for (uint16_t no = 10 + kResendDelayFrames; no < 30; no++) {
+        TEST_ASSERT_EQUAL(2, tx.on_frame(frame(1, no), out));
+        AudioPayload c, f;
+        TEST_ASSERT_TRUE(out[0].redundant);
+        TEST_ASSERT_FALSE(out[1].redundant);
+        TEST_ASSERT_TRUE(read_audio(out[0].data, out[0].len, c));
+        TEST_ASSERT_TRUE(read_audio(out[1].data, out[1].len, f));
+        TEST_ASSERT_EQUAL_UINT16(no - kResendDelayFrames, c.frame_no);
+        TEST_ASSERT_EQUAL_UINT16(no, f.frame_no);
+        TEST_ASSERT_EQUAL_UINT8((no - kResendDelayFrames) & 0xFF, c.data[0]);
+        TEST_ASSERT_EQUAL_size_t(kAudioHdr + kAdpcmBytes, out[0].len);
+    }
+    // End of the over: the last D frames' copies, oldest first.
+    VoicePkt p;
+    for (uint16_t no = 30 - kResendDelayFrames; no < 30; no++) {
+        TEST_ASSERT_EQUAL(1, tx.flush(p));
+        AudioPayload c;
+        TEST_ASSERT_TRUE(read_audio(p.data, p.len, c));
+        TEST_ASSERT_EQUAL_UINT16(no, c.frame_no);
+    }
+    TEST_ASSERT_EQUAL(0, tx.flush(p));
+
+    // A new over (voice_id) never resends frames of the previous one.
+    tx.on_frame(frame(1, 40), out);
+    TEST_ASSERT_EQUAL(1, tx.on_frame(frame(2, 0), out));
+    TEST_ASSERT_EQUAL(1, tx.on_frame(frame(2, 1), out));
+
+    // Parity mode: frame, and every second frame a parity packet after it.
+    VoiceSender px(VoiceSender::Mode::Parity);
+    TEST_ASSERT_EQUAL(1, px.on_frame(frame(3, 0), out));
+    TEST_ASSERT_EQUAL(2, px.on_frame(frame(3, 1), out));
+    TEST_ASSERT_EQUAL(MSG_AUDIO, out[0].type);
+    TEST_ASSERT_EQUAL(MSG_AUDIO_FEC, out[1].type);
+    TEST_ASSERT_TRUE(out[1].redundant);
+    TEST_ASSERT_EQUAL(0, px.flush(p));
+}
+
+// A frame lost on air is still played in order when its resend copy arrives 3 frames later
+// (sent just before frame lost+3). Control run without the copy: the frame is lost.
+uint32_t jitter_loss_with_copy(bool copy) {
+    JitterBuffer jb;
+    uint8_t b[kAdpcmBytes];
+    int16_t out[kFrameSamples];
+    uint16_t no = 0;
+    for (int i = 0; i < 20; i++) { jb.put(frame_payload(1, no++, b)); jb.pop(out); }
+    uint16_t lost = no++;  // the original never arrives
+    jb.pop(out);
+    for (int i = 1; i <= kResendDelayFrames; i++) {
+        if (copy && i == kResendDelayFrames) jb.put(frame_payload(1, lost, b));
+        jb.put(frame_payload(1, no++, b));
+        jb.pop(out);
+    }
+    for (int i = 0; i < 10; i++) { jb.put(frame_payload(1, no++, b)); jb.pop(out); }
+    TEST_ASSERT_EQUAL_UINT32(0, jb.late());
+    return jb.lost();
+}
+
+void test_jitter_plays_frame_filled_by_late_resend_copy() {
+    TEST_ASSERT_EQUAL_UINT32(0, jitter_loss_with_copy(true));
+    TEST_ASSERT_EQUAL_UINT32(1, jitter_loss_with_copy(false));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_adpcm_roundtrip_snr);
@@ -1988,5 +2063,7 @@ int main() {
     RUN_TEST(test_adaptive_rate_falls_back_when_direct_link_goes_quiet);
     RUN_TEST(test_fec_pairer_pairs_frames_and_parity_recovers_either);
     RUN_TEST(test_stream_stats_counts_loss_recovery_and_gaps);
+    RUN_TEST(test_voice_sender_resend_order_delay_and_flush);
+    RUN_TEST(test_jitter_plays_frame_filled_by_late_resend_copy);
     return UNITY_END();
 }

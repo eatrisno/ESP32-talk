@@ -1,11 +1,14 @@
 #pragma once
 // Per-talker jitter buffer. Frames are placed by frame number, so out-of-order and
-// duplicate packets are handled. A missing frame is concealed (last frame faded out),
-// and the play-out depth adapts slowly to keep the two nodes' clocks from drifting apart.
+// duplicate packets are handled. A missing frame is concealed by wt::Plc (pitch-synchronous
+// repetition), and the play-out depth adapts slowly to keep the two nodes' clocks from drifting
+// apart. The depth never drops below kResendDelayFrames + 1, so a frame's delayed resend copy
+// still arrives before its playout turn.
 #include <cstddef>
 #include <cstdint>
 
 #include "adpcm.hpp"
+#include "plc.hpp"
 #include "protocol.hpp"
 
 #ifdef ESP_PLATFORM
@@ -19,9 +22,9 @@ namespace wt {
 class JitterBuffer {
 public:
     static constexpr int kSlots = 16;          // 640 ms of capacity
-    static constexpr int kMinTargetDepth = 1;  // 40 ms on clean links
-    static constexpr int kTargetDepth = 2;     // 80 ms initial/default start-up delay
-    static constexpr int kMaxTargetDepth = 4;  // 160 ms ceiling under jitter/loss
+    static constexpr int kMinTargetDepth = kResendDelayFrames + 1;  // 160 ms: resend copies in time
+    static constexpr int kTargetDepth = kMinTargetDepth;            // start-up delay
+    static constexpr int kMaxTargetDepth = kMinTargetDepth + 2;     // 240 ms ceiling under jitter
 
     void reset(bool keep_target = false);
     // Stores a received ADPCM audio frame (decoded lazily on pop_slot).
@@ -59,8 +62,7 @@ private:
     int      over_ = 0;        // consecutive pops with the buffer above target
     int      target_depth_ = kTargetDepth;
     int      clean_frames_ = 0;
-    int16_t  last_[kFrameSamples] = {};
-    int16_t  tail_ = 0;        // last sample sent to the output
+    Plc      plc_;
     uint32_t lost_ = 0, late_ = 0, underruns_ = 0, drift_skips_ = 0;
     uint8_t  voice_id_ = 0;
 };

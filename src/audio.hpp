@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #include "protocol.hpp"
+#include "voice_link.hpp"
 #include "voice_prompts.hpp"
 
 namespace audio {
@@ -48,6 +49,11 @@ bool prompt_busy();
 // From the radio task.
 void on_audio(uint32_t sender, const wt::AudioPayload& a);
 void on_fec(uint32_t sender, const wt::AudioFecPayload& f);
+
+// Sends one encoded frame with its redundancy (cfg::kVoiceRedundancy). Returns true if the frame
+// itself was queued. end_over() sends the resend copies still owed when an over ends.
+bool send_voice(wt::VoiceSender& tx, const wt::AudioPayload& a);
+void end_over(wt::VoiceSender& tx);
 void clear_talker(uint32_t sender);
 
 struct Stats {

@@ -1,6 +1,7 @@
 #pragma once
 // Board pins and tunables. Everything a builder may want to change is here.
 #include "driver/gpio.h"
+#include "voice_link.hpp"
 
 namespace cfg {
 
@@ -24,7 +25,10 @@ constexpr int8_t  kTxPowerQdBm = 84;            // 21 dBm (clamped to 20 dBm / 1
 // Send at Espressif LR 250 kbit/s instead of 6 Mbit/s OFDM. Gives up to ~108 dBm sensitivity
 // (vs -90 dBm on OFDM) for dramatically improved range through obstacles and distance.
 constexpr bool    kLongRange = true;
-constexpr bool    kUseFEC = true;              // XOR parity across frame pairs for packet loss recovery (always on)
+// Voice redundancy: Resend = every frame again 3 frames (120 ms) later, 2x packets; Parity = XOR of
+// frame pairs, 1.5x packets. Resend leaves ~7% of frames missing at the edge vs ~17% for parity
+// (test/test_quality). Receivers handle both, so mixed firmware interoperates.
+constexpr wt::VoiceSender::Mode kVoiceRedundancy = wt::VoiceSender::Mode::Resend;
 // Default for the adaptive PHY rate. Off = stay on robust LR 250k (voice is broadcast with no
 // ACK/retry, so the controller cannot see voice loss and promoted to faster, shorter-range rates).
 constexpr bool    kAdaptiveRateDefault = false;

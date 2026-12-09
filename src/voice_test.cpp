@@ -5,6 +5,7 @@
 #include <cstdio>
 
 #include "adpcm.hpp"
+#include "audio.hpp"
 #include "config.hpp"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
@@ -31,10 +32,10 @@ void gen_task(void*) {
         pcm[i] = static_cast<int16_t>(3000.f * sinf(2.f * 3.14159265f * 400.f * i / 8000.f));
 
     wt::AdpcmState enc;
-    wt::FecPairer fec;
+    wt::VoiceSender tx(cfg::kVoiceRedundancy);
     uint8_t voice_id = static_cast<uint8_t>(esp_random());
     uint16_t frame_no = static_cast<uint16_t>(esp_random());
-    uint32_t sent = 0, rejected = 0, parity = 0;
+    uint32_t sent = 0, rejected = 0;
     const uint32_t t_start = now_ms();
     TickType_t wake = xTaskGetTickCount();
 
@@ -48,23 +49,16 @@ void gen_task(void*) {
         a.data_len = wt::adpcm_encode(pcm, wt::kFrameSamples, bytes, enc);
         a.data = bytes;
 
-        uint8_t pkt[wt::kMaxPlainV1];
-        size_t len = wt::write_audio(a, pkt, sizeof pkt);
-        if (radio::send(wt::MSG_AUDIO, pkt, len)) sent++;
+        if (audio::send_voice(tx, a)) sent++;  // same packets as live talk
         else rejected++;
-
-        wt::AudioFecPayload fp;
-        if (cfg::kUseFEC && fec.push(a, fp)) {
-            uint8_t fpkt[wt::kMaxPlainV1];
-            size_t flen = wt::write_audio_fec(fp, fpkt, sizeof fpkt);
-            if (flen > 0 && radio::send(wt::MSG_AUDIO_FEC, fpkt, flen)) parity++;
-        }
         vTaskDelayUntil(&wake, pdMS_TO_TICKS(wt::kFrameMs));
     }
 
-    printf("vtest done: %lu ms, %lu voice frames queued, %lu rejected (TX backlog), %lu parity frames\n",
+    audio::end_over(tx);
+    printf("vtest done: %lu ms, %lu voice frames queued, %lu rejected (TX backlog), redundancy: %s\n",
            (unsigned long)(now_ms() - t_start), (unsigned long)sent, (unsigned long)rejected,
-           (unsigned long)parity);
+           cfg::kVoiceRedundancy == wt::VoiceSender::Mode::Resend ? "resend +3 frames"
+           : cfg::kVoiceRedundancy == wt::VoiceSender::Mode::Parity ? "XOR parity" : "none");
     s_running = false;
     vTaskDelete(nullptr);
 }
@@ -118,10 +112,11 @@ void print_stats() {
         printf("vstat: no voice frames received yet (run 'vtest <s>' on the other node)\n");
         return;
     }
-    printf("vstat from %08lx: expected %lu  received %lu  parity-recovered %lu  lost %lu  dup %lu\n"
-           "       delivery %.1f%% raw, %.1f%% after parity  (longest gap %u frames = %u ms)\n",
+    printf("vstat from %08lx: expected %lu  received %lu (late copy %lu)  parity-recovered %lu  lost %lu  dup %lu\n"
+           "       delivery %.1f%% (late copies included), %.1f%% after parity  (longest gap on arrival %u frames = %u ms)\n",
            (unsigned long)sender, (unsigned long)st.expected(), (unsigned long)st.received(),
-           (unsigned long)st.recovered(), (unsigned long)st.lost(), (unsigned long)st.duplicates(),
+           (unsigned long)st.filled_late(), (unsigned long)st.recovered(), (unsigned long)st.lost(),
+           (unsigned long)st.duplicates(),
            st.pdr_raw(), st.pdr_fec(), st.max_gap(),
            static_cast<unsigned>(st.max_gap() * wt::kFrameMs));
 }

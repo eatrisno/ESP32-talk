@@ -29,6 +29,7 @@ struct Peer {
     uint32_t last_direct_ms = 0;// Timestamp of last direct packet
     int8_t   relay_rssi = 0;    // RSSI from relay when heard via relay
     uint16_t voltage_mv = 0;    // Peer supply/battery voltage in mV (0 = N/A)
+    int8_t   noise_floor = 0;   // receiver noise floor (dBm) when this peer was last heard directly
     bool     pinned = false;    // paired peers survive LRU eviction and timeout pruning
     ReplayWindow replay;
 };

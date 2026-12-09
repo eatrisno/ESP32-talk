@@ -22,8 +22,7 @@ void JitterBuffer::reset(bool keep_target) {
     over_ = 0;
     clean_frames_ = 0;
     if (!keep_target) target_depth_ = kTargetDepth;
-    tail_ = 0;
-    memset(last_, 0, sizeof(last_));
+    plc_.reset();
 }
 
 void JitterBuffer::put(const AudioPayload& a) {
@@ -121,16 +120,7 @@ bool IRAM_ATTR JitterBuffer::pop(int16_t* out) {
 bool IRAM_ATTR JitterBuffer::pop_slot(Slot& s, int16_t* out) {
     AdpcmState st = s.enc_state;
     adpcm_decode(s.adpcm, kAdpcmBytes, out, st);
-    if (concealed_ > 0) {
-        const size_t kFade = kFrameSamples / 8;
-        const float inv = 1.f / static_cast<float>(kFade + 1);
-        for (size_t i = 0; i < kFade; i++) {
-            float a = static_cast<float>(i + 1) * inv;
-            out[i] = static_cast<int16_t>(out[i] * a + tail_ * (1.f - a));
-        }
-    }
-    memcpy(last_, out, kFrameSamples * sizeof(int16_t));
-    tail_ = out[kFrameSamples - 1];
+    plc_.good(out);
     s.full = false;
     concealed_ = 0;
     next_++;
@@ -139,21 +129,7 @@ bool IRAM_ATTR JitterBuffer::pop_slot(Slot& s, int16_t* out) {
 
 void IRAM_ATTR JitterBuffer::conceal(int16_t* out) {
     concealed_++;
-    if (concealed_ == 1) {
-        const float inv_n = 1.f / static_cast<float>(kFrameSamples);
-        const float inv_8 = 8.f / static_cast<float>(kFrameSamples);
-        const size_t kBlend = kFrameSamples / 8;
-        for (size_t i = 0; i < kFrameSamples; i++) {
-            float g = 1.f - static_cast<float>(i + 1) * inv_n;
-            float x = i < kBlend
-                          ? tail_ + (last_[i] - tail_) * (static_cast<float>(i + 1) * inv_8)
-                          : last_[i];
-            out[i] = static_cast<int16_t>(x * g);
-        }
-    } else {
-        memset(out, 0, kFrameSamples * sizeof(int16_t));
-    }
-    tail_ = out[kFrameSamples - 1];
+    plc_.conceal(out);
 }
 
 bool JitterBuffer::has_frame(uint16_t frame_no) const {

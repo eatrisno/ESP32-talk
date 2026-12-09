@@ -15,6 +15,7 @@ struct Rx {
     uint64_t   rx_us;         // esp_timer_get_time() captured in Wi-Fi on_recv()
     uint8_t    hops;          // kDefaultTtl - ttl
     int8_t     rssi;
+    int8_t     noise_floor;   // dBm, our receiver's noise floor for this frame
     uint8_t    mac[6];        // 6-byte source MAC of transmitter (direct peer or relay)
     uint32_t   relay_id;      // 0 if direct, or ID of intermediate relay node
     uint8_t    plain[wt::kMaxPlain];
@@ -78,6 +79,9 @@ LogMode log_mode();
 bool pop_log_event(LogEvent& out);
 
 void set_repeater_mode(bool on);
+// Bench test only: drop this percentage of received frames at random (0 = off, not saved).
+void set_sim_loss(uint8_t percent);
+uint8_t sim_loss();
 bool is_repeater_mode();
 
 // Encrypts and transmits via High / Real-time / Bulk priority queues. Safe from any task.

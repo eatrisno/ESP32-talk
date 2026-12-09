@@ -1,6 +1,7 @@
 #pragma once
 // Voice-stream helpers shared by the mic path and the field-test generator:
-//   FecPairer   - sender side: pairs consecutive ADPCM frames and produces their XOR parity.
+//   VoiceSender - sender side: the packets to send per frame (frame + delayed resend, or parity).
+//   FecPairer   - pairs consecutive ADPCM frames and produces their XOR parity.
 //   StreamStats - receiver side: delivery accounting for one voice stream (frames expected,
 //                 received, recovered by parity, lost, longest gap) over a 64-frame window.
 #include <cstddef>
@@ -27,6 +28,38 @@ private:
     uint8_t  parity_[kAdpcmBytes] = {};
 };
 
+// One packet to put on air.
+struct VoicePkt {
+    MsgType type = MSG_AUDIO;
+    bool    redundant = false;  // a resend copy or parity, not the new frame itself
+    uint8_t len = 0;
+    uint8_t data[kAudioHdr + kAdpcmBytes > kFecHdr + kAdpcmBytes ? kAudioHdr + kAdpcmBytes
+                                                                 : kFecHdr + kAdpcmBytes] = {};
+};
+
+// Turns each encoded voice frame into the packets to transmit, with the redundancy scheme:
+//   Resend: the frame now, plus an unchanged copy of the frame kResendDelayFrames back
+//           (copy first, so it reaches the receiver before that frame's playout turn).
+//   Parity: the frame, plus the XOR parity of each pair of frames (older firmware's scheme).
+class VoiceSender {
+public:
+    enum class Mode : uint8_t { None, Parity, Resend };
+    explicit VoiceSender(Mode m = Mode::Resend) : mode_(m) {}
+    void reset();
+    // Packets for this frame, in send order. Returns how many were written to out[0..1].
+    int on_frame(const AudioPayload& a, VoicePkt out[2]);
+    // After the last frame of an over: the copies still owed, oldest first (0 when none left).
+    int flush(VoicePkt& out);
+
+private:
+    Mode mode_;
+    VoicePkt ring_[kResendDelayFrames];
+    int count_ = 0;  // frames stored (<= kResendDelayFrames)
+    int head_ = 0;   // slot of the oldest stored frame
+    uint8_t voice_ = 0;
+    FecPairer fec_;
+};
+
 class StreamStats {
 public:
     void reset() { *this = StreamStats(); }
@@ -39,6 +72,7 @@ public:
     uint32_t received() const { return received_; }
     uint32_t recovered() const { return recovered_; }
     uint32_t duplicates() const { return dups_; }
+    uint32_t filled_late() const { return late_; }  // arrived after newer frames (resend copy / reorder)
     uint32_t lost() const {
         uint32_t got = received_ + recovered_;
         return expected_ > got ? expected_ - got : 0;
@@ -59,7 +93,7 @@ private:
     bool     started_ = false;
     uint16_t newest_ = 0;
     uint64_t bits_ = 0;  // bit i: frame (newest_ - i) received or recovered
-    uint32_t expected_ = 0, received_ = 0, recovered_ = 0, dups_ = 0;
+    uint32_t expected_ = 0, received_ = 0, recovered_ = 0, dups_ = 0, late_ = 0;
     uint16_t max_gap_ = 0;
 };
 

@@ -21,6 +21,26 @@
 #include "voice_link.hpp"
 
 namespace audio {
+
+// Puts one frame's packets on air (the frame, plus a delayed resend or parity).
+bool send_voice(wt::VoiceSender& tx, const wt::AudioPayload& a) {
+    wt::VoicePkt pkts[2];
+    int n = tx.on_frame(a, pkts);
+    bool frame_ok = false;
+    for (int i = 0; i < n; i++) {
+        bool ok = radio::send(pkts[i].type, pkts[i].data, pkts[i].len);
+        if (!pkts[i].redundant) frame_ok = ok;
+    }
+    return frame_ok;
+}
+
+// End of an over: send the resend copies still owed, then forget them.
+void end_over(wt::VoiceSender& tx) {
+    wt::VoicePkt p;
+    while (tx.flush(p)) radio::send(p.type, p.data, p.len);
+    tx.reset();
+}
+
 namespace {
 
 struct Talker {
@@ -45,6 +65,7 @@ Stats s_stats;
 
 uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
 
+
 // --- mic -> radio (1 x 40 ms IMA ADPCM frame per packet, <=250 B OTA) ------------------
 
 void mic_task(void*) {
@@ -52,7 +73,7 @@ void mic_task(void*) {
     static int16_t mono[1024];
     static int16_t v8[512];
     static int16_t frame[wt::kFrameSamples];
-    static wt::FecPairer fec;  // pairs consecutive frames and emits their XOR parity
+    static wt::VoiceSender tx(cfg::kVoiceRedundancy);  // frame + delayed resend (or parity)
     size_t fill = 0;
     wt::Resampler rs;
     wt::DcBlocker dc;
@@ -79,7 +100,7 @@ void mic_task(void*) {
                 s_sending = false;
                 voice_id++;
                 enc = wt::AdpcmState();
-                fec.reset();
+                end_over(tx);
             }
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
@@ -163,7 +184,7 @@ void mic_task(void*) {
                     if (was_sending) {
                         was_sending = false;
                         s_sending = false;
-                        fec.reset();
+                        end_over(tx);
                     }
                     continue;
                 }
@@ -186,18 +207,9 @@ void mic_task(void*) {
                 xSemaphoreGive(s_mtx);
                 continue;
             }
-            uint8_t pkt[wt::kMaxPlainV1];
-            size_t len = wt::write_audio(a, pkt, sizeof pkt);
-            if (radio::send(wt::MSG_AUDIO, pkt, len)) s_stats.frames_sent++;
-
-            // Parity for every pair of frames (+50% airtime). Always on: while walking, peer RSSI is
-            // only refreshed by sparse beacons, so gating it on "weak peer" reacted too late.
-            wt::AudioFecPayload fp;
-            if (cfg::kUseFEC && fec.push(a, fp)) {
-                uint8_t fpkt[wt::kMaxPlainV1];
-                size_t flen = wt::write_audio_fec(fp, fpkt, sizeof fpkt);
-                if (flen > 0) radio::send(wt::MSG_AUDIO_FEC, fpkt, flen);
-            }
+            // Redundancy is always on: while walking, peer RSSI is only refreshed by sparse
+            // beacons, so switching it on for "weak peers" only reacted too late.
+            if (send_voice(tx, a)) s_stats.frames_sent++;
         }
         if (!active && was_sending && tail_frames_left <= 0) {
             was_sending = false;
@@ -205,7 +217,7 @@ void mic_task(void*) {
             tail_frames_left = 0;
             voice_id++;
             enc = wt::AdpcmState();
-            fec.reset();
+            end_over(tx);
         }
         s_stats.agc_gain = agc.gain();
         s_stats.noise_floor = gate.noise_floor();

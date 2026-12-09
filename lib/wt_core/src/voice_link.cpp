@@ -32,6 +32,50 @@ bool FecPairer::push(const AudioPayload& a, AudioFecPayload& out) {
     return true;
 }
 
+void VoiceSender::reset() {
+    count_ = 0;
+    head_ = 0;
+    fec_.reset();
+}
+
+int VoiceSender::on_frame(const AudioPayload& a, VoicePkt out[2]) {
+    if (count_ > 0 && a.voice_id != voice_) reset();  // a new over: copies of the old one are moot
+    voice_ = a.voice_id;
+    int n = 0;
+    if (mode_ == Mode::Resend && count_ == kResendDelayFrames) {
+        out[n] = ring_[head_];  // oldest stored frame goes out first
+        out[n++].redundant = true;
+        count_--;
+        head_ = (head_ + 1) % kResendDelayFrames;
+    }
+    VoicePkt& f = out[n++];
+    f.type = MSG_AUDIO;
+    f.redundant = false;
+    f.len = static_cast<uint8_t>(write_audio(a, f.data, sizeof f.data));
+    if (mode_ == Mode::Resend) {
+        ring_[(head_ + count_) % kResendDelayFrames] = f;
+        count_++;
+    } else if (mode_ == Mode::Parity) {
+        AudioFecPayload fp;
+        if (fec_.push(a, fp)) {
+            VoicePkt& p = out[n++];
+            p.type = MSG_AUDIO_FEC;
+            p.redundant = true;
+            p.len = static_cast<uint8_t>(write_audio_fec(fp, p.data, sizeof p.data));
+        }
+    }
+    return n;
+}
+
+int VoiceSender::flush(VoicePkt& out) {
+    if (count_ == 0) return 0;
+    out = ring_[head_];
+    out.redundant = true;
+    count_--;
+    head_ = (head_ + 1) % kResendDelayFrames;
+    return 1;
+}
+
 void StreamStats::advance_to(uint16_t frame_no) {
     if (!started_) {
         started_ = true;
@@ -57,6 +101,7 @@ void StreamStats::on_frame(uint16_t frame_no) {
     }
     set(back);
     received_++;
+    if (back > 0) late_++;
     if (back == 0) {
         // Missing run just before the newest frame (positions before the stream start excluded).
         uint16_t run = 0;
