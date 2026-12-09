@@ -70,12 +70,26 @@ Needs [PlatformIO](https://platformio.org/). The first build downloads ESP-IDF a
 
 ```bash
 # set your own network key once, the same on every node (32 hex characters)
-export PLATFORMIO_BUILD_FLAGS='-DWT_NETWORK_KEY_HEX=\"'$(openssl rand -hex 16)'\"'
+cp secrets.ini.example secrets.ini      # git ignores secrets.ini
+openssl rand -hex 16                    # put the result in secrets.ini
 pio run -e esp32s3 -t upload -t monitor
 ```
 
-Without `WT_NETWORK_KEY_HEX` the build uses a public default key, so anyone running this firmware can listen.
-The build prints a warning and the device logs one at every boot when that happens.
+Without a key in `secrets.ini` the build uses a public default key, so anyone running this firmware can listen.
+The build prints a warning and the device logs one at every boot when that happens. Pairing only selects
+which nodes are listened to; the key is what keeps others out, so keep it out of git.
+
+Set `WT_COUNTRY` in `platformio.ini` to the country the radios are used in. Channels are limited to 1–13.
+
+### After a reset in the field
+
+The console command `s` shows why the node last booted, how many times it has reset by itself (panic,
+watchdog, brownout) and whether a core dump of the last panic is stored. To read the dump:
+
+```bash
+esptool.py read_flash 0x3E0000 0x20000 core.bin
+esp-coredump info_corefile -t raw -c core.bin .pio/build/esp32s3/firmware.elf   # pip install esp-coredump
+```
 
 Every node must run this firmware: the packet format (v3) does not work with the old 2.x Arduino firmware.
 

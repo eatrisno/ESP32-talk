@@ -57,6 +57,8 @@ void on_audio(uint32_t sender, const wt::AudioPayload& a);
 bool send_voice(wt::VoiceSender& tx, const wt::VoiceFrame& f);
 void end_over(wt::VoiceSender& tx);
 void clear_talker(uint32_t sender);
+// The sender released PTT: plays the roger beep once its buffered voice has played out.
+void over_ended(uint32_t sender);
 
 struct Stats {
     uint32_t frames_sent, frames_gated, frames_played, lost, late, mic_bytes,

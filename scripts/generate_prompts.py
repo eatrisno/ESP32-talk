@@ -79,6 +79,10 @@ PROMPT_MAP = [
     ('PROMPT_NUM_11',                'eleven.wav'),
     ('PROMPT_NUM_12',                'twelve.wav'),
     ('PROMPT_NUM_13',                'thirteen.wav'),
+
+    # Menu (appended: keeps earlier ids stable)
+    ('PROMPT_RADAR',                 'radar.wav'),
+    ('PROMPT_EXIT',                  'exit.wav'),
 ]
 
 TARGET_SR = 8000

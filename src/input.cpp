@@ -74,9 +74,8 @@ void handle_press(wt::Press p, int which) {
             else if (p == wt::Press::Long) net_ctrl::send_ping();
             return;
         }
-        if (p == wt::Press::Hold) menu::exit(true);
-        else if (p == wt::Press::Click) menu::next();
-        else if (p == wt::Press::Long) menu::action();
+        if (p == wt::Press::Click) menu::next();
+        else if (p == wt::Press::Long) menu::select();   // fires while held: no release timing
         return;
     }
 
@@ -114,13 +113,14 @@ void handle_press(wt::Press p, int which) {
         return;
     }
 
+    if (p != wt::Press::Click) return;  // long/hold on the volume buttons do nothing (yet)
     if (which == 1) {
         if (menu::active()) menu::prev();
-        else if (p == wt::Press::Click) net_ctrl::volume_step(+10);
+        else net_ctrl::volume_step(+10);
     }
     if (which == 2) {
         if (menu::active()) menu::next();
-        else if (p == wt::Press::Click) net_ctrl::volume_step(-10);
+        else net_ctrl::volume_step(-10);
     }
 }
 

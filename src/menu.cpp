@@ -4,7 +4,7 @@
 
 #include "audio.hpp"
 #include "board_io.hpp"
-#include "net_ctrl.hpp"
+#include "menu_nav.hpp"
 #include "pairing.hpp"
 #include "range_walk.hpp"
 #include "voicemail.hpp"
@@ -12,296 +12,236 @@
 namespace menu {
 namespace {
 
-enum MenuItem : uint8_t {
-    MENU_VOICE_NOTE = 0,
-    MENU_WALK,
-    MENU_PAIR,
-    MENU_CONFIG,
-    MENU_COUNT
-};
+using Nav = wt::MenuNav;
+using Level = Nav::Level;
+using Action = Nav::Action;
 
-enum MenuLevel : uint8_t {
-    MENU_LEVEL_MAIN = 0,
-    MENU_LEVEL_VOICEMAIL,
-    MENU_LEVEL_INBOX,
-    MENU_LEVEL_INBOX_ACTION,
-    MENU_LEVEL_PAIR,
-    MENU_LEVEL_CONFIG,
-    MENU_LEVEL_CONFIG_AUDIO
-};
-
-enum CfgMenuItem : uint8_t { CFG_AUDIO = 0, CFG_COUNT };
-enum AudioModeItem : uint8_t { AUDIO_MODE_1 = 0, AUDIO_MODE_COUNT };
-enum PairMenuItem : uint8_t { PAIR_MENU_JOIN = 0, PAIR_MENU_CLEAR, PAIR_MENU_COUNT };
-enum VmMenuItem : uint8_t { VM_MENU_RECORD = 0, VM_MENU_INBOX, VM_MENU_DELETE_ALL, VM_MENU_COUNT };
-enum InboxActionItem : uint8_t { INBOX_ACT_DELETE = 0, INBOX_ACT_CANCEL, INBOX_ACT_COUNT };
-
-bool s_active = false;
-MenuLevel s_level = MENU_LEVEL_MAIN;
-MenuItem s_item = MENU_VOICE_NOTE;
-VmMenuItem s_vm_item = VM_MENU_RECORD;
-InboxActionItem s_inbox_act = INBOX_ACT_DELETE;
-PairMenuItem s_pair_item = PAIR_MENU_JOIN;
-CfgMenuItem s_cfg_item = CFG_AUDIO;
-AudioModeItem s_audio_mode = AUDIO_MODE_1;
+Nav s_nav;
 uint32_t s_last_activity_ms = 0;
+constexpr uint32_t kIdleExitMs = 60000;
+constexpr int kVolStep = 10;
 
-template <typename EnumT>
-EnumT wrap_step(EnumT val, int count, int delta) {
-    int n = (static_cast<int>(val) + delta + count) % count;
-    return static_cast<EnumT>(n);
-}
+const wt::PromptId kNumbers[] = {wt::PROMPT_NUM_1, wt::PROMPT_NUM_2, wt::PROMPT_NUM_3, wt::PROMPT_NUM_4,
+                                 wt::PROMPT_NUM_5, wt::PROMPT_NUM_6, wt::PROMPT_NUM_7, wt::PROMPT_NUM_8,
+                                 wt::PROMPT_NUM_9, wt::PROMPT_NUM_10};
 
-void announce_current_item() {
-    audio::prompt_clear();
-    switch (s_level) {
-        case MENU_LEVEL_MAIN:
-            switch (s_item) {
-                case MENU_VOICE_NOTE: audio::prompt(wt::PROMPT_MENU_VOICE_NOTE); break;
-                case MENU_WALK:       audio::prompt(range_walk::walk_mode() ? wt::PROMPT_WALK_ON : wt::PROMPT_WALK_OFF); break;
-                case MENU_PAIR:       audio::prompt(wt::PROMPT_MENU_PAIR); break;
-                case MENU_CONFIG:     audio::prompt(wt::PROMPT_MENU_CONFIG); break;
-                default: break;
-            }
-            break;
-        case MENU_LEVEL_VOICEMAIL:
-            switch (s_vm_item) {
-                case VM_MENU_RECORD:     audio::prompt(wt::PROMPT_VM_RECORD); break;
-                case VM_MENU_INBOX:      audio::prompt(wt::PROMPT_VM_INBOX); break;
-                case VM_MENU_DELETE_ALL: audio::prompt(wt::PROMPT_VM_DELETE_ALL); break;
-                default: break;
-            }
-            break;
-        case MENU_LEVEL_INBOX_ACTION:
-            audio::prompt(s_inbox_act == INBOX_ACT_DELETE ? wt::PROMPT_VM_DELETE : wt::PROMPT_VM_CANCEL);
-            break;
-        case MENU_LEVEL_PAIR:
-            audio::prompt(s_pair_item == PAIR_MENU_JOIN ? wt::PROMPT_MENU_PAIR : wt::PROMPT_VM_DELETE_ALL);
-            break;
-        case MENU_LEVEL_CONFIG:
-            if (s_cfg_item == CFG_AUDIO) audio::prompt(wt::PROMPT_CFG_AUDIO);
-            break;
-        case MENU_LEVEL_CONFIG_AUDIO:
-            audio::prompt(wt::PROMPT_AUDIO_MODE1);
-            break;
-        default:
-            break;
+const char* level_name(Level l) {
+    switch (l) {
+        case Level::Main: return "Menu";
+        case Level::Voicemail: return "Menu > Voice note";
+        case Level::Inbox: return "Menu > Voice note > Inbox";
+        case Level::InboxAction: return "Menu > Voice note > Inbox > Message";
+        case Level::Pair: return "Menu > Pair";
+        case Level::Config: return "Menu > Config";
+        case Level::PromptVolume: return "Menu > Config > Prompt volume";
+        case Level::Confirm: return "Confirm";
+        default: return "";
     }
 }
 
-void step(int delta) {
+// Prompt volume 10..100 % in steps of 10, spoken as "one".."ten".
+void say_volume() {
+    int v = audio::prompt_volume() / kVolStep;
+    v = v < 1 ? 1 : (v > 10 ? 10 : v);
+    audio::prompt(kNumbers[v - 1]);
+    printf("[%s] %u%%\n", level_name(Level::PromptVolume), audio::prompt_volume());
+}
+
+void announce(bool clear = true) {
+    if (clear) audio::prompt_clear();
+    const char* label = "";
+    switch (s_nav.level()) {
+        case Level::Main:
+            switch (s_nav.item()) {
+                case Nav::M_VOICE_NOTE: audio::prompt(wt::PROMPT_MENU_VOICE_NOTE); label = "Voice note"; break;
+                case Nav::M_RADAR: audio::prompt(wt::PROMPT_RADAR); label = "Radar (who is around)"; break;
+                case Nav::M_WALK:
+                    audio::prompt(range_walk::walk_mode() ? wt::PROMPT_WALK_ON : wt::PROMPT_WALK_OFF);
+                    label = range_walk::walk_mode() ? "Walk mode (on)" : "Walk mode (off)";
+                    break;
+                case Nav::M_PAIR: audio::prompt(wt::PROMPT_MENU_PAIR); label = "Pair"; break;
+                case Nav::M_CONFIG: audio::prompt(wt::PROMPT_MENU_CONFIG); label = "Config"; break;
+                case Nav::M_EXIT: audio::prompt(wt::PROMPT_EXIT); label = "Exit (close menu)"; break;
+            }
+            break;
+        case Level::Voicemail:
+            switch (s_nav.item()) {
+                case Nav::VM_RECORD: audio::prompt(wt::PROMPT_VM_RECORD); label = "Record"; break;
+                case Nav::VM_INBOX: audio::prompt(wt::PROMPT_VM_INBOX); label = "Inbox"; break;
+                case Nav::VM_DELETE_ALL: audio::prompt(wt::PROMPT_VM_DELETE_ALL); label = "Delete all voice notes"; break;
+                case Nav::VM_EXIT: audio::prompt(wt::PROMPT_EXIT); label = "Exit (back)"; break;
+            }
+            break;
+        case Level::InboxAction:
+            audio::prompt(s_nav.item() == Nav::IA_DELETE ? wt::PROMPT_VM_DELETE : wt::PROMPT_EXIT);
+            label = s_nav.item() == Nav::IA_DELETE ? "Delete this message" : "Exit (leave inbox)";
+            break;
+        case Level::Pair:
+            if (s_nav.item() == Nav::P_JOIN) { audio::prompt(wt::PROMPT_MENU_PAIR); label = "Pair / add node"; }
+            else if (s_nav.item() == Nav::P_CLEAR) { audio::prompt(wt::PROMPT_VM_DELETE_ALL); label = "Delete all pairings (open mesh)"; }
+            else { audio::prompt(wt::PROMPT_EXIT); label = "Exit (back)"; }
+            break;
+        case Level::Config:
+            if (s_nav.item() == Nav::C_AUDIO) { audio::prompt(wt::PROMPT_CFG_AUDIO); label = "Audio: prompt volume"; }
+            else { audio::prompt(wt::PROMPT_EXIT); label = "Exit (back)"; }
+            break;
+        case Level::PromptVolume: say_volume(); return;
+        case Level::Confirm:
+            audio::prompt(s_nav.item() == Nav::CF_DELETE ? wt::PROMPT_VM_DELETE : wt::PROMPT_VM_CANCEL);
+            label = s_nav.item() == Nav::CF_DELETE
+                        ? (s_nav.confirming() == Nav::Confirming::Pairings ? "Delete all pairings: YES" : "Delete all voice notes: YES")
+                        : "Cancel (keep)";
+            break;
+        default: return;
+    }
+    printf("[%s] %s\n", level_name(s_nav.level()), label);
+}
+
+void exit_tone() {
+    audio::prompt_clear();
+    audio::prompt(wt::PROMPT_EXIT);
+}
+
+// One button: louder on each click, wrapping from the loudest to the quietest.
+void set_volume_step(int d) {
+    int v = audio::prompt_volume() + d;
+    if (v > 100) v = kVolStep;
+    if (v < kVolStep) v = 100;
+    audio::set_prompt_volume(static_cast<uint8_t>(v));
+    audio::prompt_clear();
+    say_volume();  // spoken at the new volume
+}
+
+void run(Action a) {
     s_last_activity_ms = board_io::now_ms();
-    switch (s_level) {
-        case MENU_LEVEL_MAIN:
-            s_item = wrap_step(s_item, MENU_COUNT, delta);
-            printf("[Menu] Main item: %u\n", s_item);
-            announce_current_item();
+    switch (a) {
+        case Action::None: break;
+        case Action::Announce:
+            if (s_nav.level() == Level::InboxAction) voicemail::stop_playback();
+            announce();
             break;
-        case MENU_LEVEL_VOICEMAIL:
-            s_vm_item = wrap_step(s_vm_item, VM_MENU_COUNT, delta);
-            printf("[Menu -> Voicemail] Item: %u\n", s_vm_item);
-            announce_current_item();
+        case Action::Exit:
+            voicemail::stop_playback();
+            exit_tone();
+            printf("[Menu] Exited.\n");
             break;
-        case MENU_LEVEL_INBOX: {
-            uint8_t cnt = voicemail::inbox_count();
-            if (cnt > 0) {
-                uint8_t idx = static_cast<uint8_t>((voicemail::inbox_idx() + delta + cnt) % cnt);
-                voicemail::set_inbox_idx(idx);
-                printf("[Menu -> Inbox] Message %u/%u (auto-play)\n", idx + 1, cnt);
-                voicemail::play_inbox(idx);
+        case Action::Radar:
+            audio::prompt_clear();
+            voicemail::radar_check();
+            break;
+        case Action::ToggleWalk:
+            range_walk::toggle_walk_mode();
+            announce();
+            break;
+        case Action::Record:
+            voicemail::start_recording();
+            break;
+        case Action::OpenInbox: {
+            int n = voicemail::inbox_count();
+            if (n == 0) {
+                audio::prompt_clear();
+                audio::prompt(wt::PROMPT_VM_INBOX_EMPTY);
+                printf("[%s] Inbox is empty.\n", level_name(s_nav.level()));
+                break;
+            }
+            s_nav.inbox_opened(n);
+            voicemail::set_inbox_idx(0);
+            printf("[%s] %d message(s). Click: next, long: delete/cancel, hold: back.\n",
+                   level_name(Level::Inbox), n);
+            voicemail::play_inbox(0);
+            break;
+        }
+        case Action::InboxNext:
+        case Action::InboxPrev: {
+            int n = voicemail::inbox_count();
+            if (n == 0) break;
+            int d = a == Action::InboxNext ? 1 : -1;
+            uint8_t idx = static_cast<uint8_t>((voicemail::inbox_idx() + d + n) % n);
+            voicemail::set_inbox_idx(idx);
+            printf("[%s] Message %u/%d\n", level_name(Level::Inbox), idx + 1, n);
+            voicemail::play_inbox(idx);
+            break;
+        }
+        case Action::InboxResume:
+            if (voicemail::inbox_count() > 0) voicemail::play_inbox(voicemail::inbox_idx(), true);
+            break;
+        case Action::InboxClosed:
+            voicemail::stop_playback();
+            announce();
+            break;
+        case Action::InboxDelete: {
+            voicemail::delete_inbox(voicemail::inbox_idx());
+            audio::prompt_clear();
+            audio::prompt(wt::PROMPT_VM_DELETED);
+            int left = voicemail::inbox_count();
+            if (s_nav.inbox_deleted(left) == Action::InboxResume) {
+                voicemail::play_inbox(voicemail::inbox_idx(), false);
+            } else {
+                audio::prompt(wt::PROMPT_VM_INBOX_EMPTY);
             }
             break;
         }
-        case MENU_LEVEL_INBOX_ACTION:
-            s_inbox_act = wrap_step(s_inbox_act, INBOX_ACT_COUNT, delta);
-            printf("[Menu -> Inbox Action] Item: %s\n", s_inbox_act == INBOX_ACT_DELETE ? "Delete" : "Cancel");
-            announce_current_item();
+        case Action::DeleteAllNotes:
+            voicemail::clear_all_inbox();
+            audio::prompt_clear();
+            audio::prompt(wt::PROMPT_VM_DELETED);
+            printf("[Menu] All voice notes deleted.\n");
             break;
-        case MENU_LEVEL_PAIR:
-            s_pair_item = wrap_step(s_pair_item, PAIR_MENU_COUNT, delta);
-            printf("[Menu -> Pair] Item: %s\n", s_pair_item == PAIR_MENU_JOIN ? "Pair / Add Node" : "Clear Pair (Open Mesh)");
-            announce_current_item();
+        case Action::PairJoin:
+            pairing::start(0, false);
             break;
-        case MENU_LEVEL_CONFIG:
-            s_cfg_item = wrap_step(s_cfg_item, CFG_COUNT, delta);
-            printf("[Menu -> Config] Item: Audio\n");
-            announce_current_item();
+        case Action::DeleteAllPairs:
+            pairing::clear();
+            audio::prompt_clear();
+            audio::prompt(wt::PROMPT_VM_DELETED);
+            printf("[Menu] All pairings deleted (open mesh).\n");
             break;
-        case MENU_LEVEL_CONFIG_AUDIO:
-            s_audio_mode = wrap_step(s_audio_mode, AUDIO_MODE_COUNT, delta);
-            printf("[Menu -> Config -> Audio] Mode %u\n", s_audio_mode + 1);
-            announce_current_item();
+        case Action::Cancelled:
+            audio::prompt_clear();
+            audio::prompt(wt::PROMPT_VM_CANCEL);
+            printf("[Menu] Cancelled, nothing deleted.\n");
+            break;
+        case Action::VolumeUp: set_volume_step(+kVolStep); break;
+        case Action::VolumeDown: set_volume_step(-kVolStep); break;
+        case Action::VolumeSave:
+            board_io::nvs_put_u8("pvol", audio::prompt_volume());
+            printf("[Menu] Prompt volume %u%% saved.\n", audio::prompt_volume());
+            if (s_nav.active()) announce();
             break;
     }
 }
 
 }  // namespace
 
-bool active() { return s_active; }
+bool active() { return s_nav.active(); }
 
 void enter() {
-    s_active = true;
-    s_level = MENU_LEVEL_MAIN;
-    s_item = MENU_VOICE_NOTE;
+    s_nav.open();  // reopens on the last main item
     s_last_activity_ms = board_io::now_ms();
     audio::prompt_clear();
     audio::prompt(wt::PROMPT_MENU);
-    audio::prompt(wt::PROMPT_MENU_VOICE_NOTE);
-    printf("[Menu] Entered Audio Menu. Click: next, Long: select, Hold 2.5s: exit.\n");
+    printf("[Menu] Opened. Click: next, hold: select. Each list ends with Exit.\n");
+    announce(false);
 }
 
 void exit(bool play_tone) {
-    if (!s_active) return;
+    if (!s_nav.active()) return;
     voicemail::stop_playback();
-    s_active = false;
-    s_level = MENU_LEVEL_MAIN;
-    if (play_tone) {
-        audio::prompt_clear();
-        audio::tone(600, 25, 300);
-        audio::tone(0, 15);
-        audio::tone(450, 35, 300);
-    }
+    s_nav.close();
+    if (play_tone) exit_tone();
     printf("[Menu] Exited.\n");
 }
 
-void next() { step(+1); }
-void prev() { step(-1); }
-
-void action() {
-    s_last_activity_ms = board_io::now_ms();
-    switch (s_level) {
-        case MENU_LEVEL_MAIN:
-            switch (s_item) {
-                case MENU_VOICE_NOTE:
-                    s_level = MENU_LEVEL_VOICEMAIL;
-                    s_vm_item = VM_MENU_RECORD;
-                    printf("[Menu -> Voicemail] 1: Record, 2: Inbox (%u), 3: Delete all\n",
-                           voicemail::inbox_count());
-                    announce_current_item();
-                    break;
-                case MENU_WALK:
-                    range_walk::toggle_walk_mode();
-                    audio::prompt_clear();
-                    audio::prompt(range_walk::walk_mode() ? wt::PROMPT_WALK_ON : wt::PROMPT_WALK_OFF);
-                    printf("[Menu] Walk mode toggled: %s\n", range_walk::walk_mode() ? "ON" : "OFF");
-                    break;
-                case MENU_PAIR:
-                    s_level = MENU_LEVEL_PAIR;
-                    s_pair_item = PAIR_MENU_JOIN;
-                    printf("[Menu -> Pair] 1: Pair / Add node, 2: Clear pair (Open Mesh)\n");
-                    announce_current_item();
-                    break;
-                case MENU_CONFIG:
-                    s_level = MENU_LEVEL_CONFIG;
-                    s_cfg_item = CFG_AUDIO;
-                    printf("[Menu -> Config] 1: Audio\n");
-                    announce_current_item();
-                    break;
-                default:
-                    exit(true);
-                    break;
-            }
-            break;
-
-        case MENU_LEVEL_VOICEMAIL:
-            switch (s_vm_item) {
-                case VM_MENU_RECORD:
-                    exit(false);
-                    voicemail::start_recording();
-                    break;
-                case VM_MENU_INBOX:
-                    if (voicemail::inbox_count() == 0) {
-                        audio::prompt_clear();
-                        audio::prompt(wt::PROMPT_VM_INBOX_EMPTY);
-                        printf("[Menu -> Inbox] Inbox is empty.\n");
-                    } else {
-                        s_level = MENU_LEVEL_INBOX;
-                        voicemail::set_inbox_idx(0);
-                        printf("[Menu -> Inbox] %u message(s). Auto-playing 1/%u. Click: next, Long: action.\n",
-                               voicemail::inbox_count(), voicemail::inbox_count());
-                        voicemail::play_inbox(0);
-                    }
-                    break;
-                case VM_MENU_DELETE_ALL:
-                    voicemail::clear_all_inbox();
-                    audio::prompt_clear();
-                    audio::prompt(wt::PROMPT_VM_DELETED);
-                    break;
-                default:
-                    break;
-            }
-            break;
-
-        case MENU_LEVEL_INBOX:
-            voicemail::stop_playback();
-            s_level = MENU_LEVEL_INBOX_ACTION;
-            s_inbox_act = INBOX_ACT_DELETE;
-            printf("[Menu -> Inbox Action] Message %u/%u: 1: Delete, 2: Cancel\n",
-                   voicemail::inbox_idx() + 1, voicemail::inbox_count());
-            announce_current_item();
-            break;
-
-        case MENU_LEVEL_INBOX_ACTION:
-            if (s_inbox_act == INBOX_ACT_DELETE) {
-                voicemail::delete_inbox(voicemail::inbox_idx());
-                audio::prompt_clear();
-                audio::prompt(wt::PROMPT_VM_DELETED);
-                if (voicemail::inbox_count() > 0) {
-                    s_level = MENU_LEVEL_INBOX;
-                    voicemail::play_inbox(voicemail::inbox_idx(), false);
-                } else {
-                    audio::prompt(wt::PROMPT_VM_INBOX_EMPTY);
-                    s_level = MENU_LEVEL_VOICEMAIL;
-                    s_vm_item = VM_MENU_RECORD;
-                }
-            } else {
-                audio::prompt_clear();
-                audio::prompt(wt::PROMPT_VM_CANCEL);
-                s_level = MENU_LEVEL_INBOX;
-                printf("[Menu -> Inbox] Action canceled. Resuming message %u/%u.\n",
-                       voicemail::inbox_idx() + 1, voicemail::inbox_count());
-                if (voicemail::inbox_count() > 0) {
-                    voicemail::play_inbox(voicemail::inbox_idx(), false);
-                }
-            }
-            break;
-
-        case MENU_LEVEL_PAIR:
-            exit(false);
-            if (s_pair_item == PAIR_MENU_JOIN) {
-                pairing::start(0, false);
-            } else {
-                pairing::clear();
-                audio::prompt_clear();
-                audio::prompt(wt::PROMPT_VM_DELETED);
-            }
-            break;
-
-        case MENU_LEVEL_CONFIG:
-            if (s_cfg_item == CFG_AUDIO) {
-                s_level = MENU_LEVEL_CONFIG_AUDIO;
-                s_audio_mode = AUDIO_MODE_1;
-                printf("[Menu -> Config -> Audio] Mode 1 (Opus 12 kbps, ADPCM fallback)\n");
-                announce_current_item();
-            }
-            break;
-
-        case MENU_LEVEL_CONFIG_AUDIO: {
-            printf("[Config -> Audio] Opus 12 kbps active (ADPCM fallback)\n");
-            audio::prompt_clear();
-            audio::prompt(wt::PROMPT_AUDIO_MODE1);
-            s_active = false;
-            s_level = MENU_LEVEL_MAIN;
-            break;
-        }
-    }
-}
+void next() { if (s_nav.active()) run(s_nav.on(Nav::Event::Next)); }
+void prev() { if (s_nav.active()) run(s_nav.on(Nav::Event::Prev)); }
+void select() { if (s_nav.active()) run(s_nav.on(Nav::Event::Select)); }
+void back() { if (s_nav.active()) run(s_nav.on(Nav::Event::Back)); }
 
 void tick(uint32_t now) {
-    if (!s_active) return;
+    if (!s_nav.active()) return;
     if (audio::prompt_busy() || voicemail::playback_active()) {
         s_last_activity_ms = now;
-    } else if (now - s_last_activity_ms >= 60000) {
+    } else if (now - s_last_activity_ms >= kIdleExitMs) {
         exit(true);
     }
 }

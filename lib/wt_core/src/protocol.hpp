@@ -246,15 +246,23 @@ bool   read_voice(const uint8_t* in, size_t len, VoicePacket& p);
 VoiceFrame adpcm_frame(const AudioPayload& a, uint8_t out[kAdpcmCodedBytes]);
 
 // Replay filter per sender: rejects older sessions and seq numbers already seen in the
-// last 64 of the current session. Call only after the packet authenticated.
+// last 64 of the current session. Frames older than the first one heard of a session are
+// rejected too (they cannot be told from a replay). Call only after the packet authenticated.
 class ReplayWindow {
 public:
     bool accept(uint32_t session, uint32_t seq);
     // Same test without recording (to decide whether a packet is worth decrypting).
     bool fresh(uint32_t session, uint32_t seq) const;
     void reset() { session_ = 0; top_ = 0; bits_ = 0; init_ = false; }
+    // Sessions below `session` are never accepted again (the highest session a paired peer was
+    // heard on, restored from NVS at boot: a recording from before a reboot stays rejected).
+    void set_floor(uint32_t session) { floor_ = session; }
+    uint32_t floor() const { return floor_; }
+    // Session of the newest accepted frame, 0 before the first one.
+    uint32_t session() const { return init_ ? session_ : 0; }
 
 private:
+    uint32_t floor_ = 0;
     uint32_t session_ = 0;
     uint32_t top_ = 0;
     uint64_t bits_ = 0;

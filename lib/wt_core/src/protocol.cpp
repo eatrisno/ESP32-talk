@@ -98,6 +98,7 @@ bool read_audio(const uint8_t* in, size_t len, AudioPayload& a) {
 }
 
 bool ReplayWindow::fresh(uint32_t session, uint32_t seq) const {
+    if (session < floor_) return false;
     if (!init_ || session > session_) return true;
     if (session < session_) return false;
     if (seq > top_) return true;
@@ -111,7 +112,7 @@ bool ReplayWindow::accept(uint32_t session, uint32_t seq) {
         init_ = true;
         session_ = session;
         top_ = seq;
-        bits_ = 1;
+        bits_ = ~0ULL;  // everything before the first frame heard counts as seen
         return true;
     }
     if (seq > top_) {

@@ -52,6 +52,59 @@ void save() {
     board_io::nvs_save_blob("pair_grp", &s_group, sizeof(s_group));
 }
 
+// Highest session each paired peer was heard on, kept in NVS. After a reboot this node has no
+// replay window yet; with the floor, a recording from an earlier boot of a peer stays rejected.
+// (A recording from the peer's current boot can still play once, until the peer itself is heard.)
+struct SessionFloor {
+    uint32_t id;
+    uint32_t session;
+};
+SessionFloor s_floors[4] = {};
+constexpr uint32_t kFloorCheckMs = 2000;
+uint32_t s_floor_check_ms = 0;
+
+void save_floors() {
+    board_io::nvs_save_blob("pair_sess", s_floors, sizeof(s_floors));
+}
+
+bool in_group(uint32_t id) {
+    for (uint8_t i = 0; i < s_group.count && i < 4; i++)
+        if (s_group.peers[i].id == id) return true;
+    return false;
+}
+
+// The entry for a peer; a new one replaces an entry of a node that left the group.
+SessionFloor* floor_entry(uint32_t id, bool create) {
+    if (id == 0) return nullptr;
+    for (auto& f : s_floors)
+        if (f.id == id) return &f;
+    if (!create) return nullptr;
+    for (auto& f : s_floors) {
+        if (f.id == 0 || !in_group(f.id)) {
+            f.id = id;
+            f.session = 0;
+            return &f;
+        }
+    }
+    return nullptr;
+}
+
+// Records sessions the paired peers moved to (one NVS write per reboot of a peer).
+void track_session_floors() {
+    bool dirty = false;
+    for (uint8_t i = 0; i < s_group.count && i < 4; i++) {
+        uint32_t id = s_group.peers[i].id;
+        uint32_t heard = radio::heard_session(id);
+        if (heard == 0) continue;
+        SessionFloor* f = floor_entry(id, true);
+        if (!f || heard <= f->session) continue;
+        f->session = heard;
+        radio::set_session_floor(id, heard);
+        dirty = true;
+    }
+    if (dirty) save_floors();
+}
+
 bool upsert_peer(PairingGroup& grp, uint32_t id, const uint8_t mac[6], const char* name) {
     if (id == 0 || id == radio::self_id()) return false;
     for (uint8_t i = 0; i < grp.count; i++) {
@@ -176,6 +229,15 @@ void handle_pair_payload(const uint8_t* plain, size_t len, bool send_ack) {
     uint32_t now = board_io::now_ms();
     bool added_any = false;
 
+    // A node that is being paired by hand may have had its flash erased (its session restarts
+    // at a new random value, possibly lower): forget what was remembered about it.
+    if (SessionFloor* f = floor_entry(pp.sender, false)) {
+        if (f->session != 0) {
+            f->session = 0;
+            save_floors();
+        }
+    }
+
     if (upsert_peer(s_staging, pp.sender, pp.mac, pp.name)) {
         added_any = true;
         s_new_added++;
@@ -229,6 +291,10 @@ void load() {
     if (len != sizeof(s_group) || s_group.count > 4) {
         memset(&s_group, 0, sizeof(s_group));
     }
+    len = sizeof(s_floors);
+    memset(s_floors, 0, sizeof(s_floors));
+    board_io::nvs_get_blob("pair_sess", s_floors, &len);
+    if (len != sizeof(s_floors)) memset(s_floors, 0, sizeof(s_floors));
 }
 
 void apply_to_radio() {
@@ -236,6 +302,8 @@ void apply_to_radio() {
     for (uint8_t i = 0; i < s_group.count && i < 4; i++) {
         ids[i] = s_group.peers[i].id;
         radio::seed_paired_peer(s_group.peers[i].id, s_group.peers[i].mac, s_group.peers[i].name);
+        const SessionFloor* f = floor_entry(s_group.peers[i].id, false);
+        radio::set_session_floor(s_group.peers[i].id, f ? f->session : 0);
     }
     radio::set_group_whitelist(ids, s_group.count);
 }
@@ -263,6 +331,9 @@ void start(uint8_t target_group_size, bool reset_existing) {
 
     // Temporarily open radio whitelist during active pairing window so new nodes' frames are heard cleanly
     radio::set_group_whitelist(nullptr, 0);
+    // ... and lift the session floors, so a paired node whose flash was erased is heard again.
+    // apply_to_radio() puts them back when the window closes.
+    for (uint8_t i = 0; i < s_group.count && i < 4; i++) radio::set_session_floor(s_group.peers[i].id, 0);
 
     printf("\n===========================================================\n");
     printf("  PAIRING MODE ACTIVE (%s, 25s window)\n",
@@ -282,9 +353,12 @@ void start(uint8_t target_group_size, bool reset_existing) {
 void clear() {
     s_active = false;
     s_grace_until_ms = 0;
+    for (uint8_t i = 0; i < s_group.count && i < 4; i++) radio::set_session_floor(s_group.peers[i].id, 0);
     memset(&s_group, 0, sizeof(s_group));
     memset(&s_staging, 0, sizeof(s_staging));
+    memset(s_floors, 0, sizeof(s_floors));
     save();
+    save_floors();
     apply_to_radio();
     led::blink(led::Color::Amber, 2, 150, 100);
     audio::tone(600, 35, 260);
@@ -306,6 +380,11 @@ void tick(uint32_t now) {
         s_sync_burst_left--;
         s_sync_next_ms = now + 700;
         send_sync_roster();
+    }
+
+    if (!s_active && now - s_floor_check_ms >= kFloorCheckMs) {
+        s_floor_check_ms = now;
+        track_session_floors();
     }
 
     if (!s_active) return;

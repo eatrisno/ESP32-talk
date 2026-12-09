@@ -136,25 +136,42 @@ int PeerTable::count() const {
     return n;
 }
 
-bool PeerTable::should_relay(uint32_t sender_id, int8_t rx_rssi, uint32_t now_ms) const {
+bool PeerTable::should_relay(uint32_t sender_id, int8_t rx_rssi, uint32_t now_ms) {
     if (repeater_mode_) return true; // Dedicated repeater ALWAYS forwards all valid multi-hop traffic!
 
+    // Weak below kRelayWeakDbm; once relaying, a link has to reach kRelayStrongDbm to count as
+    // good again.
+    const int8_t limit = relay_needed_ ? kRelayStrongDbm : kRelayWeakDbm;
     int active_others = 0;
     bool needs_relay = false;
     for (const auto& p : peers_) {
         if (!p.used || p.id == sender_id) continue;
         if (age_ms(now_ms, p.last_ms) > kPeerTimeoutMs) continue;
         active_others++;
-        // If this other peer is reached via hops, or has weak downlink/uplink (< -78 dBm), it needs relay
-        if (p.hops > 0 || p.rssi < -78 || (p.uplink_rssi != 0 && p.uplink_rssi < -78)) {
+        // This other peer is reached via hops, or its downlink/uplink is weak: it needs a relay
+        if (p.hops > 0 || p.rssi < limit || (p.uplink_rssi != 0 && p.uplink_rssi < limit)) {
             needs_relay = true;
         }
     }
     // No other active peers around: relaying is pointless
-    if (active_others == 0) return false;
+    if (active_others == 0) {
+        relay_needed_ = false;
+        return false;
+    }
     // If the sender was heard weakly, we act as a bridge
-    if (rx_rssi < -78) return true;
+    if (rx_rssi < limit) needs_relay = true;
+    relay_needed_ = needs_relay;
     return needs_relay;
+}
+
+void PeerTable::set_session_floor(uint32_t id, uint32_t session) {
+    if (Peer* p = find(id)) p->replay.set_floor(session);
+}
+
+uint32_t PeerTable::heard_session(uint32_t id) const {
+    for (const auto& p : peers_)
+        if (p.used && p.id == id) return p.replay.session();
+    return 0;
 }
 
 const Peer* PeerTable::get_nearest_peer_path(uint32_t id) const {

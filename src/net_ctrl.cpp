@@ -57,12 +57,6 @@ void chime_peer_joined() {
     audio::tone(880, 35, 250);
 }
 
-void chime_peer_left() {
-    audio::tone(880, 25, 250);
-    audio::tone(0, 15);
-    audio::tone(587, 35, 250);
-}
-
 void build_piggyback_beacon(wt::PiggybackBeacon& pb) {
     memset(&pb, 0, sizeof(pb));
     uint8_t flags = 0;
@@ -151,7 +145,8 @@ void handle_beacon_or_state(const radio::Rx& rx) {
         }
         radio::peers_unlock();
         if (now_talk != was && rx.hdr.type != wt::MSG_BEACON) {
-            now_talk ? chime_peer_joined() : chime_peer_left();
+            if (now_talk) chime_peer_joined();
+            else audio::over_ended(id);  // roger beep after the last words, not over them
             ESP_LOGI(TAG, "%s %s", pb.name, now_talk ? "joined" : "left");
         }
     } else if (rx.len >= 1 + 12) {
@@ -166,7 +161,8 @@ void handle_beacon_or_state(const radio::Rx& rx) {
         radio::peers().set_talking(id, now_talk);
         radio::peers_unlock();
         if (now_talk != was && rx.hdr.type != wt::MSG_BEACON) {
-            now_talk ? chime_peer_joined() : chime_peer_left();
+            if (now_talk) chime_peer_joined();
+            else audio::over_ended(id);  // roger beep after the last words, not over them
             ESP_LOGI(TAG, "%s %s", name, now_talk ? "joined" : "left");
         }
     }
@@ -606,15 +602,35 @@ void tick(uint32_t now) {
         last_mic_reminder = now;
     }
 
-    static uint32_t talk_since = 0;
-    if (cfg::kMaxTalkMs > 0 && audio::talking()) {
-        if (!talk_since) talk_since = now;
-        if (now - talk_since > cfg::kMaxTalkMs) {
-            ESP_LOGW(TAG, "mic open for %lus, muting", (unsigned long)(cfg::kMaxTalkMs / 1000));
-            toggle_talk();
+    // Time-out timer: one node sending without a pause (a stuck button, wind or a noisy room
+    // holding the voice gate open) would take a quarter of the air for as long as it lasts.
+    // Two beeps warn the talker kTalkWarnMs before the mic closes; any pause of kTalkPauseMs
+    // starts the count again, so normal speech never reaches it.
+    static uint32_t send_since = 0, send_last = 0;
+    static bool send_warned = false;
+    if (cfg::kMaxTalkMs > 0 && !distress::active()) {  // an SOS keeps its mic open on purpose
+        if (audio::sending()) {
+            if (!send_since) send_since = now;
+            send_last = now;
+            uint32_t sent_ms = now - send_since;
+            if (!send_warned && sent_ms + cfg::kTalkWarnMs > cfg::kMaxTalkMs) {
+                send_warned = true;
+                audio::tone(988, 60, 300);
+                audio::tone(0, 60);
+                audio::tone(988, 60, 300);
+            }
+            if (sent_ms > cfg::kMaxTalkMs) {
+                ESP_LOGW(TAG, "sending for %lus without a pause, closing the mic",
+                         (unsigned long)(cfg::kMaxTalkMs / 1000));
+                send_since = 0;
+                send_warned = false;
+                if (ptt_active()) toggle_ptt();
+                else if (audio::talking()) toggle_talk();
+            }
+        } else if (send_since && now - send_last > cfg::kTalkPauseMs) {
+            send_since = 0;
+            send_warned = false;
         }
-    } else {
-        talk_since = 0;
     }
 
     bool active_voice = audio::talking() || audio::sending() || audio::receiving();

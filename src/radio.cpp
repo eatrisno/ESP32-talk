@@ -568,8 +568,8 @@ bool start(uint8_t ch, uint32_t session, RxHandler on_rx) {
     wifi_country_t country = {
         .cc = {cfg::kCountryCode[0], cfg::kCountryCode[1], cfg::kCountryCode[2]},
         .schan = 1,
-        .nchan = 14,
-        .max_tx_power = cfg::kTxPowerQdBm,
+        .nchan = cfg::kMaxChannel,
+        .max_tx_power = 20,  // dBm (the real limit is set below, in quarter dBm)
         .policy = WIFI_COUNTRY_POLICY_MANUAL
     };
     esp_wifi_set_country(&country);
@@ -622,7 +622,7 @@ bool start(uint8_t ch, uint32_t session, RxHandler on_rx) {
 }
 
 bool set_channel(uint8_t ch) {
-    if (ch < 1 || ch > 13) return false;
+    if (ch < 1 || ch > cfg::kMaxChannel) return false;
     if (esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE) != ESP_OK) return false;
     s_channel = ch;
     return true;
@@ -750,6 +750,19 @@ void set_group_whitelist(const uint32_t* ids, int count) {
     peers_lock();
     s_peers.set_whitelist(ids, count);
     peers_unlock();
+}
+
+void set_session_floor(uint32_t id, uint32_t session) {
+    peers_lock();
+    s_peers.set_session_floor(id, session);
+    peers_unlock();
+}
+
+uint32_t heard_session(uint32_t id) {
+    peers_lock();
+    uint32_t s = s_peers.heard_session(id);
+    peers_unlock();
+    return s;
 }
 
 bool has_weak_or_remote_peer() {

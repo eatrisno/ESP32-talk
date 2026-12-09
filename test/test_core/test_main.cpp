@@ -16,6 +16,7 @@
 #include "format.hpp"
 #include "hid_buttons.hpp"
 #include "jitter.hpp"
+#include "menu_nav.hpp"
 #include "mesh.hpp"
 #include "protocol.hpp"
 #include "range_test.hpp"
@@ -416,12 +417,51 @@ void test_replay_window() {
     ReplayWindow w;
     TEST_ASSERT_TRUE(w.accept(1, 10));
     TEST_ASSERT_FALSE(w.accept(1, 10));    // duplicate
-    TEST_ASSERT_TRUE(w.accept(1, 8));      // late but new
-    TEST_ASSERT_FALSE(w.accept(1, 8));
+    TEST_ASSERT_FALSE(w.accept(1, 8));     // older than the first frame heard: could be a replay
+    TEST_ASSERT_TRUE(w.accept(1, 14));
+    TEST_ASSERT_TRUE(w.accept(1, 12));     // late but new
+    TEST_ASSERT_FALSE(w.accept(1, 12));
     TEST_ASSERT_TRUE(w.accept(1, 200));
     TEST_ASSERT_FALSE(w.accept(1, 100));   // older than the 64-packet window
     TEST_ASSERT_FALSE(w.accept(0, 500));   // previous boot session
-    TEST_ASSERT_TRUE(w.accept(2, 0));      // sender rebooted
+    TEST_ASSERT_TRUE(w.accept(2, 5));      // sender rebooted
+    TEST_ASSERT_FALSE(w.accept(2, 3));     // again nothing older than the first frame of a session
+    TEST_ASSERT_EQUAL_UINT32(2, w.session());
+}
+
+// A receiver that rebooted has an empty window: a recording of the frames just before the
+// first one it hears must not play again, and neither must one from an older boot of the
+// sender when the receiver remembers (NVS) the session it last heard.
+void test_replay_after_receiver_reboot() {
+    ReplayWindow w;
+    TEST_ASSERT_EQUAL_UINT32(0, w.session());
+    TEST_ASSERT_TRUE(w.accept(7, 1000));
+    for (uint32_t seq = 937; seq < 1000; seq++) TEST_ASSERT_FALSE(w.accept(7, seq));
+
+    ReplayWindow f;
+    f.set_floor(7);
+    TEST_ASSERT_FALSE(f.fresh(6, 50000));
+    TEST_ASSERT_FALSE(f.accept(6, 50000));  // older boot of the sender
+    TEST_ASSERT_TRUE(f.accept(7, 20));      // the remembered session itself is still fine
+    TEST_ASSERT_TRUE(f.accept(8, 1));
+    f.set_floor(0);                         // lifted (re-pairing a node whose flash was erased)
+    ReplayWindow g;
+    g.set_floor(7);
+    g.set_floor(0);
+    TEST_ASSERT_TRUE(g.accept(3, 1));
+
+    PeerTable t;
+    const uint8_t mac[6] = {1, 2, 3, 4, 5, 6};
+    t.seed_pinned(0xABCD, mac, "peer", 1000);
+    t.set_session_floor(0xABCD, 9);
+    TEST_ASSERT_EQUAL_UINT32(0, t.heard_session(0xABCD));
+    Header h;
+    h.sender = 0xABCD; h.session = 8; h.seq = 77;
+    TEST_ASSERT_FALSE(t.fresh(h, 2000));
+    TEST_ASSERT_FALSE(t.accept(h, 0, -60, 2000));
+    h.session = 9; h.seq = 3;
+    TEST_ASSERT_TRUE(t.accept(h, 0, -60, 2000));
+    TEST_ASSERT_EQUAL_UINT32(9, t.heard_session(0xABCD));
 }
 
 void test_three_nodes_mesh_relay_and_cancel() {
@@ -494,16 +534,29 @@ void test_smart_selective_relay_and_adaptive_duplication() {
     // When 0x1111 sends with strong RSSI (-50), 0x2222 is also strong (-50), so relay is NOT needed
     TEST_ASSERT_FALSE(t.should_relay(0x1111, -50, 1000));
 
-    // Now 0x2222 becomes weak (-85 dBm, behind a metal door or distant)
+    // 0x2222 at -85 dBm still has ~20 dB of margin at LR 250k: relaying would only double the
+    // air time
     h2.seq = 2;
     t.accept(h2, 0, -85, 2000);
     TEST_ASSERT_TRUE(t.has_weak_or_remote_peer(2000));
+    TEST_ASSERT_FALSE(t.should_relay(0x1111, -50, 2000));
 
-    // Now when 0x1111 sends, 0x2222 is weak, so relay IS needed to help 0x2222
-    TEST_ASSERT_TRUE(t.should_relay(0x1111, -50, 2000));
+    // Now 0x2222 becomes really weak (-95 dBm, behind a metal door or distant): relay for it
+    h2.seq = 3;
+    t.accept(h2, 0, -95, 2100);
+    TEST_ASSERT_TRUE(t.should_relay(0x1111, -50, 2100));
 
-    // Also, if a packet from 0x1111 is heard weakly (-82 dBm), we act as a bridge
-    TEST_ASSERT_TRUE(t.should_relay(0x1111, -82, 2000));
+    // Hysteresis: back at -89 dBm it is still relayed for, at -80 dBm no longer
+    h2.seq = 4;
+    t.accept(h2, 0, -89, 2200);
+    TEST_ASSERT_TRUE(t.should_relay(0x1111, -50, 2200));
+    h2.seq = 5;
+    t.accept(h2, 0, -80, 2300);
+    TEST_ASSERT_FALSE(t.should_relay(0x1111, -50, 2300));
+    TEST_ASSERT_FALSE(t.should_relay(0x1111, -89, 2300));  // and -89 dBm does not start it again
+
+    // If a packet from 0x1111 is heard weakly (-95 dBm), we act as a bridge
+    TEST_ASSERT_TRUE(t.should_relay(0x1111, -95, 2300));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -599,7 +652,10 @@ void test_button_click_long_and_bounce() {
     TEST_ASSERT_TRUE(feed(b, true, 605, 605 + ButtonDetector::kLongMs + 50) == Press::Long);
     // Hold press (distress trigger): fires when held continuously past kHoldMs, no click on release.
     TEST_ASSERT_TRUE(feed(b, true, 605 + ButtonDetector::kLongMs + 55, 605 + ButtonDetector::kHoldMs + 50) == Press::Hold);
-    TEST_ASSERT_TRUE(feed(b, false, 3500, 3700) == Press::None);
+    TEST_ASSERT_TRUE(feed(b, false, 3500, 3700) == Press::None);  // released after Hold: nothing
+    // Long, released before Hold: LongUp on release (the menu selects then).
+    TEST_ASSERT_TRUE(feed(b, true, 4000, 4000 + ButtonDetector::kLongMs + 50) == Press::Long);
+    TEST_ASSERT_TRUE(feed(b, false, 4000 + ButtonDetector::kLongMs + 55, 5500) == Press::LongUp);
     // millis() wrap-around
     ButtonDetector w;
     TEST_ASSERT_TRUE(feed(w, true, 0xFFFFFF00u, 0xFFFFFFF0u) == Press::None);
@@ -2095,8 +2151,139 @@ void test_airtime_opus_voice_is_one_packet_under_25_percent() {
     TEST_ASSERT_TRUE(airtime_duty(adpcm, 250, 1.f) > 1.8f * airtime_duty(opus, 250));
 }
 
+// ---------------------------------------------------------------------------------------
+// Voice menu navigation
+using Nav = MenuNav;
+using NA = MenuNav::Action;
+using NE = MenuNav::Event;
+#define NAV_IS(want, got) TEST_ASSERT_EQUAL(static_cast<int>(want), static_cast<int>(got))
+
+void test_menu_back_goes_up_one_level_and_exits_at_top() {
+    Nav n;
+    NAV_IS(NA::None, n.on(NE::Next));  // closed: ignores buttons
+    NAV_IS(NA::Announce, n.open());
+    n.on(NE::Next);                        // Radar
+    n.on(NE::Next); n.on(NE::Next);        // Walk, Pair
+    TEST_ASSERT_EQUAL(Nav::M_PAIR, n.item());
+    NAV_IS(NA::Announce, n.on(NE::Select));
+    NAV_IS(Nav::Level::Pair, n.level());
+    NAV_IS(NA::Announce, n.on(NE::Back));  // back to Main, still on Pair
+    NAV_IS(Nav::Level::Main, n.level());
+    TEST_ASSERT_EQUAL(Nav::M_PAIR, n.item());
+    NAV_IS(NA::Exit, n.on(NE::Back));
+    TEST_ASSERT_FALSE(n.active());
+    n.open();                              // reopens on the last item
+    TEST_ASSERT_EQUAL(Nav::M_PAIR, n.item());
+    n.on(NE::Next); n.on(NE::Next); n.on(NE::Next);  // Config, Exit, wraps to Voice note
+    TEST_ASSERT_EQUAL(Nav::M_VOICE_NOTE, n.item());
+    n.on(NE::Next);
+    TEST_ASSERT_EQUAL(Nav::M_RADAR, n.item());
+    NAV_IS(NA::Radar, n.on(NE::Select));
+    NAV_IS(Nav::Level::Main, n.level());   // radar speaks, menu stays
+    // One button: the last item of every list is Exit (select = up one level / close).
+    n.on(NE::Next); n.on(NE::Next);        // Walk, Pair
+    n.on(NE::Select);
+    n.on(NE::Next); n.on(NE::Next);
+    TEST_ASSERT_EQUAL(Nav::P_EXIT, n.item());
+    NAV_IS(NA::Announce, n.on(NE::Select));
+    NAV_IS(Nav::Level::Main, n.level());
+    TEST_ASSERT_EQUAL(Nav::M_PAIR, n.item());
+    n.on(NE::Next); n.on(NE::Next);
+    TEST_ASSERT_EQUAL(Nav::M_EXIT, n.item());
+    NAV_IS(NA::Exit, n.on(NE::Select));
+    TEST_ASSERT_FALSE(n.active());
+}
+
+void test_menu_delete_all_needs_confirm_and_defaults_to_cancel() {
+    // Clearing pairings: one long press only reaches the confirm step, on "Cancel".
+    Nav n;
+    n.open();
+    while (n.item() != Nav::M_PAIR) n.on(NE::Next);
+    n.on(NE::Select);
+    n.on(NE::Next);  // "delete all pairings"
+    NAV_IS(NA::Announce, n.on(NE::Select));
+    NAV_IS(Nav::Level::Confirm, n.level());
+    TEST_ASSERT_EQUAL(Nav::CF_CANCEL, n.item());
+    NAV_IS(NA::Cancelled, n.on(NE::Select));  // select on the default: nothing deleted
+    NAV_IS(Nav::Level::Pair, n.level());
+    n.on(NE::Select);
+    NAV_IS(NA::Cancelled, n.on(NE::Back));    // back also cancels
+    n.on(NE::Select);
+    n.on(NE::Next);                           // "Delete"
+    NAV_IS(NA::DeleteAllPairs, n.on(NE::Select));
+    NAV_IS(Nav::Level::Pair, n.level());
+    // Voice notes: same confirm, other action, back to the voice note level.
+    n.on(NE::Back);
+    while (n.item() != Nav::M_VOICE_NOTE) n.on(NE::Next);
+    n.on(NE::Select);
+    n.on(NE::Prev); n.on(NE::Prev);  // wraps: Exit, Delete all
+    TEST_ASSERT_EQUAL(Nav::VM_DELETE_ALL, n.item());
+    n.on(NE::Select);
+    TEST_ASSERT_EQUAL(Nav::CF_CANCEL, n.item());  // default reset each time
+    n.on(NE::Prev);
+    NAV_IS(NA::DeleteAllNotes, n.on(NE::Select));
+    NAV_IS(Nav::Level::Voicemail, n.level());
+}
+
+void test_menu_inbox_and_prompt_volume() {
+    Nav n;
+    n.open();
+    n.on(NE::Select);                        // Voice note
+    n.on(NE::Next);                          // Inbox
+    NAV_IS(NA::OpenInbox, n.on(NE::Select));
+    NAV_IS(NA::None, n.inbox_opened(0));     // empty: stays on "Inbox"
+    NAV_IS(Nav::Level::Voicemail, n.level());
+    n.on(NE::Select);
+    NAV_IS(NA::InboxResume, n.inbox_opened(2));
+    NAV_IS(Nav::Level::Inbox, n.level());
+    NAV_IS(NA::InboxNext, n.on(NE::Next));
+    NAV_IS(NA::InboxPrev, n.on(NE::Prev));
+    NAV_IS(NA::Announce, n.on(NE::Select));  // message actions
+    NAV_IS(Nav::Level::InboxAction, n.level());
+    NAV_IS(NA::InboxDelete, n.on(NE::Select));
+    NAV_IS(NA::InboxResume, n.inbox_deleted(1));
+    NAV_IS(Nav::Level::Inbox, n.level());
+    n.on(NE::Select);
+    n.on(NE::Next);                            // "Exit": leaves the inbox
+    NAV_IS(NA::InboxClosed, n.on(NE::Select));
+    NAV_IS(Nav::Level::Voicemail, n.level());
+    n.on(NE::Select);                          // Inbox again (still the current item)
+    n.inbox_opened(1);
+    n.on(NE::Select);
+    n.on(NE::Select);
+    NAV_IS(NA::Announce, n.inbox_deleted(0));  // last one gone: back to the voice note level
+    NAV_IS(Nav::Level::Voicemail, n.level());
+    // Record (the item it returned to) closes the menu.
+    TEST_ASSERT_EQUAL(Nav::VM_RECORD, n.item());
+    NAV_IS(NA::Record, n.on(NE::Select));
+    TEST_ASSERT_FALSE(n.active());
+    // Config -> Audio -> prompt volume: next/prev change it, select or back saves.
+    n.open();
+    while (n.item() != Nav::M_CONFIG) n.on(NE::Next);
+    n.on(NE::Select);
+    n.on(NE::Select);
+    NAV_IS(Nav::Level::PromptVolume, n.level());
+    NAV_IS(NA::VolumeUp, n.on(NE::Next));
+    NAV_IS(NA::VolumeDown, n.on(NE::Prev));
+    NAV_IS(NA::VolumeSave, n.on(NE::Select));
+    NAV_IS(Nav::Level::Config, n.level());
+    n.on(NE::Select);
+    NAV_IS(NA::VolumeSave, n.on(NE::Back));
+    NAV_IS(Nav::Level::Config, n.level());
+    // Pair / add node closes the menu.
+    n.on(NE::Next);
+    NAV_IS(NA::Announce, n.on(NE::Select));   // Config > Exit
+    while (n.item() != Nav::M_PAIR) n.on(NE::Next);
+    n.on(NE::Select);
+    NAV_IS(NA::PairJoin, n.on(NE::Select));
+    TEST_ASSERT_FALSE(n.active());
+}
+
 int main() {
     UNITY_BEGIN();
+    RUN_TEST(test_menu_back_goes_up_one_level_and_exits_at_top);
+    RUN_TEST(test_menu_delete_all_needs_confirm_and_defaults_to_cancel);
+    RUN_TEST(test_menu_inbox_and_prompt_volume);
     RUN_TEST(test_adpcm_roundtrip_snr);
     RUN_TEST(test_adpcm_state_in_frame_recovers_after_loss);
     RUN_TEST(test_resampler_block_size_does_not_matter);
@@ -2119,6 +2306,7 @@ int main() {
     RUN_TEST(test_header_roundtrip_and_rejects);
     RUN_TEST(test_aad_ignores_ttl_only);
     RUN_TEST(test_replay_window);
+    RUN_TEST(test_replay_after_receiver_reboot);
     RUN_TEST(test_three_nodes_mesh_relay_and_cancel);
     RUN_TEST(test_peer_table_prunes_and_caps);
     RUN_TEST(test_hid_bitfield_headset);

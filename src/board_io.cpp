@@ -10,6 +10,8 @@
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_adc/adc_oneshot.h"
+#include "esp_core_dump.h"
+#include "esp_system.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_random.h"
@@ -107,7 +109,57 @@ uint16_t read_voltage_mv() {
     return static_cast<uint16_t>(scaled + 0.5f);
 }
 
+BootInfo s_boot;
+
+// Counts this boot; a reset the firmware did not ask for is counted and logged as a crash.
+void record_boot() {
+    esp_reset_reason_t r = esp_reset_reason();
+    s_boot.reason = static_cast<uint8_t>(r);
+    s_boot.crashed = r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT ||
+                     r == ESP_RST_WDT || r == ESP_RST_BROWNOUT;
+    nvs_get_u32(s_nvs, "boots", &s_boot.boots);
+    nvs_get_u32(s_nvs, "crashes", &s_boot.crashes);
+    nvs_get_u8(s_nvs, "lastcrash", &s_boot.last_crash);
+    s_boot.boots++;
+    nvs_set_u32(s_nvs, "boots", s_boot.boots);
+    if (s_boot.crashed) {
+        s_boot.crashes++;
+        s_boot.last_crash = s_boot.reason;
+        nvs_set_u32(s_nvs, "crashes", s_boot.crashes);
+        nvs_set_u8(s_nvs, "lastcrash", s_boot.last_crash);
+    }
+    nvs_commit(s_nvs);
+    esp_err_t dump = esp_core_dump_image_check();
+    s_boot.core_dump = dump == ESP_OK;
+    // Leftover bytes of an older partition layout are not a dump: clear them once, so the
+    // check stops logging an error at every boot.
+    if (dump != ESP_OK && dump != ESP_ERR_NOT_FOUND) esp_core_dump_image_erase();
+    if (s_boot.crashed) {
+        ESP_LOGE("boot", "previous run ended in a %s reset (crash %lu of %lu boots)%s",
+                 reset_reason_str(s_boot.reason), (unsigned long)s_boot.crashes,
+                 (unsigned long)s_boot.boots, s_boot.core_dump ? ", core dump in flash" : "");
+    }
+}
+
 }  // namespace
+
+const BootInfo& boot_info() { return s_boot; }
+
+const char* reset_reason_str(uint8_t reason) {
+    switch (static_cast<esp_reset_reason_t>(reason)) {
+        case ESP_RST_POWERON:  return "power-on";
+        case ESP_RST_EXT:      return "reset pin";
+        case ESP_RST_SW:       return "software restart";
+        case ESP_RST_PANIC:    return "panic";
+        case ESP_RST_INT_WDT:  return "interrupt watchdog";
+        case ESP_RST_TASK_WDT: return "task watchdog";
+        case ESP_RST_WDT:      return "watchdog";
+        case ESP_RST_DEEPSLEEP: return "deep sleep";
+        case ESP_RST_BROWNOUT: return "brownout";
+        case ESP_RST_USB:      return "USB";
+        default:               return "unknown";
+    }
+}
 
 void init() {
     s_mtx = xSemaphoreCreateMutex();
@@ -118,6 +170,7 @@ void init() {
     }
     ESP_ERROR_CHECK(e);
     ESP_ERROR_CHECK(nvs_open("wt", NVS_READWRITE, &s_nvs));
+    record_boot();
 
     size_t len = sizeof(s_name);
     if (nvs_get_str(s_nvs, "name", s_name, &len) != ESP_OK || !s_name[0]) {

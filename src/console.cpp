@@ -11,6 +11,7 @@
 #include "audio.hpp"
 #include "board_io.hpp"
 #include "distress.hpp"
+#include "esp_heap_caps.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -186,6 +187,17 @@ void print_status() {
            (unsigned long)a.enc_slow_trips);
     printf("  playout: delay %lu ms now (80 clean, up to 200 after a loss), waited for copies %lu times\n",
            (unsigned long)a.delay_ms, (unsigned long)a.holds);
+    // Internal RAM is the scarce one (the line above includes the 8 MB of PSRAM).
+    printf("  internal RAM: free %u B, lowest ever %u B, largest block %u B\n",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    const board_io::BootInfo& bi = board_io::boot_info();
+    printf("  boot: #%lu after %s, up %lu s; crashes so far %lu",
+           (unsigned long)bi.boots, board_io::reset_reason_str(bi.reason),
+           (unsigned long)(board_io::now_ms() / 1000), (unsigned long)bi.crashes);
+    if (bi.crashes) printf(" (last: %s)", board_io::reset_reason_str(bi.last_crash));
+    printf("%s\n", bi.core_dump ? "; CORE DUMP IN FLASH (see README)" : "");
     auto hwm = [](const char* n) -> unsigned {
         TaskHandle_t h = xTaskGetHandle(n);
         return h ? static_cast<unsigned>(uxTaskGetStackHighWaterMark(h)) : 0u;
@@ -270,6 +282,7 @@ void help() {
     printf(
         "\n  t          talk on/off\n"
         "  m / menu   open/close audio voice menu\n"
+        "  mn mp ms mb  menu: next, previous, select, back (same as the buttons)\n"
         "  ptt        talk mode info\n"
         "  r / c      radar: check peer count and distance\n"
         "  pair       pair / add nodes into group (25s window, keeps existing peers)\n"
@@ -311,6 +324,14 @@ void handle_line(char* line) {
     } else if (!strcmp(line, "m") || !strcmp(line, "menu")) {
         if (menu::active()) menu::exit();
         else menu::enter();
+    } else if (!strcmp(line, "mn")) {
+        if (!menu::active()) menu::enter(); else menu::next();
+    } else if (!strcmp(line, "mp")) {
+        menu::prev();
+    } else if (!strcmp(line, "ms")) {
+        menu::select();
+    } else if (!strcmp(line, "mb")) {
+        menu::back();
     } else if (!strcmp(line, "ptt")) {
         printf("Talk Mode: Classic PTT (single mode)\n");
         audio::prompt_clear();

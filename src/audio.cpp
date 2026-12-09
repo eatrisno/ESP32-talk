@@ -48,6 +48,7 @@ struct Talker {
     bool used = false;
     uint32_t sender = 0;
     uint32_t last_ms = 0;
+    bool roger = false;  // talker released PTT: beep once its buffered voice has played out
     wt::JitterBuffer jb;
 };
 
@@ -64,6 +65,12 @@ Stream s_streams[kMaxTalkers + 1];
 SemaphoreHandle_t s_mtx;           // guards talkers, tones, loopback buffer
 Talker s_talkers[kMaxTalkers];
 wt::ToneQueue s_tones;
+// Over-ended beep (falling two-tone). Caller holds s_mtx.
+void push_roger_locked() {
+    s_tones.push(880, 25, 250);
+    s_tones.push(0, 15);
+    s_tones.push(587, 35, 250);
+}
 wt::PromptQueue s_prompts;
 wt::JitterBuffer s_loop;           // loopback path
 std::atomic<bool> s_talking{false}, s_ptt_active{false}, s_sending{false}, s_receiving{false}, s_loopback{false};
@@ -285,6 +292,10 @@ void spk_task(void*) {
             uint32_t d = static_cast<uint32_t>(t.jb.depth() + 1) * wt::kFrameMs;
             if (t.jb.active() && d > delay) delay = d;
             live_holds += t.jb.holds();
+            if (t.roger && !t.jb.active()) {
+                t.roger = false;
+                push_roger_locked();
+            }
             if (what[i] == wt::JitterBuffer::Next::Idle && !t.jb.active() && now - t.last_ms > 2000) {
                 s_stats.lost += t.jb.lost();
                 s_stats.late += t.jb.late();
@@ -464,6 +475,19 @@ void on_voice(uint32_t sender, const wt::VoicePacket& p) {
         t->jb.put(p.frame);
         for (int i = 0; i < p.copies; i++) t->jb.put(p.copy[i], true);  // fills frames lost on air
     }
+    xSemaphoreGive(s_mtx);
+}
+
+void over_ended(uint32_t sender) {
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    bool deferred = false;
+    for (auto& x : s_talkers) {
+        if (x.used && x.sender == sender && x.jb.active()) {
+            x.roger = true;  // the speaker task beeps when this voice has played out
+            deferred = true;
+        }
+    }
+    if (!deferred) push_roger_locked();
     xSemaphoreGive(s_mtx);
 }
 
