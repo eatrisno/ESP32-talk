@@ -16,6 +16,8 @@ Host-testable C++17 (no ESP-IDF or FreeRTOS dependencies):
 - `format.hpp/.cpp` — USB audio format selection & PCM-to-mono/mono-to-PCM converters
 - `button.hpp/.cpp`, `hid_buttons.hpp/.cpp` — Debounced GPIO button & USB HID report parser
 - `range_test.hpp` — Range test statistics & link margin helpers
+- `flight_log.hpp/.cpp` — `FlightLog`: ring of 32-byte records in raw flash sectors (storage behind an interface)
+- `menu_nav.hpp/.cpp` — `MenuNav`: voice menu levels and what next / select / back do
 - `voice_link.hpp/.cpp` — `VoiceSender` (one `MSG_VOICE` packet per frame: frame + copies of the frames 2 and 4 back) & `StreamStats` (voice delivery accounting)
 - `plc.hpp/.cpp` — `Plc`: pitch-synchronous loss concealment (ADPCM streams)
 - `rate_ctrl.hpp/.cpp`, `airtime.hpp` — PHY rate controller (off by default, stale-link fallback) & measured airtime model
@@ -37,6 +39,7 @@ Host-testable C++17 (no ESP-IDF or FreeRTOS dependencies):
 - `distress.hpp/.cpp` — Emergency SOS beacon & alert chimes
 - `voicemail.hpp/.cpp` — 10 s voice note recording, outbox auto-flush, 3-slot inbox playback
 - `menu.hpp/.cpp` — Voice-prompted settings menu (BOOT button)
+- `flight_rec.hpp/.cpp` — Flight recorder: per-second link/delivery/health records and events in the `flog` partition (`wt::FlightLog`), written only in pauses; console `flog`
 - `console.hpp/.cpp` — UART interactive CLI (`s`, `telem`, `sig`, `selftest`, `rate`, `codec`, etc.)
 - `led.hpp/.cpp`, `voice_prompts.hpp/.cpp` — WS2812 status LED & embedded 8 kHz voice prompts
 

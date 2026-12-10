@@ -11,6 +11,8 @@
 #include "audio.hpp"
 #include "board_io.hpp"
 #include "distress.hpp"
+#include "flight_rec.hpp"
+#include "input.hpp"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
@@ -198,6 +200,8 @@ void print_status() {
            (unsigned long)(board_io::now_ms() / 1000), (unsigned long)bi.crashes);
     if (bi.crashes) printf(" (last: %s)", board_io::reset_reason_str(bi.last_crash));
     printf("%s\n", bi.core_dump ? "; CORE DUMP IN FLASH (see README)" : "");
+    if (bi.safe_mode) printf("  SAFE MODE: crash after crash, radio and voice only; power cycle to leave\n");
+    flight_rec::print_status();
     auto hwm = [](const char* n) -> unsigned {
         TaskHandle_t h = xTaskGetHandle(n);
         return h ? static_cast<unsigned>(uxTaskGetStackHighWaterMark(h)) : 0u;
@@ -308,8 +312,13 @@ void help() {
         "  log [X]    packet logger: csv, json, off\n"
         "  airtime    estimated airtime/duty per PHY rate (live voice + v2 bulk)\n"
         "  vtest [S]  stream a test voice signal for S seconds (default 30; 'vtest stop')\n"
+        "  lock       lock / unlock the buttons (same as Menu > Lock)\n"
+        "  crash!     bench test: crash on purpose (3 in a row start safe mode)\n"
         "  simloss N  bench test: drop N%% of received packets (0 = off, not saved)\n"
         "  vstat [reset] voice frames received: delivery %%, filled by copies, longest gap\n"
+        "  flog       print the flight recorder (CSV); 'flog stat', 'flog clear'\n"
+        "  rstat      ask every node in range for its health counters\n"
+        "  replay     play the last 30 s of received voice again\n"
         "  codecbench  time the voice codec on this chip (Opus encode/decode per 40 ms frame)\n"
         "  name X     set this node's name\n"
         "  loop       loopback test\n"
@@ -336,6 +345,8 @@ void handle_line(char* line) {
         printf("Talk Mode: Classic PTT (single mode)\n");
         audio::prompt_clear();
         audio::prompt(wt::PROMPT_PTT_ON);
+    } else if (!strcmp(line, "replay")) {  // before "rep": that one matches by prefix
+        printf(audio::replay_last() ? "replaying\n" : "nothing received yet\n");
     } else if (!strncmp(line, "repeater", 8) || !strncmp(line, "rep", 3)) {
         char* arg = line + (line[3] == 'e' ? 8 : 3);
         while (*arg == ' ') arg++;
@@ -431,8 +442,23 @@ void handle_line(char* line) {
         printf("loopback %s\n", audio::loopback() ? "ON (speak now)" : "off");
     } else if (!strcmp(line, "selftest")) {
         selftest();
+    } else if (!strcmp(line, "lock")) {
+        input::set_locked(!input::locked());
+    } else if (!strcmp(line, "crash!")) {
+        printf("crashing on purpose (bench test of the crash counter, core dump and safe mode)\n");
+        fflush(stdout);
+        abort();
     } else if (!strcmp(line, "reboot")) {
+        flight_rec::flush_now();
         esp_restart();
+    } else if (!strcmp(line, "flog")) {
+        flight_rec::dump();
+    } else if (!strcmp(line, "flog stat")) {
+        flight_rec::print_status();
+    } else if (!strcmp(line, "flog clear")) {
+        flight_rec::clear();
+    } else if (!strcmp(line, "rstat")) {
+        net_ctrl::request_remote_stats();
     } else if (!strncmp(line, "ch ", 3)) {
         int target_ch = atoi(line + 3);
         if (target_ch >= 1 && target_ch <= 13) {

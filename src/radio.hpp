@@ -94,6 +94,10 @@ void peers_lock();
 void peers_unlock();
 void seed_paired_peer(uint32_t id, const uint8_t* mac, const char* name);
 void set_group_whitelist(const uint32_t* ids, int count);
+// Received packets are dropped until this is called (after every module is initialised).
+void set_app_ready();
+// Safe mode: this node stops forwarding other nodes' packets.
+void set_relay_enabled(bool on);
 // Anti-replay across reboots for paired peers: sessions below `session` are rejected (0 lifts
 // the floor); heard_session() is the session a peer was last heard on (0: not since boot).
 void set_session_floor(uint32_t id, uint32_t session);

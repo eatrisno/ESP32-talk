@@ -83,6 +83,13 @@ PROMPT_MAP = [
     # Menu (appended: keeps earlier ids stable)
     ('PROMPT_RADAR',                 'radar.wav'),
     ('PROMPT_EXIT',                  'exit.wav'),
+    ('PROMPT_REPLAY',                'replay.wav'),
+    ('PROMPT_LOCK',                  'lock.wav'),
+    ('PROMPT_LOCKED',                'locked.wav'),
+    ('PROMPT_UNLOCKED',              'unlocked.wav'),
+    ('PROMPT_REPEATER_ON',           'repeater on.wav'),
+    ('PROMPT_REPEATER_OFF',          'repeater off.wav'),
+    ('PROMPT_BACK',                  'back.wav'),
 ]
 
 TARGET_SR = 8000

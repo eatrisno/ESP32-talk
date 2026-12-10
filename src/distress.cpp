@@ -5,6 +5,8 @@
 
 #include "audio.hpp"
 #include "board_io.hpp"
+#include "flight_rec.hpp"
+#include "mesh.hpp"
 #include "net_ctrl.hpp"
 #include "protocol.hpp"
 #include "radio.hpp"
@@ -19,6 +21,8 @@ char s_peer_name[12] = "";
 uint32_t s_last_tx_ms = 0;
 uint32_t s_last_beep_ms = 0;
 uint32_t s_last_rx_ms = 0;
+volatile bool s_armed = false;
+uint32_t s_arm_ms = 0, s_arm_beep_ms = 0;
 
 void sound_alert() {
     audio::prompt_clear();
@@ -44,8 +48,31 @@ bool active() { return s_active; }
 uint32_t peer_id() { return s_peer; }
 uint32_t activated_ms() { return s_activated_ms; }
 
+void arm() {
+    if (s_active || s_armed) return;
+    s_arm_ms = board_io::now_ms();
+    s_arm_beep_ms = 0;
+    s_armed = true;
+    audio::prompt_clear();
+    printf("\n*** [SOS ARMED] Sending in %lu s. Press any button to call it off. ***\n\n",
+           (unsigned long)(kArmMs / 1000));
+}
+
+bool armed() { return s_armed; }
+
+void cancel_arm() {
+    if (!s_armed) return;
+    s_armed = false;
+    audio::tone(587, 40, 300);
+    audio::tone(0, 20);
+    audio::tone(392, 80, 300);
+    printf("[SOS] called off, nothing was sent.\n");
+}
+
 void toggle() {
+    s_armed = false;
     s_active = !s_active;
+    flight_rec::event(s_active ? wt::FEV_SOS_ON : wt::FEV_SOS_OFF);
     send_packet(s_active);
     audio::prompt_clear();
     if (s_active) {
@@ -75,6 +102,7 @@ void on_rx_packet(const uint8_t* plain, size_t len, int8_t rssi) {
         strncpy(s_peer_name, dp.name, sizeof(s_peer_name) - 1);
         s_peer_name[sizeof(s_peer_name) - 1] = 0;
         if (is_new) {
+            flight_rec::event(wt::FEV_SOS_HEARD, dp.sender, rssi);
             printf("\n*** [DISTRESS ALERT] Emergency SOS from %s (%08lx)! RSSI: %d dBm ***\n\n",
                    dp.name, (unsigned long)dp.sender, rssi);
             sound_alert();
@@ -89,6 +117,17 @@ void on_rx_packet(const uint8_t* plain, size_t len, int8_t rssi) {
 }
 
 void tick(uint32_t now) {
+    if (s_armed) {
+        // age_ms: arm() stamps its own clock reading, which can be a moment after this loop's
+        // `now`; the plain unsigned difference would then be ~49 days and send the SOS at once.
+        if (wt::age_ms(now, s_arm_ms) >= kArmMs) {
+            toggle();  // clears s_armed
+        } else if (s_arm_beep_ms == 0 || wt::age_ms(now, s_arm_beep_ms) >= 400) {
+            s_arm_beep_ms = now;
+            audio::tone(1319, 120, 450);  // urgent, rising in rate is not needed: 3 s only
+        }
+        return;
+    }
     if (s_active) {
         if (now - s_last_tx_ms >= 2000) {
             s_last_tx_ms = now;

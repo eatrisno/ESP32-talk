@@ -68,6 +68,11 @@ static std::atomic<PayloadLock> s_payload_lock{PayloadLock::Auto};
 static std::atomic<bool> s_bulk_loss_degraded{false};
 static std::atomic<LogMode> s_log_mode{LogMode::Off};
 static std::atomic<uint8_t> s_sim_loss{0};
+// Packets are dropped until the application says every module is initialised: a node that
+// boots while others are talking got voice before the audio module had its mutex, asserted,
+// and rebooted into the same packets again for as long as the talker kept talking.
+static std::atomic<bool> s_app_ready{false};
+static bool s_relay_enabled = true;  // off in safe mode
 
 QueueHandle_t s_rxq = nullptr;
 QueueHandle_t s_txq_high = nullptr;
@@ -361,6 +366,7 @@ bool audio_relayed_before(uint32_t sender, uint8_t voice_id, uint16_t frame_no) 
 void handle_raw(Raw& r) {
     static Rx rx;  // radio task only: keep 1.5 KB buffer off stack
     wt::Header h;
+    if (!s_app_ready.load(std::memory_order_relaxed)) return;
     if (!wt::read_header(r.data, r.len, h)) return;
     if (h.ttl == 0) return;          // drop frames with exhausted TTL
     if (h.sender == s_self) return;  // our own frame, relayed back
@@ -416,9 +422,9 @@ void handle_raw(Raw& r) {
     }
 
     // Smart Selective Relay (v1 frames <= 250 B; >250 B v2.0 bulk frames stay direct/fragmented per RelayQueue policy)
-    if (h.ttl > 1 && r.len <= wt::kMaxFrameV1 && (num_peers > 1 || s_repeater_mode)) {
+    if (s_relay_enabled && h.ttl > 1 && r.len <= wt::kMaxFrameV1 && (num_peers > 1 || s_repeater_mode)) {
         bool do_relay = true;
-        if (!s_repeater_mode && h.type != wt::MSG_DISTRESS && h.type != wt::MSG_CHANNEL_SWITCH) {
+        if (h.type != wt::MSG_DISTRESS && h.type != wt::MSG_CHANNEL_SWITCH) {
             xSemaphoreTake(s_peers_mtx, portMAX_DELAY);
             do_relay = s_peers.should_relay(h.sender, r.rssi, now_ms());
             xSemaphoreGive(s_peers_mtx);
@@ -680,6 +686,9 @@ void set_repeater_mode(bool on) {
         s_peers.set_repeater_mode(on);
     }
 }
+
+void set_app_ready() { s_app_ready.store(true); }
+void set_relay_enabled(bool on) { s_relay_enabled = on; }
 
 void set_sim_loss(uint8_t percent) { s_sim_loss.store(percent > 90 ? 90 : percent); }
 uint8_t sim_loss() { return s_sim_loss.load(); }

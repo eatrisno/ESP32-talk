@@ -11,11 +11,14 @@
 
 #include "adpcm.hpp"
 #include "airtime.hpp"
+#include "boot_guard.hpp"
 #include "button.hpp"
+#include "click_seq.hpp"
 #include "dsp.hpp"
 #include "format.hpp"
 #include "hid_buttons.hpp"
 #include "jitter.hpp"
+#include "flight_log.hpp"
 #include "menu_nav.hpp"
 #include "mesh.hpp"
 #include "protocol.hpp"
@@ -1365,6 +1368,19 @@ void test_repeater_mode_and_fast_forwarding() {
     // Active repeater ALWAYS relays all multi-hop traffic, breaking the middle-node deadlock!
     TEST_ASSERT_TRUE(table.should_relay(0xAAAA, -60, now));
     TEST_ASSERT_TRUE(table.should_relay(0xBBBB, -60, now));
+
+    // ...but not when the sender is the only other node: nobody would hear the copy.
+    wt::PeerTable two;
+    two.set_repeater_mode(true);
+    two.accept(h1, 0, -60, now);
+    TEST_ASSERT_FALSE(two.should_relay(0xAAAA, -60, now));
+    two.accept(h2, 0, -60, now);
+    TEST_ASSERT_TRUE(two.should_relay(0xAAAA, -60, now));
+    // The third node has been silent past the peer time-out: stop relaying again.
+    uint32_t later = now + wt::kPeerTimeoutMs + 1;
+    h1.seq = 2;
+    two.accept(h1, 0, -60, later);
+    TEST_ASSERT_FALSE(two.should_relay(0xAAAA, -60, later));
 }
 
 void test_nearest_path_route_selection() {
@@ -2162,7 +2178,8 @@ void test_menu_back_goes_up_one_level_and_exits_at_top() {
     Nav n;
     NAV_IS(NA::None, n.on(NE::Next));  // closed: ignores buttons
     NAV_IS(NA::Announce, n.open());
-    n.on(NE::Next);                        // Radar
+    TEST_ASSERT_EQUAL(Nav::M_REPLAY, n.item());
+    n.on(NE::Next); n.on(NE::Next);        // Voice note, Radar
     n.on(NE::Next); n.on(NE::Next);        // Walk, Pair
     TEST_ASSERT_EQUAL(Nav::M_PAIR, n.item());
     NAV_IS(NA::Announce, n.on(NE::Select));
@@ -2172,26 +2189,45 @@ void test_menu_back_goes_up_one_level_and_exits_at_top() {
     TEST_ASSERT_EQUAL(Nav::M_PAIR, n.item());
     NAV_IS(NA::Exit, n.on(NE::Back));
     TEST_ASSERT_FALSE(n.active());
-    n.open();                              // reopens on the last item
-    TEST_ASSERT_EQUAL(Nav::M_PAIR, n.item());
-    n.on(NE::Next); n.on(NE::Next); n.on(NE::Next);  // Config, Exit, wraps to Voice note
-    TEST_ASSERT_EQUAL(Nav::M_VOICE_NOTE, n.item());
-    n.on(NE::Next);
-    TEST_ASSERT_EQUAL(Nav::M_RADAR, n.item());
-    NAV_IS(NA::Radar, n.on(NE::Select));
-    NAV_IS(Nav::Level::Main, n.level());   // radar speaks, menu stays
-    // One button: the last item of every list is Exit (select = up one level / close).
-    n.on(NE::Next); n.on(NE::Next);        // Walk, Pair
-    n.on(NE::Select);
-    n.on(NE::Next); n.on(NE::Next);
-    TEST_ASSERT_EQUAL(Nav::P_EXIT, n.item());
-    NAV_IS(NA::Announce, n.on(NE::Select));
-    NAV_IS(Nav::Level::Main, n.level());
-    TEST_ASSERT_EQUAL(Nav::M_PAIR, n.item());
-    n.on(NE::Next); n.on(NE::Next);
+    n.open();                              // always opens on Replay
+    TEST_ASSERT_EQUAL(Nav::M_REPLAY, n.item());
+    n.on(NE::Prev);                        // wraps to the last item: Exit
     TEST_ASSERT_EQUAL(Nav::M_EXIT, n.item());
     NAV_IS(NA::Exit, n.on(NE::Select));
     TEST_ASSERT_FALSE(n.active());
+    n.open();
+    n.on(NE::Prev); n.on(NE::Prev);
+    TEST_ASSERT_EQUAL(Nav::M_LOCK, n.item());
+    NAV_IS(NA::Lock, n.on(NE::Select));    // locking closes the menu
+    TEST_ASSERT_FALSE(n.active());
+    n.open();
+    n.on(NE::Prev); n.on(NE::Prev); n.on(NE::Prev);
+    TEST_ASSERT_EQUAL(Nav::M_CONFIG, n.item());
+    n.on(NE::Next); n.on(NE::Next); n.on(NE::Next); n.on(NE::Next); n.on(NE::Next);
+    TEST_ASSERT_EQUAL(Nav::M_RADAR, n.item());
+    NAV_IS(NA::Radar, n.on(NE::Select));
+    NAV_IS(Nav::Level::Main, n.level());   // radar speaks, menu stays
+    // Pair has three items (Pair, Delete all, Back): three clicks wrap around.
+    n.on(NE::Next); n.on(NE::Next);        // Walk, Pair
+    n.on(NE::Select);
+    TEST_ASSERT_EQUAL(Nav::P_JOIN, n.item());
+    n.on(NE::Next); n.on(NE::Next); n.on(NE::Next);
+    TEST_ASSERT_EQUAL(Nav::P_JOIN, n.item());
+    NAV_IS(NA::Announce, n.on(NE::Back));
+    NAV_IS(NA::Exit, n.on(NE::Back));
+    TEST_ASSERT_FALSE(n.active());
+}
+
+void test_menu_replay_is_two_presses() {
+    Nav n;
+    n.open();
+    NAV_IS(NA::Replay, n.on(NE::Select));  // open + select: the last received voice again
+    TEST_ASSERT_FALSE(n.active());
+    n.open();
+    n.on(NE::Next);
+    n.on(NE::Back);
+    n.open();
+    TEST_ASSERT_EQUAL(Nav::M_REPLAY, n.item());  // wherever it was left
 }
 
 void test_menu_delete_all_needs_confirm_and_defaults_to_cancel() {
@@ -2216,7 +2252,7 @@ void test_menu_delete_all_needs_confirm_and_defaults_to_cancel() {
     n.on(NE::Back);
     while (n.item() != Nav::M_VOICE_NOTE) n.on(NE::Next);
     n.on(NE::Select);
-    n.on(NE::Prev); n.on(NE::Prev);  // wraps: Exit, Delete all
+    n.on(NE::Prev); n.on(NE::Prev);  // wraps: Back, Delete all
     TEST_ASSERT_EQUAL(Nav::VM_DELETE_ALL, n.item());
     n.on(NE::Select);
     TEST_ASSERT_EQUAL(Nav::CF_CANCEL, n.item());  // default reset each time
@@ -2228,7 +2264,8 @@ void test_menu_delete_all_needs_confirm_and_defaults_to_cancel() {
 void test_menu_inbox_and_prompt_volume() {
     Nav n;
     n.open();
-    n.on(NE::Select);                        // Voice note
+    n.on(NE::Next);                          // Voice note
+    n.on(NE::Select);
     n.on(NE::Next);                          // Inbox
     NAV_IS(NA::OpenInbox, n.on(NE::Select));
     NAV_IS(NA::None, n.inbox_opened(0));     // empty: stays on "Inbox"
@@ -2238,14 +2275,15 @@ void test_menu_inbox_and_prompt_volume() {
     NAV_IS(Nav::Level::Inbox, n.level());
     NAV_IS(NA::InboxNext, n.on(NE::Next));
     NAV_IS(NA::InboxPrev, n.on(NE::Prev));
-    NAV_IS(NA::Announce, n.on(NE::Select));  // message actions
+    NAV_IS(NA::Announce, n.on(NE::Select));  // "Delete?"
     NAV_IS(Nav::Level::InboxAction, n.level());
+    NAV_IS(NA::InboxResume, n.on(NE::Back)); // back: message kept, plays again
+    NAV_IS(Nav::Level::Inbox, n.level());
+    n.on(NE::Select);
     NAV_IS(NA::InboxDelete, n.on(NE::Select));
     NAV_IS(NA::InboxResume, n.inbox_deleted(1));
     NAV_IS(Nav::Level::Inbox, n.level());
-    n.on(NE::Select);
-    n.on(NE::Next);                            // "Exit": leaves the inbox
-    NAV_IS(NA::InboxClosed, n.on(NE::Select));
+    NAV_IS(NA::InboxClosed, n.on(NE::Back)); // back leaves the inbox
     NAV_IS(Nav::Level::Voicemail, n.level());
     n.on(NE::Select);                          // Inbox again (still the current item)
     n.inbox_opened(1);
@@ -2270,18 +2308,213 @@ void test_menu_inbox_and_prompt_volume() {
     n.on(NE::Select);
     NAV_IS(NA::VolumeSave, n.on(NE::Back));
     NAV_IS(Nav::Level::Config, n.level());
-    // Pair / add node closes the menu.
+    // Config -> Repeater: select toggles and stays on the item; Back, then it wraps to Audio.
+    NAV_IS(NA::Announce, n.on(NE::Next));
+    TEST_ASSERT_EQUAL(Nav::C_REPEATER, n.item());
+    NAV_IS(NA::ToggleRepeater, n.on(NE::Select));
+    NAV_IS(Nav::Level::Config, n.level());
+    TEST_ASSERT_EQUAL(Nav::C_REPEATER, n.item());
     n.on(NE::Next);
-    NAV_IS(NA::Announce, n.on(NE::Select));   // Config > Exit
+    TEST_ASSERT_EQUAL(Nav::C_BACK, n.item());
+    n.on(NE::Next);
+    TEST_ASSERT_EQUAL(Nav::C_AUDIO, n.item());
+    // Pair / add node closes the menu.
+    NAV_IS(NA::Announce, n.on(NE::Back));
     while (n.item() != Nav::M_PAIR) n.on(NE::Next);
     n.on(NE::Select);
     NAV_IS(NA::PairJoin, n.on(NE::Select));
     TEST_ASSERT_FALSE(n.active());
 }
 
+// The menu button alone (click = next, hold = select) gets out of every level.
+void test_menu_every_level_has_a_back_item() {
+    Nav n;
+    auto to_last = [&n](uint8_t last) { while (n.item() != last) n.on(NE::Next); };
+    n.open();
+    to_last(Nav::M_VOICE_NOTE);
+    n.on(NE::Select);
+    to_last(Nav::VM_BACK);
+    NAV_IS(NA::Announce, n.on(NE::Select));
+    NAV_IS(Nav::Level::Main, n.level());
+    TEST_ASSERT_EQUAL(Nav::M_VOICE_NOTE, n.item());
+    to_last(Nav::M_PAIR);
+    n.on(NE::Select);
+    to_last(Nav::P_BACK);
+    NAV_IS(NA::Announce, n.on(NE::Select));
+    NAV_IS(Nav::Level::Main, n.level());
+    to_last(Nav::M_CONFIG);
+    n.on(NE::Select);
+    to_last(Nav::C_BACK);
+    NAV_IS(NA::Announce, n.on(NE::Select));
+    NAV_IS(Nav::Level::Main, n.level());
+    // Inbox: select on a message offers Delete | Back; Back keeps it and leaves the inbox.
+    to_last(Nav::M_VOICE_NOTE);
+    n.on(NE::Select);
+    to_last(Nav::VM_INBOX);
+    NAV_IS(NA::OpenInbox, n.on(NE::Select));
+    n.inbox_opened(2);
+    n.on(NE::Select);
+    NAV_IS(Nav::Level::InboxAction, n.level());
+    TEST_ASSERT_EQUAL(Nav::IA_DELETE, n.item());
+    n.on(NE::Next);
+    TEST_ASSERT_EQUAL(Nav::IA_BACK, n.item());
+    NAV_IS(NA::InboxClosed, n.on(NE::Select));
+    NAV_IS(Nav::Level::Voicemail, n.level());
+    // Exit at the top closes the menu.
+    to_last(Nav::VM_BACK);
+    n.on(NE::Select);
+    to_last(Nav::M_EXIT);
+    NAV_IS(NA::Exit, n.on(NE::Select));
+    TEST_ASSERT_FALSE(n.active());
+}
+
+void test_click_sequences_on_the_menu_button() {
+    auto run = [](int clicks, uint32_t gap) {
+        wt::ClickSeq s;
+        uint32_t t = 1000;
+        for (int i = 0; i < clicks; i++) {
+            TEST_ASSERT_EQUAL(static_cast<int>(wt::ClickAction::None), static_cast<int>(s.poll(t)));  // still clicking
+            s.click(t);
+            t += gap;
+        }
+        t -= gap;
+        TEST_ASSERT_EQUAL(static_cast<int>(wt::ClickAction::None),
+                          static_cast<int>(s.poll(t + wt::kClickGapMs - 1)));
+        wt::ClickAction a = s.poll(t + wt::kClickGapMs);
+        TEST_ASSERT_FALSE(s.pending());
+        TEST_ASSERT_EQUAL(static_cast<int>(wt::ClickAction::None), static_cast<int>(s.poll(t + 5000)));  // once
+        return a;
+    };
+    TEST_ASSERT_EQUAL(static_cast<int>(wt::ClickAction::Menu), static_cast<int>(run(1, 200)));
+    TEST_ASSERT_EQUAL(static_cast<int>(wt::ClickAction::Ping), static_cast<int>(run(2, 200)));
+    TEST_ASSERT_EQUAL(static_cast<int>(wt::ClickAction::Pair), static_cast<int>(run(3, 200)));
+    TEST_ASSERT_EQUAL(static_cast<int>(wt::ClickAction::None), static_cast<int>(run(4, 200)));
+    TEST_ASSERT_EQUAL(static_cast<int>(wt::ClickAction::Sos), static_cast<int>(run(5, 200)));
+    TEST_ASSERT_EQUAL(static_cast<int>(wt::ClickAction::Sos), static_cast<int>(run(7, 200)));
+    // Two slow clicks are two single clicks, not a ping.
+    wt::ClickSeq s;
+    s.click(1000);
+    TEST_ASSERT_EQUAL(static_cast<int>(wt::ClickAction::Menu), static_cast<int>(s.poll(1000 + wt::kClickGapMs)));
+    s.click(3000);
+    TEST_ASSERT_EQUAL(static_cast<int>(wt::ClickAction::Menu), static_cast<int>(s.poll(3000 + wt::kClickGapMs)));
+    // A click stamped a moment after the poll time is not "finished 49 days ago".
+    s.click(5005);
+    TEST_ASSERT_EQUAL(static_cast<int>(wt::ClickAction::None), static_cast<int>(s.poll(5000)));
+}
+
+void test_crash_run_and_safe_mode() {
+    uint8_t run = 0;
+    run = wt::crash_run_next(run, true);
+    run = wt::crash_run_next(run, true);
+    TEST_ASSERT_FALSE(wt::safe_mode_for(run));       // two in a row: still a normal start
+    run = wt::crash_run_next(run, true);
+    TEST_ASSERT_TRUE(wt::safe_mode_for(run));        // the third
+    run = wt::crash_run_next(run, true);
+    TEST_ASSERT_TRUE(wt::safe_mode_for(run));
+    run = wt::crash_run_next(run, false);            // power cycle / reset by hand
+    TEST_ASSERT_EQUAL(0, run);
+    TEST_ASSERT_FALSE(wt::safe_mode_for(run));
+    TEST_ASSERT_EQUAL(255, wt::crash_run_next(255, true));  // no wrap back to "fine"
+}
+
+// ---------------------------------------------------------------------------------------
+// Flight recorder (ring log in raw flash)
+struct RamFlash : FlightStorage {
+    std::vector<uint8_t> mem;
+    int erases = 0;
+    explicit RamFlash(size_t sectors, uint8_t fill = 0xFF) : mem(sectors * kFlightSector, fill) {}
+    bool read(size_t off, void* out, size_t len) override {
+        if (off + len > mem.size()) return false;
+        memcpy(out, &mem[off], len);
+        return true;
+    }
+    bool write(size_t off, const void* data, size_t len) override {
+        if (off + len > mem.size()) return false;
+        const uint8_t* d = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; i++) mem[off + i] &= d[i];  // NOR flash: bits only go 1 -> 0
+        return true;
+    }
+    bool erase_sector(size_t i) override {
+        if ((i + 1) * kFlightSector > mem.size()) return false;
+        memset(&mem[i * kFlightSector], 0xFF, kFlightSector);
+        erases++;
+        return true;
+    }
+};
+
+FlightRec flight_event(uint32_t n) {
+    FlightRec r;
+    r.type = FLIGHT_EVENT;
+    r.t_ms = n * 10;
+    r.event.code = FEV_MARKER;
+    r.event.a = n;
+    return r;
+}
+
+struct FlightSeen {
+    uint32_t first = 0, last = 0, n = 0;
+    bool in_order = true;
+};
+bool flight_visit(const FlightRec& r, void* ctx) {
+    FlightSeen* s = static_cast<FlightSeen*>(ctx);
+    if (s->n == 0) s->first = r.event.a;
+    else if (r.event.a != s->last + 1) s->in_order = false;
+    s->last = r.event.a;
+    s->n++;
+    return true;
+}
+
+void test_flight_log_appends_and_survives_reboot() {
+    RamFlash f(4, 0x5A);  // never erased before: leftovers of another layout
+    FlightLog log;
+    TEST_ASSERT_TRUE(log.begin(&f, 4));
+    TEST_ASSERT_EQUAL_UINT(0, log.count());
+    TEST_ASSERT_TRUE(log.next_needs_erase());
+    for (uint32_t i = 1; i <= 200; i++) TEST_ASSERT_TRUE(log.append(flight_event(i)));
+    TEST_ASSERT_EQUAL(2, f.erases);  // 127 records per sector
+    FlightLog again;                 // reboot: finds the end by itself
+    TEST_ASSERT_TRUE(again.begin(&f, 4));
+    FlightSeen s;
+    TEST_ASSERT_EQUAL_UINT(200, again.for_each(flight_visit, &s));
+    TEST_ASSERT_EQUAL_UINT32(1, s.first);
+    TEST_ASSERT_EQUAL_UINT32(200, s.last);
+    TEST_ASSERT_TRUE(s.in_order);
+    TEST_ASSERT_FALSE(again.next_needs_erase());
+    TEST_ASSERT_TRUE(again.append(flight_event(201)));
+    TEST_ASSERT_EQUAL_UINT(201, again.count());
+}
+
+void test_flight_log_wraps_and_keeps_the_newest() {
+    RamFlash f(3);
+    FlightLog log;
+    log.begin(&f, 3);
+    const uint32_t total = 3 * kFlightPerSector * 2 + 50;  // wraps twice and a bit
+    for (uint32_t i = 1; i <= total; i++) TEST_ASSERT_TRUE(log.append(flight_event(i)));
+    FlightSeen s;
+    size_t n = log.for_each(flight_visit, &s);
+    TEST_ASSERT_EQUAL_UINT(2 * kFlightPerSector + 50, n);  // two full sectors + the one in use
+    TEST_ASSERT_EQUAL_UINT32(total, s.last);
+    TEST_ASSERT_EQUAL_UINT32(total - n + 1, s.first);
+    TEST_ASSERT_TRUE(s.in_order);
+    FlightLog again;
+    again.begin(&f, 3);
+    FlightSeen s2;
+    TEST_ASSERT_EQUAL_UINT(n, again.for_each(flight_visit, &s2));
+    TEST_ASSERT_EQUAL_UINT32(total, s2.last);
+    TEST_ASSERT_TRUE(again.clear());
+    TEST_ASSERT_EQUAL_UINT(0, again.count());
+    TEST_ASSERT_TRUE(again.append(flight_event(1)));
+    TEST_ASSERT_EQUAL_UINT(1, again.count());
+    FlightRec blank;
+    TEST_ASSERT_FALSE(again.append(blank));  // type 0xFF would read back as "end of log"
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_menu_back_goes_up_one_level_and_exits_at_top);
+    RUN_TEST(test_menu_replay_is_two_presses);
+    RUN_TEST(test_flight_log_appends_and_survives_reboot);
+    RUN_TEST(test_flight_log_wraps_and_keeps_the_newest);
     RUN_TEST(test_menu_delete_all_needs_confirm_and_defaults_to_cancel);
     RUN_TEST(test_menu_inbox_and_prompt_volume);
     RUN_TEST(test_adpcm_roundtrip_snr);
@@ -2347,6 +2580,9 @@ int main() {
     RUN_TEST(test_pairing_group_registration_and_static_lock);
     RUN_TEST(test_max_range_proactive_audio_duplication);
     RUN_TEST(test_repeater_mode_and_fast_forwarding);
+    RUN_TEST(test_crash_run_and_safe_mode);
+    RUN_TEST(test_click_sequences_on_the_menu_button);
+    RUN_TEST(test_menu_every_level_has_a_back_item);
     RUN_TEST(test_nearest_path_route_selection);
     RUN_TEST(test_voice_packet_roundtrip_and_validation);
     RUN_TEST(test_peer_age_never_wraps_for_a_newer_timestamp);

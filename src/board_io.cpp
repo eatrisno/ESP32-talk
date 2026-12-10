@@ -1,3 +1,4 @@
+#include "boot_guard.hpp"
 #include "board_io.hpp"
 
 #include <cstring>
@@ -122,6 +123,11 @@ void record_boot() {
     nvs_get_u8(s_nvs, "lastcrash", &s_boot.last_crash);
     s_boot.boots++;
     nvs_set_u32(s_nvs, "boots", s_boot.boots);
+    uint8_t run = 0;
+    nvs_get_u8(s_nvs, "crashrun", &run);
+    s_boot.crash_run = wt::crash_run_next(run, s_boot.crashed);
+    s_boot.safe_mode = wt::safe_mode_for(s_boot.crash_run);
+    if (s_boot.crash_run != run) nvs_set_u8(s_nvs, "crashrun", s_boot.crash_run);
     if (s_boot.crashed) {
         s_boot.crashes++;
         s_boot.last_crash = s_boot.reason;
@@ -134,6 +140,10 @@ void record_boot() {
     // Leftover bytes of an older partition layout are not a dump: clear them once, so the
     // check stops logging an error at every boot.
     if (dump != ESP_OK && dump != ESP_ERR_NOT_FOUND) esp_core_dump_image_erase();
+    if (s_boot.safe_mode) {
+        ESP_LOGE("boot", "SAFE MODE: %u crashes in a row. Radio and voice only (no relay, menu, "
+                 "flight recorder). A power cycle returns to normal.", s_boot.crash_run);
+    }
     if (s_boot.crashed) {
         ESP_LOGE("boot", "previous run ended in a %s reset (crash %lu of %lu boots)%s",
                  reset_reason_str(s_boot.reason), (unsigned long)s_boot.crashes,
@@ -188,6 +198,11 @@ void init() {
 }
 
 void tick(uint32_t now) {
+    // Up for a while without crashing: the run of crashes is over (this boot stays as it is).
+    if (s_boot.crash_run && now >= wt::kStableMs) {
+        s_boot.crash_run = 0;
+        nvs_put_u8("crashrun", 0);
+    }
     if (now - s_last_volt_ms >= 10000) {
         s_last_volt_ms = now;
         s_voltage_mv = read_voltage_mv();

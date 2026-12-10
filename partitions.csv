@@ -1,6 +1,8 @@
 # ESP32-S3 walkie-talkie, 4 MB flash (fits every ESP32-S3 module).
-# Two app slots are kept for a future OTA update path; this firmware has no OTA code yet
-# and always boots app0. Flash over USB.
+# One app slot, flashed over USB (there is no OTA code). What used to be the second slot is the
+# flight recorder.
+# flog: flight recorder, raw ring of 32-byte records (wt::FlightLog). 1.7 MB = about 55,000
+# records: 15 hours of unbroken voice at one record a second, several days of normal use.
 # coredump: the state of all tasks at a panic or watchdog reset, to find out afterwards why a
 # node reset in the field (console `s` says when one is stored).
 #
@@ -8,5 +10,5 @@
 nvs,       data, nvs,      0x9000,    0x5000,
 otadata,   data, ota,      0xe000,    0x2000,
 app0,      app,  ota_0,    0x10000,   0x220000,
-app1,      app,  ota_1,    0x230000,  0x1B0000,
+flog,      data, 0x40,     0x230000,  0x1B0000,
 coredump,  data, coredump, 0x3E0000,  0x20000,

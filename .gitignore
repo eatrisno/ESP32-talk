@@ -35,3 +35,6 @@ secrets.ini
 
 # Local link to a private working copy (not part of the project)
 esp32-walkie-talkie
+
+# Raw logs of hardware bench runs (monitoring/hw_bench.py, hw_stress.py)
+monitoring/bench/

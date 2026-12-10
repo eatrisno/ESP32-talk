@@ -9,6 +9,7 @@ uint8_t wrap(uint8_t v, int count, int delta) {
 
 MenuNav::Action MenuNav::open() {
     level_ = Level::Main;
+    main_ = M_REPLAY;
     confirming_ = Confirming::None;
     return Action::Announce;
 }
@@ -57,7 +58,7 @@ MenuNav::Action MenuNav::on(Event e) {
         if (level_ == Level::Closed) return Action::Exit;
         if (from == Level::PromptVolume) return Action::VolumeSave;
         if (from == Level::Confirm) { confirming_ = Confirming::None; return Action::Cancelled; }
-        if (from == Level::InboxAction) { level_ = Level::Voicemail; return Action::InboxClosed; }
+        if (from == Level::InboxAction) return Action::InboxResume;  // message kept, plays again
         if (from == Level::Inbox) return Action::InboxClosed;
         return Action::Announce;  // the item we came from is still selected at the parent
     }
@@ -70,19 +71,18 @@ MenuNav::Action MenuNav::on(Event e) {
         return Action::Announce;
     }
 
-    // Select. The last item of each list is "Exit": same as Back.
-    if ((level_ == Level::Main && main_ == M_EXIT) || (level_ == Level::Voicemail && vm_ == VM_EXIT) ||
-        (level_ == Level::Pair && pair_ == P_EXIT) || (level_ == Level::Config && cfg_ == C_EXIT) ||
-        (level_ == Level::InboxAction && ia_ == IA_EXIT))
-        return on(Event::Back);
+    // Select.
     switch (level_) {
         case Level::Main:
             switch (main_) {
+                case M_REPLAY: level_ = Level::Closed; return Action::Replay;
                 case M_VOICE_NOTE: level_ = Level::Voicemail; vm_ = VM_RECORD; return Action::Announce;
                 case M_RADAR: return Action::Radar;
                 case M_WALK: return Action::ToggleWalk;
                 case M_PAIR: level_ = Level::Pair; pair_ = P_JOIN; return Action::Announce;
                 case M_CONFIG: level_ = Level::Config; cfg_ = C_AUDIO; return Action::Announce;
+                case M_LOCK: level_ = Level::Closed; return Action::Lock;
+                case M_EXIT: return on(Event::Back);
                 default: break;
             }
             break;
@@ -90,6 +90,7 @@ MenuNav::Action MenuNav::on(Event e) {
             switch (vm_) {
                 case VM_RECORD: level_ = Level::Closed; return Action::Record;
                 case VM_INBOX: return Action::OpenInbox;
+                case VM_BACK: return on(Event::Back);
                 case VM_DELETE_ALL:
                     level_ = Level::Confirm; confirming_ = Confirming::VoiceNotes; confirm_ = CF_CANCEL;
                     return Action::Announce;
@@ -97,12 +98,22 @@ MenuNav::Action MenuNav::on(Event e) {
             }
             break;
         case Level::Inbox: level_ = Level::InboxAction; ia_ = IA_DELETE; return Action::Announce;
-        case Level::InboxAction: return Action::InboxDelete;
+        case Level::InboxAction:
+            if (ia_ == IA_BACK) {  // the message is kept; out of the inbox
+                level_ = Level::Voicemail;
+                return Action::InboxClosed;
+            }
+            return Action::InboxDelete;
         case Level::Pair:
             if (pair_ == P_JOIN) { level_ = Level::Closed; return Action::PairJoin; }
+            if (pair_ == P_BACK) return on(Event::Back);
             level_ = Level::Confirm; confirming_ = Confirming::Pairings; confirm_ = CF_CANCEL;
             return Action::Announce;
-        case Level::Config: level_ = Level::PromptVolume; return Action::Announce;
+        case Level::Config:
+            if (cfg_ == C_REPEATER) return Action::ToggleRepeater;
+            if (cfg_ == C_BACK) return on(Event::Back);
+            level_ = Level::PromptVolume;
+            return Action::Announce;
         case Level::PromptVolume: level_ = Level::Config; return Action::VolumeSave;
         case Level::Confirm: {
             Confirming what = confirming_;

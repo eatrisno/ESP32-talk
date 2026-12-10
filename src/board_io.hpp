@@ -21,6 +21,8 @@ struct BootInfo {
     uint8_t  last_crash = 0;    // reason of the most recent crash, 0 = none yet
     bool     crashed = false;   // this boot followed a crash
     bool     core_dump = false; // a core dump of the last panic is in flash
+    uint8_t  crash_run = 0;     // crashes in a row up to this boot
+    bool     safe_mode = false; // too many in a row: radio and voice only (see boot_guard.hpp)
 };
 const BootInfo& boot_info();
 const char* reset_reason_str(uint8_t reason);

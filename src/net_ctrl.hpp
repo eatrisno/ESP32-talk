@@ -30,10 +30,15 @@ void broadcast_state();
 void toggle_talk();
 void toggle_ptt();
 void send_ping();
+void request_remote_stats();   // every node in range prints one `rstat` line here
 void volume_step(int delta);
 void sync_channel_to_mesh(uint8_t primary_ch, uint8_t backup_ch, bool quiet = false);
 
 void notify_connected(bool force_voice = false);
-void notify_disconnected(bool force_voice = false);
+// alone: that was the last node in range (the falling pair plays twice).
+void notify_disconnected(bool force_voice = false, bool alone = false);
+// Talk was pressed while somebody else is being heard: two short low notes ("channel busy").
+// The press still goes through. Returns true if it played, so the caller skips its own beep.
+bool busy_blip();
 
 }  // namespace net_ctrl

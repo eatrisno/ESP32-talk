@@ -8,6 +8,8 @@
 #include "board_io.hpp"
 #include "config.hpp"
 #include "distress.hpp"
+#include "flight_rec.hpp"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -168,6 +170,10 @@ void handle_beacon_or_state(const radio::Rx& rx) {
     }
 }
 
+// Ping feedback by ear: one high note per answer; a low falling pair if nobody answered.
+uint32_t s_ping_verdict_ms = 0;   // when to judge the ping that is out, 0 = none
+uint8_t  s_ping_answers = 0;
+
 void handle_pong(const radio::Rx& rx) {
     if (rx.len < 4) return;
     uint32_t tok = 0;
@@ -202,8 +208,64 @@ void handle_pong(const radio::Rx& rx) {
     printf("pong %-11s %3lu ms  %-16s  rssi %d (%d%%)\n",
            name, (unsigned long)(board_io::now_ms() - sent_ms), relay_info,
            rx.rssi, wt::rssi_to_percent(rx.rssi));
+    flight_rec::event(wt::FEV_PONG, rx.hdr.sender,
+                      static_cast<int32_t>((board_io::now_ms() - sent_ms) << 8 | static_cast<uint8_t>(rx.rssi)));
     led::blink(led::Color::Green, 2, 120, 80);
-    audio::tone(988, 25, 250);
+    s_ping_answers++;
+    audio::tone(988, 60, 350);   // one high note per node that answered
+    audio::tone(0, 60);
+}
+
+// --- remote status ------------------------------------------------------------------------
+// `rstat` on one node asks all others for their health counters. Each answers after its own
+// short delay, so the answers do not collide.
+uint32_t s_stat_reply_ms = 0;      // 0 = nothing owed
+uint8_t  s_stat_reply_mac[6] = {};
+
+uint16_t units16(size_t bytes) { return bytes / 16 > 65535 ? 65535 : static_cast<uint16_t>(bytes / 16); }
+uint16_t sat16(uint32_t v) { return v > 65535 ? 65535 : static_cast<uint16_t>(v); }
+uint8_t  sat8(uint32_t v) { return v > 255 ? 255 : static_cast<uint8_t>(v); }
+
+void send_stat() {
+    wt::StatPayload sp = {};
+    const board_io::BootInfo& bi = board_io::boot_info();
+    audio::Stats a = audio::stats();
+    radio::Stats r = radio::stats();
+    sp.sender = radio::self_id();
+    sp.uptime_s = board_io::now_ms() / 1000;
+    sp.boots = sat16(bi.boots);
+    sp.crashes = sat16(bi.crashes);
+    sp.reason = bi.reason;
+    sp.last_crash = bi.last_crash;
+    sp.heap_free16 = units16(heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    sp.heap_min16 = units16(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    sp.heap_big16 = units16(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    sp.temp_c = static_cast<int8_t>(board_io::temperature_c());
+    sp.volt_mv = board_io::voltage_mv();
+    sp.rx_drop = sat16(r.rx_drop);
+    sp.tx_fail = sat16(r.tx_fail);
+    sp.played = a.frames_played;
+    sp.lost = a.lost;
+    sp.enc_max_ms = sat8(a.enc_max_us / 1000);
+    sp.fallbacks = sat8(a.enc_slow_trips);
+    sp.flog_records = flight_rec::stored();
+    board_io::copy_node_name(sp.name, sizeof(sp.name));
+    radio::send_to(wt::MSG_STAT, s_stat_reply_mac, reinterpret_cast<const uint8_t*>(&sp), sizeof(sp));
+}
+
+void handle_stat(const radio::Rx& rx) {
+    if (rx.len < sizeof(wt::StatPayload)) return;
+    wt::StatPayload sp;
+    memcpy(&sp, rx.plain, sizeof(sp));
+    sp.name[sizeof(sp.name) - 1] = 0;
+    printf("rstat %-11s up %lu s, boot #%u after %s, crashes %u%s%s | internal RAM free %u min %u largest %u B | "
+           "%d C, %u mV | rx-drop %u tx-fail %u | voice played %lu lost %lu, slowest encode %u ms, fallbacks %u | "
+           "flight log %lu records | rssi %d\n",
+           sp.name, (unsigned long)sp.uptime_s, sp.boots, board_io::reset_reason_str(sp.reason), sp.crashes,
+           sp.crashes ? ", last: " : "", sp.crashes ? board_io::reset_reason_str(sp.last_crash) : "",
+           sp.heap_free16 * 16u, sp.heap_min16 * 16u, sp.heap_big16 * 16u, sp.temp_c, sp.volt_mv,
+           sp.rx_drop, sp.tx_fail, (unsigned long)sp.played, (unsigned long)sp.lost, sp.enc_max_ms,
+           sp.fallbacks, (unsigned long)sp.flog_records, rx.rssi);
 }
 
 // --- group-wide config ------------------------------------------------------------------
@@ -347,6 +409,14 @@ void broadcast_state() {
                 reinterpret_cast<const uint8_t*>(&pb), sizeof(pb));
 }
 
+bool busy_blip() {
+    if (!audio::receiving()) return false;
+    audio::tone(330, 45, 350);
+    audio::tone(0, 40);
+    audio::tone(330, 45, 350);
+    return true;
+}
+
 void toggle_talk() {
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     bool on = !audio::talking();
@@ -367,7 +437,9 @@ void toggle_ptt() {
     audio::set_talking(on);
     xSemaphoreGive(s_mtx);
     broadcast_state();
-    if (on) {
+    if (on && busy_blip()) {
+        ESP_LOGI(TAG, "PTT: TX ON (somebody else is talking)");
+    } else if (on) {
         // Rising double beep = mic OPEN
         audio::tone(880, 25, 350);
         audio::tone(0, 10);
@@ -387,10 +459,20 @@ void send_ping() {
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     s_ping_token = tok;
     s_ping_ms = board_io::now_ms();
+    s_ping_answers = 0;
+    s_ping_verdict_ms = s_ping_ms + 1500;
     xSemaphoreGive(s_mtx);
     radio::send(wt::MSG_PING, reinterpret_cast<uint8_t*>(&tok), 4);
     audio::tone(650, 30, 400);
+    // A ping is also the marker in the flight recorder: "look at what happened here".
+    flight_rec::event(wt::FEV_MARKER);
     printf("ping sent\n");
+}
+
+void request_remote_stats() {
+    uint8_t none = 0;
+    radio::send(wt::MSG_STAT_REQ, &none, 1);
+    printf("rstat: asked every node in range (answers arrive within ~1.5 s)\n");
 }
 
 void volume_step(int delta) {
@@ -443,21 +525,24 @@ void notify_connected(bool force_voice) {
         s_last_connect_prompt_ms = now;
         audio::prompt_clear();
         audio::prompt(wt::PROMPT_CONNECTED);
-    } else {
-        audio::tone(700, 18, 90);
-        audio::tone(0, 10);
-        audio::tone(950, 22, 110);
+    } else {  // rising pair: somebody is (back) in range
+        audio::tone(523, 70, 300);
+        audio::tone(784, 110, 300);
     }
 }
 
-void notify_disconnected(bool force_voice) {
+void notify_disconnected(bool force_voice, bool alone) {
     uint32_t now = board_io::now_ms();
     if ((force_voice || s_debug_audio) && (now - s_last_disconnect_prompt_ms >= 30000)) {
         s_last_disconnect_prompt_ms = now;
         audio::prompt_clear();
         audio::prompt(wt::PROMPT_DISCONNECTED);
-    } else {
-        audio::tone(250, 25, 180);
+    } else {  // falling pair: somebody dropped out of range; twice = nobody is left
+        for (int i = 0; i < (alone ? 2 : 1); i++) {
+            audio::tone(784, 70, 300);
+            audio::tone(392, 140, 300);
+            audio::tone(0, 120);
+        }
     }
 }
 
@@ -521,6 +606,15 @@ void on_rx(const radio::Rx& rx) {
         case wt::MSG_CONFIG:
             handle_config(rx);
             break;
+        case wt::MSG_STAT_REQ:
+            xSemaphoreTake(s_mtx, portMAX_DELAY);
+            memcpy(s_stat_reply_mac, rx.mac, 6);
+            s_stat_reply_ms = board_io::now_ms() + 150 + (radio::self_id() % 8) * 150;
+            xSemaphoreGive(s_mtx);
+            break;
+        case wt::MSG_STAT:
+            handle_stat(rx);
+            break;
         default:
             break;
     }
@@ -538,6 +632,7 @@ static void update_presence(uint32_t now) {
     if (!s_init) { memset(s_pres, 0, sizeof s_pres); s_init = true; }
 
     enum { EV_NONE, EV_ON, EV_OFF } ev = EV_NONE;
+    int online = 0;
     char name[12] = "";
     uint32_t ev_id = 0;
 
@@ -565,6 +660,7 @@ static void update_presence(uint32_t now) {
             if (ev == EV_NONE) { ev = EV_OFF; ev_id = p->id; memcpy(name, p->name, sizeof name); }
         }
     }
+    for (const auto& s : s_pres) online += (s.id && s.online) ? 1 : 0;
     radio::peers_unlock();
 
     if (ev == EV_NONE) return;
@@ -574,7 +670,8 @@ static void update_presence(uint32_t now) {
         snprintf(fallback, sizeof fallback, "node-%04lx", (unsigned long)(ev_id & 0xFFFF));
     }
     printf("[Presence] %s %s\n", name[0] ? name : fallback, ev == EV_ON ? "ONLINE" : "OFFLINE");
-    if (ev == EV_ON) notify_connected(); else notify_disconnected();
+    flight_rec::event(ev == EV_ON ? wt::FEV_PEER_ONLINE : wt::FEV_PEER_OFFLINE, ev_id);
+    if (ev == EV_ON) notify_connected(); else notify_disconnected(false, online == 0);
 }
 
 void tick(uint32_t now) {
@@ -582,6 +679,15 @@ void tick(uint32_t now) {
     if (now - last_rate_check >= 200) {
         last_rate_check = now;
         update_adaptive_rate(now);
+    }
+
+    if (s_ping_verdict_ms && static_cast<int32_t>(now - s_ping_verdict_ms) >= 0) {
+        s_ping_verdict_ms = 0;
+        if (s_ping_answers == 0) {
+            audio::tone(392, 120, 350);
+            audio::tone(262, 220, 350);
+            printf("ping: no answer\n");
+        }
     }
 
     static uint32_t last_presence_check = 0;
@@ -624,6 +730,7 @@ void tick(uint32_t now) {
                          (unsigned long)(cfg::kMaxTalkMs / 1000));
                 send_since = 0;
                 send_warned = false;
+                flight_rec::event(wt::FEV_TALK_TIMEOUT);
                 if (ptt_active()) toggle_ptt();
                 else if (audio::talking()) toggle_talk();
             }
@@ -634,6 +741,15 @@ void tick(uint32_t now) {
     }
 
     bool active_voice = audio::talking() || audio::sending() || audio::receiving();
+
+    bool stat_due = false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (s_stat_reply_ms && static_cast<int32_t>(now - s_stat_reply_ms) >= 0) {
+        s_stat_reply_ms = 0;
+        stat_due = true;
+    }
+    xSemaphoreGive(s_mtx);
+    if (stat_due) send_stat();
 
     // Group config: a few quick repeats after a change, then a slow refresh so late joiners
     // and nodes that missed it converge. Never during voice.

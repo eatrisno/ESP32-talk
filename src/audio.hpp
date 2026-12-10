@@ -60,6 +60,22 @@ void clear_talker(uint32_t sender);
 // The sender released PTT: plays the roger beep once its buffered voice has played out.
 void over_ended(uint32_t sender);
 
+// Last-message replay: the voice received in the last kReplaySeconds (pauses between overs
+// left out) is kept in PSRAM and can be played again. Live voice stops a replay.
+constexpr int kReplaySeconds = 30;
+bool replay_last();      // false: nothing has been received yet
+void replay_stop();
+bool replaying();
+
+// Voice delivery per talker since the previous call (for the flight recorder).
+struct RxStat {
+    uint32_t sender;
+    uint16_t played;     // frames played (40 ms each)
+    uint16_t concealed;  // frames that never arrived
+    uint8_t  gap;        // longest run of concealed frames
+};
+int rx_snapshot(RxStat* out, int max);
+
 struct Stats {
     uint32_t frames_sent, frames_gated, frames_played, lost, late, mic_bytes,
              spk_underrun;

@@ -1,14 +1,17 @@
 #include "input.hpp"
 
+#include <cstdio>
 #include <initializer_list>
 
 #include "audio.hpp"
 #include "board_io.hpp"
 #include "button.hpp"
+#include "click_seq.hpp"
 #include "config.hpp"
 #include "distress.hpp"
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "flight_rec.hpp"
 #include "hid_buttons.hpp"
 #include "menu.hpp"
 #include "net_ctrl.hpp"
@@ -25,8 +28,10 @@ wt::ButtonDetector s_headset_btn, s_boot_btn, s_up_btn, s_down_btn;
 
 uint32_t s_last_talk_click_ms = 0;
 uint8_t s_talk_click_count = 0;
-uint32_t s_last_boot_click_ms = 0;
-uint8_t s_boot_click_count = 0;
+wt::ClickSeq s_boot_clicks;  // menu closed: 1 = menu, 2 = ping, 3 = pair, 5 = SOS
+bool s_locked = false;
+enum class HoldUsed : uint8_t { No, Select, Unlock };
+HoldUsed s_boot_hold_used = HoldUsed::No;
 constexpr uint32_t kMultiClickWindowMs = 600;
 
 void init_gpio(gpio_num_t pin) {
@@ -40,42 +45,92 @@ void init_gpio(gpio_num_t pin) {
 
 bool low(gpio_num_t pin) { return pin != GPIO_NUM_NC && gpio_get_level(pin) == 0; }
 
+// The run of clicks on BOOT has ended (menu closed): do what the count means.
+void finish_boot_clicks(uint32_t now) {
+    const wt::ClickAction a = s_boot_clicks.poll(now);
+    if (a == wt::ClickAction::None) return;
+    if (menu::active() || s_locked || distress::active() || distress::armed() || voicemail::recording()) return;
+    switch (a) {
+        case wt::ClickAction::Menu:
+            if (board_io::boot_info().safe_mode) audio::tone(196, 60, 300);  // no menu in safe mode
+            else menu::enter();
+            break;
+        case wt::ClickAction::Ping:
+            net_ctrl::send_ping();
+            break;
+        case wt::ClickAction::Pair:
+            ESP_LOGI(TAG, "3 BOOT clicks -> pairing");
+            pairing::start(0, false);
+            break;
+        case wt::ClickAction::Sos:
+            ESP_LOGI(TAG, "5 BOOT clicks -> SOS countdown");
+            distress::arm();
+            break;
+        default: break;
+    }
+}
+
 void handle_press(wt::Press p, int which) {
     if (p == wt::Press::None) return;
     ESP_LOGI(TAG, "Button %d event: %d", which, static_cast<int>(p));
 
-    if (which == 3) {  // ESP32 BOOT button: 3x rapid click = Pair, 1x click = Menu, Long = Ping
+    // An SOS is counting down: any press calls it off (the hold that armed it gives no event
+    // on release).
+    if (distress::armed()) {
+        if (p == wt::Press::Click || p == wt::Press::Long) distress::cancel_arm();
+        return;
+    }
+
+    // BOOT, menu closed: 1 click = menu, 2 = ping, 3 = pair, 5 = SOS (counted, acting when the
+    // clicking stops); hold 2.5 s = SOS as well.
+    // In the menu: click = next, hold 0.8 s = select (at once, no need to release); back is the
+    // talk button. Locked: hold 0.8 s = unlock.
+    if (which == 3) {
         uint32_t now = board_io::now_ms();
         if (distress::active()) {
-            distress::toggle();
+            s_boot_clicks.reset();
+            if (p == wt::Press::Click) distress::toggle();
             return;
         }
         if (voicemail::recording()) {
+            s_boot_clicks.reset();
             if (p == wt::Press::Click) voicemail::send();
             return;
         }
-        if (p == wt::Press::Click) {
-            if (s_boot_click_count > 0 && (now - s_last_boot_click_ms <= 550)) {
-                s_boot_click_count++;
-            } else {
-                s_boot_click_count = 1;
-            }
-            s_last_boot_click_ms = now;
-            if (s_boot_click_count >= 3) {
-                s_boot_click_count = 0;
-                if (menu::active()) menu::exit(false);
-                ESP_LOGI(TAG, "3 rapid BOOT clicks -> Pairing Mode activated!");
-                pairing::start(0, false);
+        // A hold that already did something (select, unlock) is over: its release, or holding
+        // on to 2.5 s, must not also ping, unlock again or start an SOS.
+        if (s_boot_hold_used != HoldUsed::No) {
+            const HoldUsed used = s_boot_hold_used;
+            s_boot_hold_used = HoldUsed::No;
+            if (p == wt::Press::LongUp) return;
+            if (p == wt::Press::Hold) {
+                // Locked buttons never block an SOS: the hold that unlocked, kept to 2.5 s.
+                if (used == HoldUsed::Unlock && !menu::active()) distress::arm();
                 return;
             }
+            // anything else is a new press
+        }
+        if (s_locked) {
+            if (p == wt::Press::Click) {
+                audio::prompt_clear();
+                audio::prompt(wt::PROMPT_LOCKED);                          // "locked"
+            } else if (p == wt::Press::Long) {                             // held 0.8 s = unlock
+                set_locked(false);
+                s_boot_hold_used = HoldUsed::Unlock;
+            }
+            return;
         }
         if (!menu::active()) {
-            if (p == wt::Press::Click) menu::enter();
-            else if (p == wt::Press::Long) net_ctrl::send_ping();
+            // Clicks are counted and act when the clicking stops (see finish_boot_clicks).
+            if (p == wt::Press::Click) s_boot_clicks.click(now);
+            else if (p == wt::Press::Hold) distress::arm();                // held 2.5 s = SOS
             return;
         }
         if (p == wt::Press::Click) menu::next();
-        else if (p == wt::Press::Long) menu::select();   // fires while held: no release timing
+        else if (p == wt::Press::Long) {                                   // held 0.8 s = select
+            menu::select();
+            s_boot_hold_used = HoldUsed::Select;
+        }
         return;
     }
 
@@ -92,6 +147,11 @@ void handle_press(wt::Press p, int which) {
                 s_talk_click_count = 0;
                 voicemail::send();
             }
+            return;
+        }
+        if (menu::active()) {  // in the menu the talk button is "back"
+            s_talk_click_count = 0;
+            if (p == wt::Press::Click) menu::back();
             return;
         }
         if (p == wt::Press::Click) {
@@ -134,6 +194,17 @@ void init() {
 
 void on_hid_buttons(uint8_t down) { s_hid_down = down; }
 
+bool locked() { return s_locked; }
+void set_locked(bool on) {
+    if (on == s_locked) return;
+    s_locked = on;
+    s_boot_clicks.reset();
+    audio::prompt_clear();
+    audio::prompt(on ? wt::PROMPT_LOCKED : wt::PROMPT_UNLOCKED);
+    flight_rec::event(wt::FEV_LOCK, on ? 1 : 0, 0);
+    printf("[Lock] buttons %s\n", on ? "LOCKED (hold the menu button 0.8 s to unlock)" : "unlocked");
+}
+
 void tick(uint32_t now) {
     uint8_t hid = s_hid_down;
 
@@ -150,7 +221,7 @@ void tick(uint32_t now) {
         s_last_hid = hid;
     } else if (tog != s_last_toggle) {
         s_last_toggle = tog;
-        if (!net_ctrl::ptt_mode() || voicemail::recording()) {
+        if (!net_ctrl::ptt_mode() || voicemail::recording() || menu::active()) {
             handle_press(wt::Press::Click, 0);
         }
     }
@@ -175,7 +246,7 @@ void tick(uint32_t now) {
     s_last_hid = hid;
 
     handle_press(s_boot_btn.update(low(cfg::kPinBoot), now), 3);
-    if (!net_ctrl::ptt_mode() && cfg::kPinTalk != GPIO_NUM_NC) {
+    if ((!net_ctrl::ptt_mode() || menu::active()) && cfg::kPinTalk != GPIO_NUM_NC) {
         handle_press(s_headset_btn.update(low(cfg::kPinTalk), now), 0);
     }
     handle_press(s_up_btn.update(low(cfg::kPinVolUp), now), 1);
@@ -184,13 +255,16 @@ void tick(uint32_t now) {
     bool gpio_ptt_down = (cfg::kPinTalk != GPIO_NUM_NC && low(cfg::kPinTalk));
     static bool s_last_gpio_ptt_down = false;
     static uint32_t s_gpio_down_ms = 0;
-    if (net_ctrl::ptt_mode() && !menu::active() && !voicemail::recording() && !distress::active()) {
+    if (gpio_ptt_down && !s_last_gpio_ptt_down && distress::armed()) distress::cancel_arm();
+    if (net_ctrl::ptt_mode() && !menu::active() && !voicemail::recording() && !distress::active() &&
+        !distress::armed()) {
         if (gpio_ptt_down) {
             if (!s_last_gpio_ptt_down) s_gpio_down_ms = now;
             if (!net_ctrl::ptt_active() && (now - s_gpio_down_ms >= 30)) {
+                const bool busy = net_ctrl::busy_blip();  // before our own state changes anything
                 net_ctrl::set_ptt_active(true);
                 net_ctrl::broadcast_state();
-                audio::tone(880, 25, 350);
+                if (!busy) audio::tone(880, 25, 350);
                 ESP_LOGI(TAG, "PTT: TX active (GPIO 4 held)");
             }
         } else if (s_last_gpio_ptt_down && net_ctrl::ptt_active()) {
@@ -203,6 +277,8 @@ void tick(uint32_t now) {
         }
     }
     s_last_gpio_ptt_down = gpio_ptt_down;
+
+    finish_boot_clicks(now);
 
     if (s_talk_click_count > 0 && (now - s_last_talk_click_ms > kMultiClickWindowMs)) {
         s_talk_click_count = 0;

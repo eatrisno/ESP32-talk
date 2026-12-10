@@ -33,8 +33,8 @@ reached through the others (mesh relay, up to 2 hops).
 
 | Pin | Use | Notes |
 |---|---|---|
-| GPIO 0 | BOOT button | Talk on/off, long press = ping |
-| GPIO 4 | External talk button | Optional, to GND |
+| GPIO 0 | BOOT button | Menu, ping, SOS, pairing (see below) |
+| GPIO 4 | External talk button | Optional, to GND. With gloves this is the button to have: a large one. |
 | GPIO 1 / 2 | Volume up / down | Optional, to GND |
 | GPIO 48 | WS2812 LED | DevKitC v1.1 uses GPIO 38. Change `cfg::kPinLed` in `src/config.hpp` |
 | GPIO 19 / 20 | USB D- / D+ | Headset |
@@ -43,15 +43,47 @@ reached through the others (mesh relay, up to 2 hops).
 
 | Action | Result |
 |---|---|
-| Click BOOT, the external button or the headset button | Mic on/off. Rising chime = on, falling chime = off. Same chime and LED for every button. |
-| Long press (1.5 s) | Ping all nodes, results on the console |
-| Vol +/- (pins or headset) | ±10 %, saved. A higher beep means louder. A beep at the limit means it can't go further. |
-| Another node turns its mic on/off | Short high/low beep |
-| Headset plugged in | Rising chime once the speaker is ready |
-| You send a ping | Short high beep (1800 Hz) |
+| Talk button (headset, or the external button on GPIO 4) | Hands-free mode: click = mic on/off. PTT mode: talk while held (GPIO 4) or click on/off (headset). |
+| 1 click on BOOT | Opens the voice menu on "Replay" (about half a second after the click: the node waits to see whether more clicks follow) |
+| 2 quick clicks on BOOT | Ping: one high note for every node that answers, a low falling pair if none does. Also a marker in the flight recorder: "look at what happened here". |
+| 3 quick clicks on BOOT | Pairing |
+| 5 quick clicks on BOOT | SOS. An alarm sounds for 3 s first; any button press in that time calls it off. |
+| Hold BOOT for 2.5 s | SOS, the same way |
+| In the menu: click BOOT / headset Vol +/- | Next item / previous, next item. Quick clicks in the menu only move through it. |
+| In the menu: hold BOOT for 0.8 s | Select (at once, no need to release) |
+| In the menu: select "Back" / "Exit", or the talk button | Back (up one level; closes the menu at the top). The menu also closes after 60 s. |
+| 5 quick clicks on the talk button | SOS at once |
+| Vol +/- (pins or headset) | ±10 %, saved |
+| Menu > Lock (one step back from Replay) | Locks the buttons against gloves and pockets: clicks on BOOT are ignored ("Locked" is spoken). Talk, volume and the 2.5 s SOS hold still work. |
+| Locked: hold BOOT for 0.8 s | Unlock ("Unlocked"). A restart also unlocks. |
+| Three low notes at start-up | The previous run ended in a crash (panic, watchdog, brownout): see `s` and `flog` on the console |
+| The three low notes twice at start-up | Safe mode: three crashes in a row. Radio and voice only: no relaying, menu, walk mode or flight recorder. A power cycle, or two minutes without a crash followed by any restart, returns to normal. |
+| Rising two notes / falling two notes | A node came (back) into range / dropped out of range (not heard for 15 s). The falling pair twice: nobody is left in range. |
+| Two short low notes when you press talk | Somebody else is talking. You are still sent, but they may not hear you. |
 
-With the mic on, audio is only sent while you speak (voice gate, 400 ms hangover). The mic turns itself off
-after 2 minutes open.
+With the mic on, audio is only sent while you speak (voice gate, 400 ms hangover). After 60 s of sending
+without a pause the mic closes (two warning beeps 10 s before); an SOS is exempt.
+
+Menu: Replay, Voice note (Record, Inbox, Delete all, Back), Radar, Walk mode, Pair (Pair / add node, Delete
+all pairings, Back), Config (prompt volume, repeater on/off, Back), Lock, Exit. Every level ends in a spoken
+"Back" ("Exit" at the top), so the BOOT button alone always gets out.
+
+### Flight recorder
+
+Each node keeps a log in flash of what its links, voice delivery and health looked like: one line a
+second while voice is on the air, one every 10 s otherwise, plus events (node in or out of range, mic
+time-out, headset unplugged, codec fallback, SOS, ping marker, resets). It holds about 55,000 lines and
+overwrites the oldest. At home, on the console:
+
+```
+flog          print everything as CSV (boot number, uptime, then the fields named in the first lines)
+flog stat     how much is stored
+flog clear
+rstat         ask every node in range for its health counters (resets, RAM, voice loss, log size)
+```
+
+Flash is written only in pauses, so the seconds just before a crash in the middle of an over are missing
+from the log; the reset itself and everything up to the last pause are there.
 
 | LED | Meaning |
 |---|---|
@@ -203,7 +235,7 @@ send `MSG_AUDIO`, which this firmware still plays), so update every node.
 * Two nodes whose MACs share the last 4 bytes collide (one ignores the other). Rare; not detected.
 * The USB audio driver is a patched copy of Espressif's `usb_host_uac` 1.5.0 in `components/usb_host_uac`
   (rate feedback, exact alternate setting). See `PATCHES.md` there before updating it.
-* No OTA update yet (the partition table keeps a second slot for it). Flash over USB.
+* No OTA update. Flash over USB. (The second app slot is now the flight recorder.)
 * UAC 2.0-only headsets are not supported (the ESP-IDF UAC host driver is UAC 1.0). Most USB-C headsets
   are UAC 1.0.
 * Range: Espressif LR 250 kbit/s at 20 dBm, fixed by default. Each voice frame is sent three times

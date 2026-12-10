@@ -45,6 +45,13 @@ CUES = [
     ('hands free.wav',               'Hands free'),
     ('channel.wav',                  'Channel'),
     ('exit.wav',                     'Exit'),
+    ('replay.wav',                   'Replay'),
+    ('lock.wav',                     'Lock'),
+    ('locked.wav',                   'Locked'),
+    ('unlocked.wav',                 'Unlocked'),
+    ('repeater on.wav',              'Repeater on'),
+    ('repeater off.wav',             'Repeater off'),
+    ('back.wav',                     'Back'),
 
     # Feature Toggles
     ('walk mode enabled.wav',        'Walk mode enabled'),

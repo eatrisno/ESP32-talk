@@ -137,7 +137,15 @@ int PeerTable::count() const {
 }
 
 bool PeerTable::should_relay(uint32_t sender_id, int8_t rx_rssi, uint32_t now_ms) {
-    if (repeater_mode_) return true; // Dedicated repeater ALWAYS forwards all valid multi-hop traffic!
+    if (repeater_mode_) {
+        // A dedicated repeater forwards everything, however strong the links look to it -- but
+        // only while somebody other than the sender is around to hear the copy. With two nodes
+        // a relay reaches no one and just doubles the air time.
+        for (const auto& p : peers_) {
+            if (p.used && p.id != sender_id && age_ms(now_ms, p.last_ms) <= kPeerTimeoutMs) return true;
+        }
+        return false;
+    }
 
     // Weak below kRelayWeakDbm; once relaying, a link has to reach kRelayStrongDbm to count as
     // good again.

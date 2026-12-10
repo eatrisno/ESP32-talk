@@ -7,6 +7,7 @@
 #include "adpcm.hpp"
 #include "config.hpp"
 #include "dsp.hpp"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -81,6 +82,30 @@ std::atomic<uint8_t> s_prompt_volume{cfg::kDefaultPromptVolume};
 std::atomic<float> s_cached_gain{0.49f};  // precomputed gain for default volume 70
 Stats s_stats;
 uint32_t s_holds_done = 0;  // holds of talker streams already closed (spk task only)
+
+// Last-message replay ring (8 kHz mono, PSRAM). Written and read by the speaker task only;
+// other tasks ask through the two flags.
+constexpr size_t kReplaySamples = static_cast<size_t>(kReplaySeconds) * wt::kVoiceRate;
+int16_t* s_replay = nullptr;
+size_t s_replay_head = 0, s_replay_fill = 0;
+std::atomic<bool> s_replay_req{false}, s_replay_stop{false}, s_replaying{false};
+
+// Per-talker delivery since the last rx_snapshot(). Guarded by s_mtx.
+RxStat s_rx[kMaxTalkers] = {};
+
+void rx_count_locked(uint32_t sender, uint16_t played, uint16_t concealed, uint8_t gap) {
+    RxStat* slot = nullptr;
+    for (auto& r : s_rx)
+        if (r.sender == sender) { slot = &r; break; }
+    if (!slot)
+        for (auto& r : s_rx)
+            if (r.sender == 0 || (r.played == 0 && r.concealed == 0)) { slot = &r; break; }
+    if (!slot) return;
+    if (slot->sender != sender) *slot = RxStat{sender, 0, 0, 0};
+    slot->played += played;
+    slot->concealed += concealed;
+    if (gap > slot->gap) slot->gap = gap;
+}
 
 uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
 
@@ -257,6 +282,10 @@ void spk_task(void*) {
     static wt::CodedFrame coded[kMaxTalkers + 1];
     wt::JitterBuffer::Next what[kMaxTalkers + 1];
     uint32_t gen[kMaxTalkers + 1];
+    uint32_t snd[kMaxTalkers] = {};       // who is in each talker slot
+    uint8_t gap_run[kMaxTalkers] = {};    // concealed frames in a row, per slot
+    size_t replay_pos = 0, replay_left = 0;
+    uint32_t last_rec_ms = 0;
     wt::Resampler rs;
     uint32_t cur_rate = 0;
     // Warm-up: Opus allocates this task's working memory on first use; do it now, not mid-over.
@@ -288,6 +317,7 @@ void spk_task(void*) {
             if (!t.used) continue;
             what[i] = t.jb.next(coded[i]);
             gen[i] = t.jb.stream_gen();
+            snd[i] = t.sender;
             // Buffered after this pop, plus the frame being played now.
             uint32_t d = static_cast<uint32_t>(t.jb.depth() + 1) * wt::kFrameMs;
             if (t.jb.active() && d > delay) delay = d;
@@ -316,12 +346,53 @@ void spk_task(void*) {
             if (st.gen != gen[i]) {  // a new stream in this slot: start from clean decoder state
                 st.dec.reset();
                 st.gen = gen[i];
+                if (i != kLoopStream) gap_run[i] = 0;
             }
-            if (what[i] == wt::JitterBuffer::Next::Frame) st.dec.decode(coded[i], one);
+            bool got = what[i] == wt::JitterBuffer::Next::Frame;
+            if (got) st.dec.decode(coded[i], one);
             else st.dec.conceal(one);
             wt::mix_into(bus, one, wt::kFrameSamples);
             any = true;
-            if (i != kLoopStream) talkers++;
+            if (i != kLoopStream) {
+                talkers++;
+                gap_run[i] = got ? 0 : static_cast<uint8_t>(gap_run[i] < 255 ? gap_run[i] + 1 : 255);
+                xSemaphoreTake(s_mtx, portMAX_DELAY);
+                rx_count_locked(snd[i], got ? 1 : 0, got ? 0 : 1, gap_run[i]);
+                xSemaphoreGive(s_mtx);
+            }
+        }
+        // Last-message replay: keep what is received; play it again on request.
+        if (s_replay) {
+            if (s_replay_stop.exchange(false)) replay_left = 0;
+            if (s_replay_req.exchange(false) && s_replay_fill > 0) {
+                replay_pos = (s_replay_head + kReplaySamples - s_replay_fill) % kReplaySamples;
+                replay_left = s_replay_fill;
+            }
+            if (talkers > 0) {
+                replay_left = 0;  // live voice wins
+                if (s_replay_fill > 0 && now - last_rec_ms > 1000) {  // a new over: short pause first
+                    for (size_t i = 0; i < wt::kVoiceRate / 5; i++) {
+                        s_replay[s_replay_head] = 0;
+                        s_replay_head = (s_replay_head + 1) % kReplaySamples;
+                    }
+                    s_replay_fill += wt::kVoiceRate / 5;
+                }
+                last_rec_ms = now;
+                for (size_t i = 0; i < wt::kFrameSamples; i++) {
+                    s_replay[s_replay_head] = wt::clip16(wt::soft_limit(bus[i]));
+                    s_replay_head = (s_replay_head + 1) % kReplaySamples;
+                }
+                s_replay_fill += wt::kFrameSamples;
+                if (s_replay_fill > kReplaySamples) s_replay_fill = kReplaySamples;
+            } else if (replay_left > 0) {
+                size_t n = replay_left < wt::kFrameSamples ? replay_left : wt::kFrameSamples;
+                for (size_t i = 0; i < n; i++) {
+                    bus[i] += s_replay[replay_pos];
+                    replay_pos = (replay_pos + 1) % kReplaySamples;
+                }
+                replay_left -= n;
+            }
+            s_replaying.store(replay_left > 0, std::memory_order_relaxed);
         }
         float g = s_cached_gain.load(std::memory_order_relaxed);
         for (size_t i = 0; i < wt::kFrameSamples; i++) mix[i] = wt::clip16(wt::soft_limit(bus[i] * g));
@@ -379,6 +450,8 @@ void start() {
         s_stats.opus_rx = ok == kMaxTalkers + 1;
         ESP_LOGI("audio", "Opus decoders: %d of %d ready", ok, kMaxTalkers + 1);
     }
+    s_replay = static_cast<int16_t*>(heap_caps_malloc(kReplaySamples * sizeof(int16_t), MALLOC_CAP_SPIRAM));
+    if (!s_replay) ESP_LOGW("audio", "no PSRAM for the replay buffer: last-message replay is off");
     // Core 1: audio. Opus uses ~4 KB of task stack (its scratch memory is in PSRAM).
     xTaskCreatePinnedToCore(mic_task, "mic", 10240, nullptr, 8, nullptr, 1);  // ~2.4 KB spare at 8 KB
     xTaskCreatePinnedToCore(spk_task, "spk", 8192, nullptr, 9, nullptr, 1);
@@ -500,6 +573,28 @@ void clear_talker(uint32_t sender) {
         }
     }
     xSemaphoreGive(s_mtx);
+}
+
+bool replay_last() {
+    if (!s_replay || s_replay_fill == 0) return false;
+    s_replay_stop.store(false, std::memory_order_relaxed);
+    s_replay_req.store(true, std::memory_order_relaxed);
+    return true;
+}
+void replay_stop() { s_replay_stop.store(true, std::memory_order_relaxed); }
+bool replaying() { return s_replaying.load(std::memory_order_relaxed) || s_replay_req.load(std::memory_order_relaxed); }
+
+int rx_snapshot(RxStat* out, int max) {
+    int n = 0;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    for (auto& r : s_rx) {
+        if (r.sender == 0 || (r.played == 0 && r.concealed == 0)) continue;
+        if (n < max) out[n++] = r;
+        r.played = r.concealed = 0;
+        r.gap = 0;
+    }
+    xSemaphoreGive(s_mtx);
+    return n;
 }
 
 Stats stats() { return s_stats; }

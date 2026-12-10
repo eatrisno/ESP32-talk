@@ -83,6 +83,8 @@ enum MsgType : uint8_t {
     MSG_CONFIG     = 18,  // group-wide PHY rate settings set from any node
     MSG_PAIR_SYNC  = 19,  // authenticated group-roster sync from an already-paired teammate
     MSG_VOICE      = 20,  // live voice: one coded frame + copy of an earlier one (see top)
+    MSG_STAT_REQ   = 21,  // "send me your health counters" (console `rstat`); older nodes ignore it
+    MSG_STAT       = 22,  // StatPayload
 };
 
 #pragma pack(push, 1)
@@ -122,6 +124,22 @@ struct ChannelSwitchPayload {
     uint8_t  target_channel;
     uint8_t  backup_channel; // 0 if none, or 1..13
     uint32_t seq;
+};
+
+// A node's health, asked for over the radio so nodes without a laptop can be checked.
+struct StatPayload {
+    uint32_t sender;
+    uint32_t uptime_s;
+    uint16_t boots, crashes;
+    uint8_t  reason, last_crash;    // esp_reset_reason() of this boot / of the last crash
+    uint16_t heap_free16, heap_min16, heap_big16;  // internal RAM, 16-byte units
+    int8_t   temp_c;
+    uint16_t volt_mv;
+    uint16_t rx_drop, tx_fail;
+    uint32_t played, lost;          // voice frames
+    uint8_t  enc_max_ms, fallbacks;
+    uint32_t flog_records;
+    char     name[12];
 };
 
 struct DistressPayload {
@@ -186,6 +204,7 @@ struct PiggybackBeacon {
 static_assert(sizeof(VoicemailPayload) + 10 <= kMaxPlainV1, "VoicemailPayload within 10 B of v1 frame limit");
 static_assert(sizeof(VoicemailContPayload) + 10 <= kMaxPlainV1, "VoicemailContPayload within 10 B of v1 frame limit");
 static_assert(sizeof(PiggybackBeacon) <= kMaxPlainV1, "PiggybackBeacon exceeds v1 plain size");
+static_assert(sizeof(StatPayload) <= kMaxPlainV1, "StatPayload exceeds v1 plain size");
 static_assert(sizeof(PairPayload) <= kMaxPlainV1, "PairPayload exceeds v1 plain size");
 static_assert(sizeof(PairSyncPayload) <= kMaxPlainV1, "PairSyncPayload exceeds v1 plain size");
 static_assert(sizeof(VoicemailBatchHeader) != sizeof(VoicemailPayload), "batch header size distinct");

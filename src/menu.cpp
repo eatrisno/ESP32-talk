@@ -4,7 +4,11 @@
 
 #include "audio.hpp"
 #include "board_io.hpp"
+#include "flight_rec.hpp"
+#include "input.hpp"
 #include "menu_nav.hpp"
+#include "mesh.hpp"
+#include "net_ctrl.hpp"
 #include "pairing.hpp"
 #include "range_walk.hpp"
 #include "voicemail.hpp"
@@ -47,12 +51,16 @@ void say_volume() {
     printf("[%s] %u%%\n", level_name(Level::PromptVolume), audio::prompt_volume());
 }
 
-void announce(bool clear = true) {
+void announce(bool clear = true, bool opening = false) {
     if (clear) audio::prompt_clear();
     const char* label = "";
     switch (s_nav.level()) {
         case Level::Main:
             switch (s_nav.item()) {
+                case Nav::M_REPLAY:
+                    audio::prompt(wt::PROMPT_REPLAY);  // queued after "Menu" on opening
+                    label = "Replay (the last 30 s received)";
+                    break;
                 case Nav::M_VOICE_NOTE: audio::prompt(wt::PROMPT_MENU_VOICE_NOTE); label = "Voice note"; break;
                 case Nav::M_RADAR: audio::prompt(wt::PROMPT_RADAR); label = "Radar (who is around)"; break;
                 case Nav::M_WALK:
@@ -61,7 +69,8 @@ void announce(bool clear = true) {
                     break;
                 case Nav::M_PAIR: audio::prompt(wt::PROMPT_MENU_PAIR); label = "Pair"; break;
                 case Nav::M_CONFIG: audio::prompt(wt::PROMPT_MENU_CONFIG); label = "Config"; break;
-                case Nav::M_EXIT: audio::prompt(wt::PROMPT_EXIT); label = "Exit (close menu)"; break;
+                case Nav::M_LOCK: audio::prompt(wt::PROMPT_LOCK); label = "Lock buttons"; break;
+                case Nav::M_EXIT: audio::prompt(wt::PROMPT_EXIT); label = "Exit"; break;
             }
             break;
         case Level::Voicemail:
@@ -69,21 +78,29 @@ void announce(bool clear = true) {
                 case Nav::VM_RECORD: audio::prompt(wt::PROMPT_VM_RECORD); label = "Record"; break;
                 case Nav::VM_INBOX: audio::prompt(wt::PROMPT_VM_INBOX); label = "Inbox"; break;
                 case Nav::VM_DELETE_ALL: audio::prompt(wt::PROMPT_VM_DELETE_ALL); label = "Delete all voice notes"; break;
-                case Nav::VM_EXIT: audio::prompt(wt::PROMPT_EXIT); label = "Exit (back)"; break;
+                case Nav::VM_BACK: audio::prompt(wt::PROMPT_BACK); label = "Back"; break;
             }
             break;
         case Level::InboxAction:
-            audio::prompt(s_nav.item() == Nav::IA_DELETE ? wt::PROMPT_VM_DELETE : wt::PROMPT_EXIT);
-            label = s_nav.item() == Nav::IA_DELETE ? "Delete this message" : "Exit (leave inbox)";
+            if (s_nav.item() == Nav::IA_BACK) { audio::prompt(wt::PROMPT_BACK); label = "Back (keep the message)"; }
+            else { audio::prompt(wt::PROMPT_VM_DELETE); label = "Delete this message"; }
             break;
         case Level::Pair:
             if (s_nav.item() == Nav::P_JOIN) { audio::prompt(wt::PROMPT_MENU_PAIR); label = "Pair / add node"; }
-            else if (s_nav.item() == Nav::P_CLEAR) { audio::prompt(wt::PROMPT_VM_DELETE_ALL); label = "Delete all pairings (open mesh)"; }
-            else { audio::prompt(wt::PROMPT_EXIT); label = "Exit (back)"; }
+            else if (s_nav.item() == Nav::P_BACK) { audio::prompt(wt::PROMPT_BACK); label = "Back"; }
+            else { audio::prompt(wt::PROMPT_VM_DELETE_ALL); label = "Delete all pairings (open mesh)"; }
             break;
         case Level::Config:
-            if (s_nav.item() == Nav::C_AUDIO) { audio::prompt(wt::PROMPT_CFG_AUDIO); label = "Audio: prompt volume"; }
-            else { audio::prompt(wt::PROMPT_EXIT); label = "Exit (back)"; }
+            if (s_nav.item() == Nav::C_BACK) {
+                audio::prompt(wt::PROMPT_BACK);
+                label = "Back";
+            } else if (s_nav.item() == Nav::C_REPEATER) {
+                audio::prompt(net_ctrl::repeater_mode() ? wt::PROMPT_REPEATER_ON : wt::PROMPT_REPEATER_OFF);
+                label = net_ctrl::repeater_mode() ? "Repeater (on)" : "Repeater (off)";
+            } else {
+                audio::prompt(wt::PROMPT_CFG_AUDIO);
+                label = "Audio: prompt volume";
+            }
             break;
         case Level::PromptVolume: say_volume(); return;
         case Level::Confirm:
@@ -125,12 +142,34 @@ void run(Action a) {
             exit_tone();
             printf("[Menu] Exited.\n");
             break;
+        case Action::Replay:
+            audio::prompt_clear();
+            if (audio::replay_last()) {
+                flight_rec::event(wt::FEV_REPLAY);
+                printf("[Menu] Replaying the last received voice.\n");
+            } else {  // nothing received yet: two low notes
+                audio::tone(330, 60, 300);
+                audio::tone(0, 40);
+                audio::tone(262, 90, 300);
+                printf("[Menu] Nothing to replay yet.\n");
+            }
+            break;
         case Action::Radar:
             audio::prompt_clear();
             voicemail::radar_check();
             break;
         case Action::ToggleWalk:
             range_walk::toggle_walk_mode();
+            announce();
+            break;
+        case Action::Lock:
+            printf("[Menu] Exited.\n");
+            audio::prompt_clear();
+            input::set_locked(true);
+            break;
+        case Action::ToggleRepeater:
+            net_ctrl::set_repeater_mode(!net_ctrl::repeater_mode());
+            flight_rec::event(wt::FEV_REPEATER, net_ctrl::repeater_mode() ? 1 : 0, 0);
             announce();
             break;
         case Action::Record:
@@ -146,7 +185,7 @@ void run(Action a) {
             }
             s_nav.inbox_opened(n);
             voicemail::set_inbox_idx(0);
-            printf("[%s] %d message(s). Click: next, long: delete/cancel, hold: back.\n",
+            printf("[%s] %d message(s). Click: next, select: delete, back: leave.\n",
                    level_name(Level::Inbox), n);
             voicemail::play_inbox(0);
             break;
@@ -216,12 +255,13 @@ void run(Action a) {
 bool active() { return s_nav.active(); }
 
 void enter() {
-    s_nav.open();  // reopens on the last main item
+    s_nav.open();  // always on Replay
     s_last_activity_ms = board_io::now_ms();
+    audio::replay_stop();
     audio::prompt_clear();
     audio::prompt(wt::PROMPT_MENU);
-    printf("[Menu] Opened. Click: next, hold: select. Each list ends with Exit.\n");
-    announce(false);
+    printf("[Menu] Opened. Click: next, hold 0.8 s: select, talk button: back.\n");
+    announce(false, true);
 }
 
 void exit(bool play_tone) {
@@ -241,7 +281,7 @@ void tick(uint32_t now) {
     if (!s_nav.active()) return;
     if (audio::prompt_busy() || voicemail::playback_active()) {
         s_last_activity_ms = now;
-    } else if (now - s_last_activity_ms >= kIdleExitMs) {
+    } else if (wt::age_ms(now, s_last_activity_ms) >= kIdleExitMs) {  // stamped by button handlers
         exit(true);
     }
 }

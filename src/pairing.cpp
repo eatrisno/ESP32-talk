@@ -6,6 +6,7 @@
 #include "audio.hpp"
 #include "board_io.hpp"
 #include "esp_mac.h"
+#include "flight_rec.hpp"
 #include "led.hpp"
 #include "net_ctrl.hpp"
 #include "protocol.hpp"
@@ -207,6 +208,7 @@ void finish(bool success) {
         s_sync_next_ms = board_io::now_ms() + 500;
 
         announce_group_complete(total_nodes);
+        flight_rec::event(wt::FEV_PAIRED, total_nodes);
     } else {
         printf("\n*** [PAIRING TIMEOUT] No new peers discovered. Existing paired peers preserved (%u). ***\n\n",
                s_group.count);
@@ -389,7 +391,7 @@ void tick(uint32_t now) {
 
     if (!s_active) return;
 
-    if (now - s_last_beacon_ms >= kBeaconPeriodMs) {
+    if (wt::age_ms(now, s_last_beacon_ms) >= kBeaconPeriodMs) {
         s_last_beacon_ms = now;
         wt::PairPayload pp;
         build_pair_payload(pp);
@@ -397,7 +399,7 @@ void tick(uint32_t now) {
     }
 
     // Soft sonar tick every 2s while searching so headset wearer knows Pairing is still listening
-    if (now - s_last_tick_tone_ms >= kSonarTickMs) {
+    if (wt::age_ms(now, s_last_tick_tone_ms) >= kSonarTickMs) {
         s_last_tick_tone_ms = now;
         if (!audio::prompt_busy()) {
             audio::tone(740, 18, 150);
@@ -410,7 +412,9 @@ void tick(uint32_t now) {
         return;
     }
 
-    if (now - s_start_ms >= kPairWindowMs) {
+    // age_ms: start() runs from a button handler with a clock reading that can be a moment after
+    // this loop's `now`; the unsigned difference then wrapped and pairing "timed out" at once.
+    if (wt::age_ms(now, s_start_ms) >= kPairWindowMs) {
         if (s_new_added > 0) {
             finish(true);
         } else {

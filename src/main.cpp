@@ -10,6 +10,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "flight_rec.hpp"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "input.hpp"
@@ -38,6 +39,8 @@ void on_headset_state(bool connected) {
 
 extern "C" void app_main() {
     board_io::init();
+    const bool safe = board_io::boot_info().safe_mode;
+    if (!safe) flight_rec::init();
     led::start();
     led::set(led::Color::Blue);
     input::init();
@@ -55,6 +58,8 @@ extern "C" void app_main() {
         vTaskDelay(portMAX_DELAY);
     }
 
+    if (!safe) flight_rec::boot(session);
+
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     if (!radio::start(ch, session, net_ctrl::on_rx)) {
@@ -63,12 +68,14 @@ extern "C" void app_main() {
         vTaskDelay(portMAX_DELAY);
     }
 
+    if (safe) radio::set_relay_enabled(false);
     pairing::apply_to_radio();
     net_ctrl::init(ch, backup_ch);
     audio::start();
-    range_walk::init(board_io::nvs_u8("walk", 0) != 0);
+    range_walk::init(!safe && board_io::nvs_u8("walk", 0) != 0);
     usb_headset::start(input::on_hid_buttons, on_headset_state);
     console::start();
+    radio::set_app_ready();
 
     char name[12];
     board_io::copy_node_name(name, sizeof(name));
@@ -82,6 +89,15 @@ extern "C" void app_main() {
         static bool s_ready_announced = false;
         if (!s_ready_announced && usb_headset::spk_ready()) {
             s_ready_announced = true;
+            // The last run ended in a crash (panic, watchdog, brownout): three low notes first,
+            // so it is noticed without a console. `s` and `flog` say more.
+            // Safe mode (crash after crash): the three notes twice.
+            if (board_io::boot_info().crashed) {
+                for (int i = 0; i < (safe ? 6 : 3); i++) {
+                    audio::tone(196, 160, 450);
+                    audio::tone(0, i == 2 ? 400 : 90);
+                }
+            }
             audio::prompt(wt::PROMPT_READY);
         }
 
@@ -92,6 +108,7 @@ extern "C" void app_main() {
         net_ctrl::tick(now);
         range_walk::tick(now, audio::talking() || audio::sending() || audio::receiving());
         distress::tick(now);
+        if (!safe) flight_rec::tick(now);
         pairing::tick(now);
         board_io::update_led(now);
 
