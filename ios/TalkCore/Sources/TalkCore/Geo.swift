@@ -65,6 +65,24 @@ public enum Signal {
         return (Int(rssi) + 108) * 100 / 43
     }
 
+    /// Distance guessed from signal strength alone, as a band in metres: `near` if the path is
+    /// obstructed (signal falls with distance cubed), `far` if it is open air (squared), taking
+    /// about -40 dBm at 1 m for these radios at full power. The truth can lie outside the band:
+    /// a wall, a body or a hill costs 10-20 dB, which reads as several times further away. Where
+    /// both ends have GPS, use that instead. nil when there is no direct signal reading.
+    public static func distanceBand(rssi: Int8) -> (near: Double, far: Double)? {
+        guard rssi != 0, rssi < -40 else { return rssi == 0 ? nil : (near: 1, far: 1) }
+        let loss = Double(-40 - Int(rssi))
+        return (near: pow(10, loss / 30), far: pow(10, loss / 20))
+    }
+
+    /// "20-110 m", "150 m-1.8 km"; "under 5 m" when very close.
+    public static func formatDistanceBand(rssi: Int8) -> String? {
+        guard let band = distanceBand(rssi: rssi) else { return nil }
+        if band.far < 5 { return "under 5 m" }
+        return "\(Geo.formatDistance(max(5, band.near)))-\(Geo.formatDistance(band.far))"
+    }
+
     /// 0...4 bars.
     public static func bars(rssi: Int8) -> Int {
         let p = percent(rssi: rssi)

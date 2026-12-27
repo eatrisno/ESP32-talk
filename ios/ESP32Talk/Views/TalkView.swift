@@ -2,12 +2,19 @@ import SwiftUI
 import TalkCore
 
 /// The main screen: messages on top, a line to type, and the three controls under it:
-/// speaker, push-to-talk, emergency (hold 3 seconds).
+/// speaker, talk (hold, tap to latch, or slide up to lock), emergency (3 taps or hold).
 struct TalkView: View {
     @EnvironmentObject var model: AppModel
     @State private var draft = ""
     @State private var sosHolding = false
     @State private var sosTimer: Timer?
+    @State private var sosTaps: [Date] = []
+    @State private var sosFired = false
+    @State private var talkPressing = false
+    @State private var talkPressStart = Date()
+    @State private var talkLatched = false
+    @State private var talkLocking = false
+    @State private var talkStopOnRelease = false
     @FocusState private var typing: Bool
 
     var body: some View {
@@ -100,8 +107,8 @@ struct TalkView: View {
 
     private var status: String {
         guard model.ble.isReady else { return "Not connected. Choose your node on the Settings tab." }
-        if model.sosActive { return "Your SOS is on: everyone gets your position and hears your microphone. Hold OK 3 seconds to cancel." }
-        if model.nodeSOSByOthers { return "SOS is on at your node. If everyone here is fine, hold the OK button 3 seconds to cancel it." }
+        if model.sosActive { return "Your SOS is on: everyone gets your position and hears your microphone. Tap OK three times or hold it to cancel." }
+        if model.nodeSOSByOthers { return "SOS is on at your node. If everyone here is fine, tap OK three times or hold it to cancel." }
         if model.headsetOnNode { return "A USB headset is plugged into the node: talk and listen there." }
         if model.micDenied { return "Microphone access is off (Settings). You can listen and send text." }
         if model.pttHeld { return "You are on air" }
@@ -147,6 +154,13 @@ struct TalkView: View {
             && !model.micDenied
     }
 
+    // Three ways to talk, as in a meeting app:
+    //   hold            talk while the finger is down
+    //   tap             microphone stays on until the next tap
+    //   hold + slide up lock it on without keeping the finger down
+    private static let tapSeconds = 0.35
+    private static let lockSlide: CGFloat = -60
+
     private var talkButton: some View {
         ZStack {
             Circle()
@@ -154,27 +168,62 @@ struct TalkView: View {
                 .frame(width: 132, height: 132)
                 .shadow(radius: model.pttHeld ? 1 : 6)
             VStack(spacing: 4) {
-                Image(systemName: model.pttHeld ? "mic.fill" : "mic").font(.system(size: 40))
-                Text(model.pttHeld ? "Talking" : "Hold to talk").font(.subheadline.weight(.semibold))
+                Image(systemName: model.pttHeld ? (talkLatched || talkLocking ? "lock.fill" : "mic.fill") : "mic")
+                    .font(.system(size: 38))
+                Text(talkLabel)
+                    .font(.subheadline.weight(.semibold))
+                    .multilineTextAlignment(.center)
             }
             .foregroundColor(.white)
+            .padding(.horizontal, 6)
         }
-        .scaleEffect(model.pttHeld ? 0.95 : 1)
-        .animation(.easeOut(duration: 0.1), value: model.pttHeld)
+        .scaleEffect(talkPressing ? 0.95 : 1)
+        .animation(.easeOut(duration: 0.1), value: talkPressing)
         // A drag of zero distance is "finger down"; it ends when the finger lifts anywhere.
         .gesture(DragGesture(minimumDistance: 0)
-            .onChanged { _ in
-                typing = false
-                model.ptt(true)
+            .onChanged { value in
+                if !talkPressing {
+                    talkPressing = true
+                    talkPressStart = Date()
+                    typing = false
+                    talkStopOnRelease = talkLatched      // a tap while latched switches it off
+                    if !talkLatched { model.ptt(true) }
+                }
+                if !talkStopOnRelease && value.translation.height < Self.lockSlide { talkLocking = true }
             }
-            .onEnded { _ in model.ptt(false) })
-        .accessibilityLabel("Push to talk")
+            .onEnded { _ in
+                let quickTap = Date().timeIntervalSince(talkPressStart) < Self.tapSeconds
+                if talkStopOnRelease {
+                    talkLatched = false
+                    model.ptt(false)
+                } else if (quickTap || talkLocking) && model.pttHeld {
+                    talkLatched = true               // keep talking until the next tap
+                } else {
+                    model.ptt(false)
+                }
+                talkPressing = false
+                talkLocking = false
+            })
+        // The node can close the microphone itself (60 s limit, someone's SOS, link lost).
+        .onChange(of: model.pttHeld) { held in
+            if !held { talkLatched = false }
+        }
+        .accessibilityLabel(model.pttHeld ? "Stop talking" : "Talk")
+        .accessibilityHint("Tap to keep the microphone on, or hold to talk while holding")
         .accessibilityAddTraits(.isButton)
     }
 
-    // Hold for 3 seconds to send the SOS, and again to cancel it. No tap does anything, so a
-    // touch next to the talk button cannot set it off.
+    private var talkLabel: String {
+        if talkLatched { return "On air\ntap to stop" }
+        if talkLocking { return "Locked" }
+        if model.pttHeld { return "Talking\nslide up to lock" }
+        return "Hold or tap\nto talk"
+    }
+
+    // Emergency: tap three times quickly, or hold for 3 seconds. The same gesture cancels.
+    // One or two stray touches do nothing.
     private static let sosHoldSeconds = 3.0
+    private static let sosTapWindow = 1.5
 
     private var sosButton: some View {
         let on = model.sosActive || model.nodeSOSByOthers
@@ -200,8 +249,8 @@ struct TalkView: View {
                     .foregroundColor(.white)
             }
             .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { _ in startSOSHold() }
-                .onEnded { _ in cancelSOSHold() })
+                .onChanged { _ in sosDown() }
+                .onEnded { _ in sosUp() })
             Text(sosCaption(on: on))
                 .font(.caption)
                 .foregroundColor(alarm ? .red : .primary)
@@ -209,33 +258,50 @@ struct TalkView: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(on ? "Cancel SOS" : "Send SOS")
-        .accessibilityHint("Hold for three seconds")
+        .accessibilityHint("Tap three times, or hold for three seconds")
         .accessibilityAddTraits(.isButton)
     }
 
     private func sosCaption(on: Bool) -> String {
-        if sosHolding { return on ? "Keep holding to cancel" : "Keep holding…" }
-        if model.sosActive { return "SOS on · hold 3 s to cancel" }
-        if model.nodeSOSByOthers { return "Node SOS · hold 3 s to cancel" }
-        return model.link.inDistress.isEmpty ? "Hold 3 s" : "Help needed"
+        let recent = sosTaps.filter { model.now.timeIntervalSince($0) < Self.sosTapWindow }.count
+        if recent > 0 && recent < 3 { return "\(3 - recent) more tap\(recent == 2 ? "" : "s")" }
+        if model.sosActive { return "SOS on\n3 taps or hold: cancel" }
+        if model.nodeSOSByOthers { return "Node SOS\n3 taps or hold: cancel" }
+        return model.link.inDistress.isEmpty ? "3 taps or hold" : "Help needed"
     }
 
-    private func startSOSHold() {
-        guard !sosHolding, model.ble.isReady else { return }
-        typing = false
-        sosHolding = true
-        let turnOn = !(model.sosActive || model.nodeSOSByOthers)
-        sosTimer = Timer.scheduledTimer(withTimeInterval: Self.sosHoldSeconds, repeats: false) { _ in
-            sosHolding = false
-            sosTimer = nil
-            model.setSOS(turnOn)
-        }
-    }
-
-    private func cancelSOSHold() {
+    private func sosFire() {
         sosTimer?.invalidate()
         sosTimer = nil
         sosHolding = false
+        sosTaps = []
+        sosFired = true
+        model.setSOS(!(model.sosActive || model.nodeSOSByOthers))
+    }
+
+    private func sosDown() {
+        guard !sosHolding, !sosFired, model.ble.isReady else { return }
+        typing = false
+        sosHolding = true
+        sosTimer = Timer.scheduledTimer(withTimeInterval: Self.sosHoldSeconds, repeats: false) { _ in sosFire() }
+    }
+
+    private func sosUp() {
+        if sosFired {            // the hold already did it; this is just the finger leaving
+            sosFired = false
+            return
+        }
+        guard sosHolding else { return }
+        sosTimer?.invalidate()
+        sosTimer = nil
+        sosHolding = false
+        // a short touch counts as one tap
+        let now = Date()
+        sosTaps = sosTaps.filter { now.timeIntervalSince($0) < Self.sosTapWindow } + [now]
+        if sosTaps.count >= 3 {
+            sosFire()
+            sosFired = false
+        }
     }
 }
 

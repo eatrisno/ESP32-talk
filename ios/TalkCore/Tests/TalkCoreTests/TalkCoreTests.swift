@@ -265,6 +265,16 @@ final class GeoTests: XCTestCase {
         XCTAssertEqual(Signal.percent(rssi: -108), 0)
         XCTAssertEqual(Signal.percent(rssi: 0), 0)       // 0 = never heard directly
         XCTAssertEqual(Signal.percent(rssi: -87), 48)    // same integer maths as the firmware
+        // distance from signal alone is a wide band, and says so
+        XCTAssertNil(Signal.distanceBand(rssi: 0))
+        let b = Signal.distanceBand(rssi: -80)!
+        XCTAssertEqual(b.near, 21.5, accuracy: 0.1)     // obstructed path
+        XCTAssertEqual(b.far, 100, accuracy: 0.1)       // open air
+        XCTAssertEqual(Signal.formatDistanceBand(rssi: -80), "20 m-100 m")
+        XCTAssertEqual(Signal.formatDistanceBand(rssi: -100), "100 m-1.0 km")
+        XCTAssertEqual(Signal.formatDistanceBand(rssi: -45), "under 5 m")
+        XCTAssertEqual(Signal.formatDistanceBand(rssi: -30), "under 5 m")
+        XCTAssertNil(Signal.formatDistanceBand(rssi: 0))
         XCTAssertEqual(Signal.bars(rssi: -60), 4)
         XCTAssertEqual(Signal.bars(rssi: -100), 1)
         XCTAssertEqual(Signal.bars(rssi: -120), 0)

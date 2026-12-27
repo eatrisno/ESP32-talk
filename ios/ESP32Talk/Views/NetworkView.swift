@@ -15,21 +15,29 @@ struct NetworkTreeView: View {
             }
             ForEach(rows) { row in
                 if let id = row.teammateID {
-                    NavigationLink(destination: FinderView(id: id)) { NetworkRowView(row: row) }
+                    NavigationLink(destination: FinderView(id: id)) { NetworkRowView(row: row, gpsDistance: distance(to: row)) }
                 } else {
-                    NetworkRowView(row: row)
+                    NetworkRowView(row: row, gpsDistance: nil)
                 }
             }
-            Section(footer: Text("The tree is what your node knows: who it hears directly and through whom it hears the rest. It does not show every link between the other nodes. A node appears as lost after 15 seconds of silence.")) {
+            Section(footer: Text("The tree is what your node knows: who it hears directly and through whom it hears the rest. It does not show every link between the other nodes. A node appears as lost after 15 seconds of silence. Distance by signal is a wide guess (walls and bodies make a node look much further); distance by GPS is the one to trust.")) {
                 EmptyView()
             }
         }
         .listStyle(.plain)
     }
+
+    /// Distance by GPS from this phone to the person in a row, when both have a position.
+    private func distance(to row: NetworkRow) -> String? {
+        guard !row.isNode, let own = model.location.fix, let theirs = row.fix else { return nil }
+        return Geo.formatDistance(Geo.distance(from: own, to: theirs)) + " " + Geo.compassPoint(Geo.bearing(from: own, to: theirs))
+    }
 }
 
 struct NetworkRowView: View {
     let row: NetworkRow
+    /// "120 m NE" by GPS, for people.
+    let gpsDistance: String?
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
@@ -90,13 +98,15 @@ struct NetworkRowView: View {
         if let reach = row.reach {
             switch reach {
             case .mine: return "Your node"
-            case .direct(let rssi): return "Reached directly · \(Signal.percent(rssi: rssi)) % (\(rssi) dBm)"
+            case .direct(let rssi):
+                let band = Signal.formatDistanceBand(rssi: rssi).map { " · by signal about \($0)" } ?? ""
+                return "Reached directly · \(Signal.percent(rssi: rssi)) % (\(rssi) dBm)" + band
             case .relayed(let via): return via.map { "Not reached directly · through \($0)" } ?? "Not reached directly · through a relay"
             case .lost(let seconds): return "Not reached · silent for \(Geo.formatAge(Double(seconds)))"
             }
         }
         if let fix = row.fix {
-            return Coordinates.text(fix)
+            return (gpsDistance.map { $0 + " by GPS · " } ?? "") + Coordinates.text(fix)
         }
         return "No GPS position"
     }

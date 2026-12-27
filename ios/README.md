@@ -10,14 +10,19 @@ phone --Bluetooth LE--> node --ESP-NOW long range--> node --Bluetooth LE--> phon
 
 | Tab | What it does |
 |---|---|
-| Talk | The main screen. Message thread and a line to type on top; under it three controls: **Speaker** (loudspeaker or earpiece, lights up green while someone is heard), **Hold to talk**, and the red **SOS** button. |
+| Talk | The main screen. Message thread and a line to type on top; under it three controls: **Speaker** (loudspeaker or earpiece, lights up green while someone is heard), **Talk**, and the red **SOS** button. |
 | Find | Three views. **People**: everyone, with an arrow and distance. **Network**: the radio tree (below). **Map**: everyone with a position as pins. Details: every node the radio hears. For teammates whose phone shares a position: an arrow that points at them, the distance, and how old the position is. For the others: radio signal strength. Tap a teammate for a full-screen arrow. |
 | Settings | Your name, finding and pairing a node, renaming it, ping, fall detection. |
 
-**SOS**: hold the red button for 3 seconds (a ring fills while you hold; lifting early does nothing).
-Every node sounds an alert, gets your position every 2 seconds, and hears your open microphone. The
-button then reads OK: hold it 3 seconds again to cancel. Teammates calling for help are listed
-first, in red, on the Find tab; swipe one to dismiss an alert you have seen.
+**Talk** works three ways, as in a meeting app: hold the button to talk while holding; tap it and
+the microphone stays on until you tap again; or hold and slide up to lock it on. The node still
+ends a transmission after 60 seconds without a pause.
+
+**SOS**: tap the red button three times within 1.5 seconds, or hold it for 3 seconds (a ring fills
+while you hold). One or two stray touches do nothing. Every node sounds an alert, gets your position
+every 2 seconds, and hears your open microphone. The button then reads OK: the same gesture cancels.
+Teammates calling for help are listed first, in red, on the Find tab; swipe one to dismiss an alert
+you have seen.
 
 ## Network tree and exact positions
 
