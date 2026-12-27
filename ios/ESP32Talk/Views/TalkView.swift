@@ -156,7 +156,10 @@ struct TalkView: View {
         if model.sosActive { return "Your SOS is on: everyone gets your position and hears your microphone. Tap OK three times or hold it to cancel." }
         if model.nodeSOSByOthers { return "SOS is on at your node. If everyone here is fine, tap OK three times or hold it to cancel." }
         if model.micDenied { return "Microphone access is off (Settings). You can listen and send text." }
-        if model.pttHeld { return "You are on air" }
+        if model.pttHeld {
+            return talkLatched ? "Hands-free: the microphone stays on, also with the screen locked. Only what you say is sent."
+                               : "You are on air"
+        }
         let talkers = model.link.talking.map { $0.name }
         if !talkers.isEmpty { return talkers.joined(separator: ", ") + (talkers.count == 1 ? " is talking" : " are talking") }
         if model.micBusy { return "Someone on your node is talking. Wait for them to finish." }
@@ -259,7 +262,7 @@ struct TalkView: View {
     }
 
     private var talkLabel: String {
-        if talkLatched { return "On air\ntap to stop" }
+        if talkLatched { return "Hands-free\ntap to stop" }
         if talkLocking { return "Locked" }
         if model.pttHeld { return "Talking\nslide up to lock" }
         return "Hold or tap\nto talk"
