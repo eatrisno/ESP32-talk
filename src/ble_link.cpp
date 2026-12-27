@@ -505,11 +505,12 @@ int free_slot() {
 void advertise();
 }  // namespace
 bool phone_talking() { return s_talker != -1; }
-void audio_counts(uint32_t& mic, uint32_t& bad, uint32_t& spk, uint32_t& fail) {
+void audio_counts(uint32_t& mic, uint32_t& bad, uint32_t& spk, uint32_t& fail, uint32_t& mic_gaps) {
     mic = s_mic_frames;
     bad = s_mic_bad;
     spk = s_spk_frames;
     fail = s_spk_fail;
+    mic_gaps = s_mic.underruns();
 }
 namespace {
 void advertise() {
@@ -1290,7 +1291,7 @@ void forget_phones() {}
 void print_status() { printf("phone link: not built in (CONFIG_BT_NIMBLE_ENABLED)\n"); }
 void on_member(const radio::Rx&) {}
 bool phone_talking() { return false; }
-void audio_counts(uint32_t&, uint32_t&, uint32_t&, uint32_t&) {}
+void audio_counts(uint32_t&, uint32_t&, uint32_t&, uint32_t&, uint32_t&) {}
 void refresh() {}
 void on_text(const radio::Rx&) {}
 void on_pong(uint32_t, uint32_t, int8_t, uint8_t) {}

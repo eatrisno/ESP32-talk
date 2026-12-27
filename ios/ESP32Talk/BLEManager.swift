@@ -143,11 +143,29 @@ final class BLEManager: NSObject, ObservableObject {
         p.writeValue(data, for: c, type: .withoutResponse)
     }
 
-    /// One 40 ms voice frame. Dropped when the link is backed up: late voice is worse than a gap.
+    /// One 40 ms voice frame. While the node is transmitting, its radio has less time for
+    /// Bluetooth and frames go through in bursts, so a few wait here instead of being thrown
+    /// away; only when more than about a third of a second has piled up do the oldest go.
     func sendMic(_ frame: Data) {
-        guard isReady, let p = peripheral, let c = mic, p.canSendWriteWithoutResponse,
-              p.maximumWriteValueLength(for: .withoutResponse) >= frame.count else { return }
-        p.writeValue(frame, for: c, type: .withoutResponse)
+        guard isReady, mic != nil else { return }
+        micQueue.append(frame)
+        if micQueue.count > Self.maxMicQueue { micQueue.removeFirst(micQueue.count - Self.maxMicQueue) }
+        flushMic()
+    }
+
+    private var micQueue: [Data] = []
+    private static let maxMicQueue = 8
+
+    private func flushMic() {
+        guard isReady, let p = peripheral, let c = mic else {
+            micQueue = []
+            return
+        }
+        while let next = micQueue.first, p.canSendWriteWithoutResponse,
+              p.maximumWriteValueLength(for: .withoutResponse) >= next.count {
+            p.writeValue(next, for: c, type: .withoutResponse)
+            micQueue.removeFirst()
+        }
     }
 
     // MARK: - internals
@@ -296,6 +314,10 @@ extension BLEManager: CBCentralManagerDelegate {
 }
 
 extension BLEManager: CBPeripheralDelegate {
+    func peripheralIsReady(toSendWriteWithoutResponse p: CBPeripheral) {
+        if p === peripheral { flushMic() }
+    }
+
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         guard let service = p.services?.first(where: { $0.uuid == serviceUUID }) else {
             problem = "This device is not a walkie-talkie node, or its firmware has no phone link."

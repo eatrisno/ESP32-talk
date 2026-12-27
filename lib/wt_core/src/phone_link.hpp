@@ -266,7 +266,7 @@ private:
 class MicBuffer {
 public:
     static constexpr size_t kChunk = 80;           // 10 ms at 8 kHz
-    static constexpr size_t kStartSamples = 480;   // 60 ms
+    static constexpr size_t kStartSamples = 960;   // 120 ms: Bluetooth delivers in bursts while the node itself is on air
     static constexpr size_t kMaxSamples = 1920;    // 240 ms
     void reset() { head_ = count_ = 0; playing_ = false; }
     void push(const int16_t* pcm, size_t n);

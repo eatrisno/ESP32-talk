@@ -104,15 +104,15 @@ extern "C" void app_main() {
             diag_ms = now;
             radio::Stats r = radio::stats();
             audio::Stats a = audio::stats();
-            uint32_t mic = 0, bad = 0, spk = 0, fail = 0;
-            ble_link::audio_counts(mic, bad, spk, fail);
-            ESP_LOGW("diag", "up %lus ch %u | radio tx %lu fail %lu heard %lu ok %lu badkey %lu | voice sent %lu played %lu lost %lu late %lu underrun %lu delay %lums opus %d/%d | phone %d mic %lu bad %lu spk %lu fail %lu",
+            uint32_t mic = 0, bad = 0, spk = 0, fail = 0, gaps = 0;
+            ble_link::audio_counts(mic, bad, spk, fail, gaps);
+            ESP_LOGW("diag", "up %lus ch %u | radio tx %lu fail %lu heard %lu ok %lu badkey %lu | voice sent %lu played %lu lost %lu late %lu underrun %lu delay %lums opus %d/%d | phone %d mic %lu bad %lu gaps %lu spk %lu fail %lu",
                      (unsigned long)(now / 1000), (unsigned)radio::channel(), (unsigned long)r.tx,
                      (unsigned long)r.tx_fail, (unsigned long)r.heard, (unsigned long)r.rx, (unsigned long)r.auth_fail,
                      (unsigned long)a.frames_sent, (unsigned long)a.frames_played, (unsigned long)a.lost,
                      (unsigned long)a.late, (unsigned long)a.spk_underrun, (unsigned long)a.delay_ms,
                      a.opus_tx ? 1 : 0, a.opus_rx ? 1 : 0, ble_link::connected() ? 1 : 0,
-                     (unsigned long)mic, (unsigned long)bad, (unsigned long)spk, (unsigned long)fail);
+                     (unsigned long)mic, (unsigned long)bad, (unsigned long)gaps, (unsigned long)spk, (unsigned long)fail);
         }
         pairing::tick(now);
         board_io::update_led(now);

@@ -30,7 +30,8 @@ void tick(uint32_t now);    // main loop: events to the phone, position broadcas
 bool phone_talking();
 // Voice frames from phones (and how many were malformed) and to phones (and how many the
 // Bluetooth stack refused), since boot.
-void audio_counts(uint32_t& mic, uint32_t& bad, uint32_t& spk, uint32_t& fail);
+// mic_gaps: how often the phone's voice ran dry in the middle of talking.
+void audio_counts(uint32_t& mic, uint32_t& bad, uint32_t& spk, uint32_t& fail, uint32_t& mic_gaps);
 bool connected();           // at least one bonded phone is connected and its link is encrypted
 void open_pairing();        // let a new phone bond for the next two minutes
 void forget_phones();       // delete all bonds and drop the connection
