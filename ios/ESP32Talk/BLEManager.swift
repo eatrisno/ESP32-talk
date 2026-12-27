@@ -85,8 +85,12 @@ final class BLEManager: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        #if os(iOS)
         central = CBCentralManager(delegate: self, queue: nil,
                                    options: [CBCentralManagerOptionRestoreIdentifierKey: Self.restoreID])
+        #else
+        central = CBCentralManager(delegate: self, queue: nil)   // the watch has no state restoration
+        #endif
     }
 
     // MARK: - actions
@@ -241,6 +245,7 @@ extension BLEManager: CBCentralManagerDelegate {
         }
     }
 
+    #if os(iOS)
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
         // Relaunched in the background for a connection we had: take it over again.
         guard let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
@@ -251,6 +256,7 @@ extension BLEManager: CBCentralManagerDelegate {
         status = p.state == .connected ? .securing(name(of: p)) : .connecting(name(of: p))
         if p.state == .connected { p.discoverServices([serviceUUID]) }
     }
+    #endif
 
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {

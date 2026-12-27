@@ -65,7 +65,9 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
         manager.desiredAccuracy = kCLLocationAccuracyBest
         manager.distanceFilter = 2
         manager.headingFilter = 3
+        #if os(iOS)
         manager.pausesLocationUpdatesAutomatically = false
+        #endif
         manager.activityType = .fitness
     }
 
@@ -85,8 +87,10 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
         denied = false
         // Keeps positions flowing with the screen locked (needs the "location" background mode
         // in Info.plist, which this app declares).
+        #if os(iOS)
         manager.allowsBackgroundLocationUpdates = true
         manager.showsBackgroundLocationIndicator = true
+        #endif
         running = true
         approximateOnly = manager.accuracyAuthorization == .reducedAccuracy
         apply()
@@ -145,5 +149,7 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
         if (error as? CLError)?.code == .denied { denied = true }
     }
 
+    #if os(iOS)
     func locationManagerShouldDisplayHeadingCalibration(_ manager: CLLocationManager) -> Bool { true }
+    #endif
 }

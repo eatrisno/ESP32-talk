@@ -2,9 +2,10 @@
 # ESP32Talk.xcodeproj. See README.md.
 name: ESP32Talk
 options:
-  bundleIdPrefix: com.example
+  bundleIdPrefix: com.eatrisno
   deploymentTarget:
     iOS: "16.0"
+    watchOS: "10.0"
   createIntermediateGroups: true
 packages:
   TalkCore:
@@ -19,7 +20,8 @@ targets:
       - package: TalkCore
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.esp32talk
+        PRODUCT_BUNDLE_IDENTIFIER: com.eatrisno.esp32talk
+        DEVELOPMENT_TEAM: 66V696UQ88
         PRODUCT_NAME: ESP32Talk
         INFOPLIST_FILE: ESP32Talk/Info.plist
         GENERATE_INFOPLIST_FILE: NO
@@ -28,5 +30,29 @@ targets:
         CODE_SIGN_STYLE: Automatic
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: "0.1"
+  # The Apple Watch app. It is a stand-alone watch app (it links to a node by itself), and it is
+  # deliberately NOT embedded in the iPhone app, so a problem in one never blocks the other.
+  ESP32TalkWatch:
+    type: application
+    platform: watchOS
+    sources:
+      - path: ESP32TalkWatch
+      - path: ESP32Talk/BLEManager.swift
+      - path: ESP32Talk/AudioIO.swift
+      - path: ESP32Talk/LocationService.swift
+    dependencies:
+      - package: TalkCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.eatrisno.esp32talk.watchapp
+        DEVELOPMENT_TEAM: 66V696UQ88
+        PRODUCT_NAME: ESP32TalkWatch
+        INFOPLIST_FILE: ESP32TalkWatch/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "4"
+        CODE_SIGN_STYLE: Automatic
         CURRENT_PROJECT_VERSION: 1
         MARKETING_VERSION: "0.1"

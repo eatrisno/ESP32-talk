@@ -28,7 +28,9 @@ final class AudioIO {
 
     private func applyRoute() {
         guard running else { return }
+        #if os(iOS)
         try? AVAudioSession.sharedInstance().overrideOutputAudioPort(loudspeaker ? .speaker : .none)
+        #endif
     }
 
     private let engine = AVAudioEngine()
@@ -45,7 +47,9 @@ final class AudioIO {
 
     /// Lets a Bluetooth headset on the phone carry the call. Apple renamed the option in the
     /// iOS 26 SDK (Xcode 26, Swift 6.2); older Xcode only knows the old name.
-    #if compiler(>=6.2)
+    #if os(watchOS)
+    private static let bluetoothHeadsets: AVAudioSession.CategoryOptions = []
+    #elseif compiler(>=6.2)
     private static let bluetoothHeadsets: AVAudioSession.CategoryOptions = .allowBluetoothHFP
     #else
     private static let bluetoothHeadsets: AVAudioSession.CategoryOptions = .allowBluetooth
@@ -153,7 +157,9 @@ final class AudioIO {
         if withMic {
             // Echo cancellation and noise suppression: the speaker must not feed the microphone
             // when two people talk at once. Not fatal if the hardware refuses.
+            #if os(iOS)
             try? engine.inputNode.setVoiceProcessingEnabled(true)
+            #endif
             installTap()
         }
         engine.prepare()

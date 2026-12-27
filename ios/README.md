@@ -165,3 +165,19 @@ in the top-level README under "Phone link".
 - **Quick messages**: the chips above the keyboard send with one tap. Edit them in Settings > Quick messages (defaults: OK, On my way, Where are you?, Come to me, Wait for me, Need help).
 - **Radar** (Find > Radar): everyone from above, you in the middle, rings with distances. Needs GPS on both phones; without it the strip shows a range guessed from the signal, marked "~".
 - **Air time**: positions, texts and buzzes go at the lowest radio priority and wait while anyone is talking (20 s at most; an SOS never waits). A person standing still is announced every 15 s instead of every 5 s.
+
+## Apple Watch app (first version, not yet run on a watch)
+
+Target `ESP32TalkWatch`, a stand-alone watchOS 10+ app. The watch links to a node over Bluetooth
+by itself and is its own person in the group (named `W-xxxx`), with its own microphone, speaker
+and GPS; the iPhone is not involved. Pages: Talk (tap on, tap off), Team (distance, tap to buzz),
+Messages (quick messages), SOS (hold 2 s), Node (choose a node).
+
+It shares `BLEManager`, `AudioIO`, `LocationService` and `TalkCore` with the phone app. It is not
+embedded in the iPhone app, so one never blocks the other's build. To run it: choose the
+`ESP32TalkWatch` scheme and your watch as the destination, then Run. Press BOOT three times on
+the node to let the watch pair.
+
+Known limits: it works while the app is on the watch's screen; watchOS suspends it when it is
+not (keeping it alive needs a workout session, not built yet). A node takes three phones or
+watches at most.
