@@ -567,7 +567,27 @@ bool start(uint8_t ch, uint32_t session, RxHandler on_rx) {
     wifi_init_config_t wc = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&wc));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    // Station AND access point. The node never serves a network; the access point half is
+    // there because, with Bluetooth sharing the antenna, a station that has not joined a
+    // network is only given the radio while it transmits ("Wi-Fi station would only keep waked
+    // when available"), which made the nodes deaf to each other except while talking. An
+    // access point has to listen all the time, so the receiver stays on between Bluetooth
+    // events. It is hidden, locked with a random password, and beacons once a minute.
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+    {
+        wifi_config_t ap = {};
+        snprintf(reinterpret_cast<char*>(ap.ap.ssid), sizeof ap.ap.ssid, "wt-%08lx", (unsigned long)esp_random());
+        ap.ap.ssid_len = static_cast<uint8_t>(strlen(reinterpret_cast<char*>(ap.ap.ssid)));
+        snprintf(reinterpret_cast<char*>(ap.ap.password), sizeof ap.ap.password, "%08lx%08lx%08lx",
+                 (unsigned long)esp_random(), (unsigned long)esp_random(), (unsigned long)esp_random());
+        ap.ap.channel = ch;
+        ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
+        ap.ap.ssid_hidden = 1;
+        ap.ap.max_connection = 1;
+        ap.ap.beacon_interval = 60000;
+        esp_err_t ap_err = esp_wifi_set_config(WIFI_IF_AP, &ap);
+        if (ap_err != ESP_OK) ESP_LOGE(TAG, "access point config: %d", static_cast<int>(ap_err));
+    }
 
     wifi_country_t country = {
         .cc = {cfg::kCountryCode[0], cfg::kCountryCode[1], cfg::kCountryCode[2]},
@@ -584,6 +604,7 @@ bool start(uint8_t ch, uint32_t session, RxHandler on_rx) {
     uint8_t proto = cfg::kLongRange ? (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_LR)
                                     : (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
     ESP_ERROR_CHECK(esp_wifi_set_protocol(WIFI_IF_STA, proto));
+    esp_wifi_set_protocol(WIFI_IF_AP, proto);
     // With Bluetooth already running the driver may refuse "no power save"; say what we got.
     esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
     wifi_ps_type_t ps = WIFI_PS_NONE;
