@@ -591,6 +591,9 @@ bool start(uint8_t ch, uint32_t session, RxHandler on_rx) {
     ESP_LOGW(TAG, "wifi power save: asked none, got %d (err %d)", static_cast<int>(ps), static_cast<int>(ps_err));
 
     ESP_ERROR_CHECK(esp_now_init());
+    // Awake for the whole of every interval (see sdkconfig.defaults on why this matters).
+    esp_wifi_connectionless_module_set_wake_interval(ESP_WIFI_CONNECTIONLESS_INTERVAL_DEFAULT_MODE);
+    esp_now_set_wake_window(65535);
     uint32_t ver = 1;
     if (esp_now_get_version(&ver) == ESP_OK) {
         s_espnow_version = ver;

@@ -100,3 +100,8 @@ CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n
 # With Bluetooth in, internal RAM is short. Blocks of 4 KB and more go to PSRAM when the board
 # has it (default: only 16 KB and more).
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+
+# The radio must listen all the time: this "station" never joins an access point, and with
+# Bluetooth on the driver refuses WIFI_PS_NONE, so with this option on it would switch the
+# receiver off between its own transmissions and the nodes would be deaf to each other.
+CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=n
