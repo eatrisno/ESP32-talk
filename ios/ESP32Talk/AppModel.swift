@@ -114,6 +114,7 @@ final class AppModel: ObservableObject {
             self.tickFallCountdown()
             if self.buzzNote != nil && self.now > self.buzzNoteUntil { self.buzzNote = nil }
             self.checkSOSPending()
+            for effect in self.link.tick(now: self.now) { self.handle(effect) }
         }
     }
 
@@ -275,8 +276,23 @@ final class AppModel: ObservableObject {
                 sosPending = nil
             }
         }
-        for effect in effects {
+        for effect in effects { handle(effect) }
+    }
+
+    private func handle(_ effect: LinkEffect) {
+        do {
             switch effect {
+            case .lostContact(let id, let name):
+                var where_ = ""
+                if let mate = link.teammate(id), let d = direction(to: mate) {
+                    where_ = " Last seen \(Geo.formatDistance(d.distance)) \(Geo.compassPoint(d.bearing)) of you."
+                }
+                showBuzzNote("Lost contact with \(name).\(where_)", seconds: 20)
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                notify(title: "Lost contact with \(name)", body: "Out of radio range.\(where_) Their last position stays on the radar.")
+            case .backInRange(_, let name):
+                showBuzzNote("\(name) is back in range", seconds: 8)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
             case .sosStarted(let id, let name):
                 sosAlert = SOSAlert(id: id, name: name)
                 UINotificationFeedbackGenerator().notificationOccurred(.error)

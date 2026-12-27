@@ -336,9 +336,12 @@ final class LinkModelTests: XCTestCase {
         // announcement. Nobody is shown talking in between.
         _ = m.apply(.peer(PeerInfo(id: nodeB, rssi: -80, hops: 1, name: "Car")), now: t0 + 1)
         XCTAssertTrue(m.talking.isEmpty)
-        // Budi's phone leaves the node: the others stay
+        // Citra (no position) is forgotten when the node stops hearing her; Budi, who shared a
+        // position, stays listed with his last known place
+        _ = m.apply(.memberGone(3), now: t0 + 2)
         _ = m.apply(.memberGone(2), now: t0 + 2)
-        XCTAssertEqual(m.sorted.map { $0.name }, ["Ani", "Citra"])
+        XCTAssertEqual(m.sorted.map { $0.name }, ["Ani", "Budi"])
+        XCTAssertEqual(m.teammate(person(2))?.fix, tokyo)
     }
 
     func testSomeoneOnMyOwnNodeHasNoRadioSignalAndShowsTalkingAtOnce() {
@@ -509,6 +512,40 @@ final class LinkModelTests: XCTestCase {
         // before the phone knows who it is, nothing is "for me"
         var nobody = LinkModel()
         XCTAssertEqual(nobody.apply(.buzz(node: nodeA, from: 1, msgID: 1, target: 0, answer: false), now: t0), [])
+    }
+
+    func testSomeoneOutOfRangeKeepsTheirLastPositionAndIsAnnouncedOnce() {
+        var m = LinkModel()
+        m.myMember = 1
+        _ = m.apply(.state(NodeState(version: 2, selfID: 0xA, channel: 13, flags: [], voltageMV: 0, sosPeer: 0, name: "Mine")), now: t0)
+        let fix = Fix(latitude: 36.7, longitude: 137.8)!
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 2, name: "Budi", fix: fix)), now: t0)
+        XCTAssertEqual(m.tick(now: t0 + 10), [])
+        // silent for a minute: said once
+        XCTAssertEqual(m.tick(now: t0 + 60), [.lostContact(id: Teammate.key(member: 2), name: "Budi")])
+        XCTAssertEqual(m.tick(now: t0 + 61), [])
+        // the node forgets them; the phone keeps the last known place
+        _ = m.apply(.memberGone(2), now: t0 + 130)
+        _ = m.apply(.state(NodeState(version: 2, selfID: 0xA, channel: 13, flags: [], voltageMV: 0, sosPeer: 0, name: "Mine")), now: t0 + 600)
+        let kept = m.teammate(Teammate.key(member: 2))
+        XCTAssertEqual(kept?.fix, fix)
+        XCTAssertEqual(kept?.online(now: t0 + 600), false)
+        XCTAssertEqual(kept?.talking, false)
+        // the Bluetooth link drops and returns: still there
+        m.reset()
+        XCTAssertEqual(m.tick(now: t0 + 700), [])
+        _ = m.apply(.state(NodeState(version: 2, selfID: 0xA, channel: 13, flags: [], voltageMV: 0, sosPeer: 0, name: "Mine")), now: t0 + 800)
+        XCTAssertNotNil(m.teammate(Teammate.key(member: 2)))
+        // heard again
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 2, name: "Budi", fix: fix)), now: t0 + 900)
+        XCTAssertEqual(m.tick(now: t0 + 901), [.backInRange(id: Teammate.key(member: 2), name: "Budi")])
+        // someone who never shared a position is dropped when the node says so
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 3, name: "Cici")), now: t0 + 900)
+        _ = m.apply(.memberGone(3), now: t0 + 1100)
+        XCTAssertNil(m.teammate(Teammate.key(member: 3)))
+        // after two hours the last known place is too old to keep
+        _ = m.apply(.peer(PeerInfo(id: 0xC, name: "Solo")), now: t0 + 900 + 7300)
+        XCTAssertNil(m.teammate(Teammate.key(member: 2)))
     }
 
     func testPongAndReset() {

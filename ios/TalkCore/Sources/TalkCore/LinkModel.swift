@@ -88,6 +88,9 @@ public enum LinkEffect: Equatable {
     case buzzed(by: String, reply: Command)
     /// The phone of someone we buzzed has confirmed it.
     case buzzAnswered(by: String)
+    /// A person who was being heard has gone silent (out of range, behind a ridge, node off).
+    case lostContact(id: UInt64, name: String)
+    case backInRange(id: UInt64, name: String)
     case sosStarted(id: UInt64, name: String)
     case sosCleared(id: UInt64, name: String)
     case pong(node: UInt32, name: String, rttMs: UInt16, rssi: Int8, hops: UInt8)
@@ -122,6 +125,10 @@ public struct LinkModel {
     static let freshSeconds: UInt16 = 16
     /// The node forgets a silent teammate after 2 minutes; a little longer here.
     static let forgetSeconds: Double = 180
+    /// A person who shared a position stays listed this long after they were last heard, so
+    /// the last known place can still be walked (or ridden) to.
+    static let rememberSeconds: Double = 2 * 3600
+    private var lost: Set<UInt64> = []
 
     public init() {}
 
@@ -129,12 +136,32 @@ public struct LinkModel {
     public mutating func reset() {
         node = nil
         nodes.removeAll()
-        members.removeAll()
-        sosIDs.removeAll()
+        // People with a last known position stay (see rememberSeconds); those on our own node
+        // come back by themselves when the link does.
+        members = members.filter { !$0.value.info.flags.contains(.local) && $0.value.info.fix != nil }
+        sosIDs = sosIDs.filter { id in members.keys.contains { Teammate.key(member: $0) == id } }
         dismissed.removeAll()
         nodeAlertSince.removeAll()
         nodeAlertClaimed.removeAll()
-        sorted = []
+        sorted = sorted.filter { row in row.memberID.map { members[$0] != nil } ?? false }
+    }
+
+    /// Call about once a second: notices people who have gone silent or come back.
+    public mutating func tick(now: Date) -> [LinkEffect] {
+        guard node != nil else { return [] }   // without our own node everyone is silent; that is not news
+        var effects: [LinkEffect] = []
+        for row in sorted where row.isPerson && !row.isLocal {
+            let online = row.online(now: now)
+            if !online && !lost.contains(row.id) {
+                lost.insert(row.id)
+                effects.append(.lostContact(id: row.id, name: row.name))
+            } else if online && lost.contains(row.id) {
+                lost.remove(row.id)
+                effects.append(.backInRange(id: row.id, name: row.name))
+            }
+        }
+        lost.formIntersection(Set(sorted.map { $0.id }))
+        return effects
     }
 
     public func teammate(_ id: UInt64) -> Teammate? { sorted.first { $0.id == id } }
@@ -158,7 +185,9 @@ public struct LinkModel {
             // last known place matters most.
             if !sosIDs.contains(Teammate.key(node: id)) { nodes[id] = nil }
         case .memberGone(let id):
-            if !sosIDs.contains(Teammate.key(member: id)) { members[id] = nil }
+            // The node has stopped hearing them. With a last known position they stay listed.
+            if !sosIDs.contains(Teammate.key(member: id)),
+               members[id]?.info.fix == nil || members[id]?.info.flags.contains(.local) == true { members[id] = nil }
         case .pong(let id, let rtt, let rssi, let hops):
             let name = nodes[id]?.info.displayName ?? String(format: "%08X", id)
             return [.pong(node: id, name: name, rttMs: rtt, rssi: rssi, hops: hops)]
@@ -197,7 +226,10 @@ public struct LinkModel {
     private mutating func rebuild(now: Date) -> [LinkEffect] {
         // Entries only kept for an alert that is over, and long silent, go.
         for (id, m) in members where !sosIDs.contains(Teammate.key(member: id))
-            && Double(m.info.ageS) + now.timeIntervalSince(m.at) > LinkModel.forgetSeconds { members[id] = nil }
+            && Double(m.info.ageS) + now.timeIntervalSince(m.at)
+                > (m.info.fix != nil && !m.info.flags.contains(.local) ? LinkModel.rememberSeconds : LinkModel.forgetSeconds) {
+            members[id] = nil
+        }
         for (id, n) in nodes where !sosIDs.contains(Teammate.key(node: id))
             && Double(n.info.ageS) + now.timeIntervalSince(n.at) > LinkModel.forgetSeconds { nodes[id] = nil }
         var rows: [Teammate] = []
@@ -230,7 +262,8 @@ public struct LinkModel {
                 id: id, name: info.displayName, nodeID: info.node, nodeName: n?.info.displayName,
                 memberID: info.member, isLocal: local,
                 // The member flag says who; the node flag (sent the moment talking stops) says when.
-                talking: info.flags.contains(.talking) && (local || n == nil || n!.info.flags.contains(.talking)),
+                talking: info.flags.contains(.talking) && (local || n == nil || n!.info.flags.contains(.talking))
+                    && Double(info.ageS) + now.timeIntervalSince(m.at) < 20,   // nobody long silent is "talking"
                 sos: info.flags.contains(.sos) || nodeAlert,
                 fix: info.fix, rssi: local ? nil : n?.info.rssi, hops: n?.info.hops ?? 0,
                 silenceAtReceipt: Double(info.ageS), posAgeAtReceipt: Double(info.posAgeS), receivedAt: m.at))

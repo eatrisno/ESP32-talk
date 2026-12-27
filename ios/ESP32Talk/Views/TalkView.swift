@@ -383,7 +383,8 @@ struct TeamStrip: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        let mates = model.link.sorted.filter { $0.online(now: model.now) }
+        // People out of range stay, greyed, while their last known position is remembered.
+        let mates = model.link.sorted.filter { $0.online(now: model.now) || ($0.isPerson && $0.fix != nil) }
             .sorted { (model.direction(to: $0)?.distance ?? .infinity) < (model.direction(to: $1)?.distance ?? .infinity) }
         if !mates.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -400,6 +401,7 @@ struct TeamStrip: View {
     private func chip(_ mate: Teammate) -> some View {
         let direction = model.direction(to: mate)
         let sos = model.link.isInDistress(mate.id)
+        let online = mate.online(now: model.now)
         return Button(action: { model.buzz(mate) }) {
             HStack(spacing: 6) {
                 if direction != nil {
@@ -409,7 +411,8 @@ struct TeamStrip: View {
                 }
                 VStack(alignment: .leading, spacing: 0) {
                     Text(mate.name).font(.caption.weight(.semibold)).lineLimit(1)
-                    Text(TeamStrip.distanceText(mate, direction: direction))
+                    Text(TeamStrip.distanceText(mate, direction: direction)
+                         + (online ? "" : " · lost \(Geo.formatAge(mate.silence(now: model.now)))"))
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(sos ? .white : .secondary)
                 }
@@ -420,8 +423,9 @@ struct TeamStrip: View {
             .background(Capsule().fill(sos ? Color.red : Color(.systemBackground)))
             .foregroundColor(sos ? .white : .primary)
         }
-        .disabled(!mate.isPerson || !model.ble.isReady)
-        .accessibilityLabel("\(mate.name), \(TeamStrip.distanceText(mate, direction: direction))")
+        .disabled(!mate.isPerson || !model.ble.isReady || !online)
+        .opacity(online ? 1 : 0.6)
+        .accessibilityLabel("\(mate.name), \(TeamStrip.distanceText(mate, direction: direction))\(online ? "" : ", out of range")")
         .accessibilityHint(mate.isPerson ? "Buzzes \(mate.name)" : "")
     }
 

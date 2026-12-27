@@ -86,7 +86,7 @@ struct RadarDisc: View {
     }
 
     var body: some View {
-        let blips: [Blip] = model.link.sorted.filter { $0.online(now: model.now) }.compactMap { mate in
+        let blips: [Blip] = model.link.sorted.compactMap { mate in   // also people out of range: last known place
             model.direction(to: mate).map { Blip(id: mate.id, mate: mate, direction: $0) }
         }
         // Nodes (and people) without a position: only the radio signal says roughly how far.
@@ -142,19 +142,22 @@ GeometryReader { geo in
 
     private func blipView(_ blip: Blip) -> some View {
         let sos = model.link.isInDistress(blip.id)
+        let online = blip.mate.online(now: model.now)
         return Button(action: { model.buzz(blip.mate) }) {
             VStack(spacing: 1) {
                 Circle()
-                    .fill(sos ? Color.red : (blip.mate.talking ? Color.green : Color.accentColor))
+                    .fill(sos ? Color.red : (!online ? Color.gray : (blip.mate.talking ? Color.green : Color.accentColor)))
                     .frame(width: 16, height: 16)
                     .overlay(Circle().stroke(Color.white, lineWidth: 2))
                 Text(blip.mate.name).font(.caption2.weight(.semibold))
-                Text(Geo.formatDistance(blip.direction.distance)).font(.caption2.monospacedDigit())
+                Text(Geo.formatDistance(blip.direction.distance)
+                     + (online ? "" : " · \(Geo.formatAge(blip.mate.silence(now: model.now))) ago"))
+                    .font(.caption2.monospacedDigit())
                     .foregroundColor(.secondary)
             }
         }
         .buttonStyle(.plain)
-        .disabled(!interactive || !blip.mate.isPerson || !model.ble.isReady)
+        .disabled(!interactive || !blip.mate.isPerson || !model.ble.isReady || !online)
         .accessibilityLabel("\(blip.mate.name), \(Geo.formatDistance(blip.direction.distance)) \(Geo.compassPoint(blip.direction.bearing))")
         .accessibilityHint("Buzzes \(blip.mate.name)")
     }
