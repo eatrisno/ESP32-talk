@@ -4,7 +4,7 @@
 import Foundation
 
 public enum Wire {
-    public static let version: UInt8 = 1
+    public static let version: UInt8 = 2
     public static let serviceUUID = "8E400001-F315-4F60-9FB8-838830DAEA50"
     public static let controlUUID = "8E400002-F315-4F60-9FB8-838830DAEA50"  // write
     public static let eventsUUID = "8E400003-F315-4F60-9FB8-838830DAEA50"   // notify
@@ -71,22 +71,32 @@ public struct Fix: Equatable {
 // MARK: - phone -> node
 
 public enum Command: Equatable {
-    case hello
+    /// Who this phone is: a number picked once (never 0) and the name the others see.
+    /// Sent again to change the name.
+    case hello(member: UInt32, name: String)
     case ptt(Bool)
     case position(Fix)
     case sos(Bool)
     case ping
+    /// Renames the NODE (the phone's own name travels in `hello`).
     case setName(String)
     /// `id`: any number that is new for each message (the mesh uses it to drop repeats).
     case text(id: UInt32, String)
 
-    /// Bytes for the control characteristic; nil for a name the node would refuse
-    /// (empty, longer than 11, or not printable ASCII).
+    /// A name the node accepts: 1 to 11 printable ASCII characters.
+    public static func validName(_ name: String) -> Bool {
+        let bytes = Array(name.utf8)
+        return !bytes.isEmpty && bytes.count <= Wire.maxNameLength && bytes.allSatisfy { $0 >= 0x20 && $0 <= 0x7E }
+    }
+
+    /// Bytes for the control characteristic; nil for what the node would refuse (a bad name,
+    /// member id 0, an empty or too long text).
     public func encoded() -> Data? {
         var w = ByteWriter()
         switch self {
-        case .hello:
-            w.u8(0x01); w.u8(Wire.version)
+        case .hello(let member, let name):
+            guard member != 0, Command.validName(name) else { return nil }
+            w.u8(0x01); w.u8(Wire.version); w.u32(member); w.bytes.append(contentsOf: Array(name.utf8))
         case .ptt(let on):
             w.u8(0x02); w.u8(on ? 1 : 0)
         case .position(let f):
@@ -96,10 +106,8 @@ public enum Command: Equatable {
         case .ping:
             w.u8(0x05)
         case .setName(let name):
-            let bytes = Array(name.utf8)
-            guard !bytes.isEmpty, bytes.count <= Wire.maxNameLength,
-                  bytes.allSatisfy({ $0 >= 0x20 && $0 <= 0x7E }) else { return nil }
-            w.u8(0x06); w.bytes.append(contentsOf: bytes)
+            guard Command.validName(name) else { return nil }
+            w.u8(0x06); w.bytes.append(contentsOf: Array(name.utf8))
         case .text(let id, let text):
             let bytes = Array(text.utf8)
             guard !bytes.isEmpty, bytes.count <= Wire.maxTextBytes else { return nil }
@@ -114,22 +122,37 @@ public enum Command: Equatable {
 public struct StateFlags: OptionSet, Equatable {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
-    /// The node wants microphone audio now (PTT held, or its SOS is on).
+    /// The node wants microphone audio from this phone now (its PTT is held, or its SOS is on).
     public static let micOpen = StateFlags(rawValue: 0x01)
+    /// This phone's own SOS is on.
     public static let sos = StateFlags(rawValue: 0x02)
     public static let sending = StateFlags(rawValue: 0x04)
     public static let receiving = StateFlags(rawValue: 0x08)
     /// A USB headset is plugged into the node and has the audio; the phone's is not used.
     public static let headset = StateFlags(rawValue: 0x10)
+    /// Somebody else on this node holds the microphone.
+    public static let busy = StateFlags(rawValue: 0x20)
+    /// The node's SOS alert is on (this phone's, or another member's, or its button).
+    public static let nodeSOS = StateFlags(rawValue: 0x40)
 }
 
 public struct PeerFlags: OptionSet, Equatable {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
     public static let talking = PeerFlags(rawValue: 0x01)
+    /// The node's SOS alert is being received.
     public static let sos = PeerFlags(rawValue: 0x02)
-    public static let hasPosition = PeerFlags(rawValue: 0x04)
     public static let paired = PeerFlags(rawValue: 0x08)
+}
+
+public struct MemberFlags: OptionSet, Equatable {
+    public let rawValue: UInt8
+    public init(rawValue: UInt8) { self.rawValue = rawValue }
+    public static let talking = MemberFlags(rawValue: 0x01)
+    public static let sos = MemberFlags(rawValue: 0x02)
+    public static let hasFix = MemberFlags(rawValue: 0x04)
+    /// On the same node as this phone.
+    public static let local = MemberFlags(rawValue: 0x08)
 }
 
 public struct NodeState: Equatable {
@@ -142,6 +165,7 @@ public struct NodeState: Equatable {
     public var name: String
 }
 
+/// Another node (a radio).
 public struct PeerInfo: Equatable {
     public var id: UInt32
     public var flags: PeerFlags
@@ -150,11 +174,9 @@ public struct PeerInfo: Equatable {
     public var ageS: UInt16        // seconds since anything was heard
     public var voltageMV: UInt16
     public var name: String
-    public var fix: Fix?
-    public var posAgeS: UInt16
 
     public init(id: UInt32, flags: PeerFlags = [], rssi: Int8 = 0, hops: UInt8 = 0, ageS: UInt16 = 0,
-                voltageMV: UInt16 = 0, name: String = "", fix: Fix? = nil, posAgeS: UInt16 = 0) {
+                voltageMV: UInt16 = 0, name: String = "") {
         self.id = id
         self.flags = flags
         self.rssi = rssi
@@ -162,12 +184,34 @@ public struct PeerInfo: Equatable {
         self.ageS = ageS
         self.voltageMV = voltageMV
         self.name = name
-        self.fix = fix
-        self.posAgeS = posAgeS
     }
 
     /// Name to show: the node's name, or its id when it has none.
     public var displayName: String { name.isEmpty ? String(format: "%08X", id) : name }
+}
+
+/// A person: a phone linked to a node.
+public struct MemberInfo: Equatable {
+    public var node: UInt32
+    public var member: UInt32
+    public var flags: MemberFlags
+    public var ageS: UInt16        // seconds since the member was last announced
+    public var name: String
+    public var fix: Fix?
+    public var posAgeS: UInt16
+
+    public init(node: UInt32, member: UInt32, flags: MemberFlags = [], ageS: UInt16 = 0, name: String = "",
+                fix: Fix? = nil, posAgeS: UInt16 = 0) {
+        self.node = node
+        self.member = member
+        self.flags = flags
+        self.ageS = ageS
+        self.name = name
+        self.fix = fix
+        self.posAgeS = posAgeS
+    }
+
+    public var displayName: String { name.isEmpty ? String(format: "%08X", member) : name }
 }
 
 public enum Event: Equatable {
@@ -176,7 +220,9 @@ public enum Event: Equatable {
     case peerGone(UInt32)
     case pong(id: UInt32, rttMs: UInt16, rssi: Int8, hops: UInt8)
     /// `ageS`: how long the node held the message before this phone took it.
-    case text(from: UInt32, msgID: UInt32, ageS: UInt16, text: String)
+    case text(node: UInt32, member: UInt32, msgID: UInt32, ageS: UInt16, text: String)
+    case member(MemberInfo)
+    case memberGone(UInt32)
 
     /// Parses one notification of the events characteristic. nil for anything malformed or of a
     /// type this version does not know (a newer firmware may send more).
@@ -190,17 +236,10 @@ public enum Event: Equatable {
             self = .state(NodeState(version: ver, selfID: id, channel: ch, flags: StateFlags(rawValue: fl),
                                     voltageMV: mv, sosPeer: sos, name: name))
         case 0x82:
-            guard r.remaining == 23 || r.remaining == 39, let id = r.u32(), let fl = r.u8(), let rssi = r.u8(),
+            guard r.remaining == 23, let id = r.u32(), let fl = r.u8(), let rssi = r.u8(),
                   let hops = r.u8(), let age = r.u16(), let mv = r.u16(), let name = r.name() else { return nil }
-            var p = PeerInfo(id: id, flags: PeerFlags(rawValue: fl), rssi: Int8(bitPattern: rssi), hops: hops,
-                             ageS: age, voltageMV: mv, name: name)
-            if p.flags.contains(.hasPosition) {
-                guard let f = r.fix(), let pa = r.u16() else { return nil }
-                p.fix = f
-                p.posAgeS = pa
-            }
-            guard r.remaining == 0 else { return nil }
-            self = .peer(p)
+            self = .peer(PeerInfo(id: id, flags: PeerFlags(rawValue: fl), rssi: Int8(bitPattern: rssi), hops: hops,
+                                  ageS: age, voltageMV: mv, name: name))
         case 0x83:
             guard r.remaining == 4, let id = r.u32() else { return nil }
             self = .peerGone(id)
@@ -209,10 +248,25 @@ public enum Event: Equatable {
             else { return nil }
             self = .pong(id: id, rttMs: rtt, rssi: Int8(bitPattern: rssi), hops: hops)
         case 0x85:
-            guard r.remaining > 10, r.remaining <= 10 + Wire.maxTextBytes, let from = r.u32(), let id = r.u32(),
-                  let age = r.u16() else { return nil }
+            guard r.remaining > 14, r.remaining <= 14 + Wire.maxTextBytes, let node = r.u32(), let member = r.u32(),
+                  let id = r.u32(), let age = r.u16() else { return nil }
             // Lossy on purpose: a message cut in the middle of a character still shows.
-            self = .text(from: from, msgID: id, ageS: age, text: String(decoding: r.rest(), as: UTF8.self))
+            self = .text(node: node, member: member, msgID: id, ageS: age,
+                         text: String(decoding: r.rest(), as: UTF8.self))
+        case 0x86:
+            guard r.remaining == 23 || r.remaining == 39, let node = r.u32(), let member = r.u32(), let fl = r.u8(),
+                  let age = r.u16(), let name = r.name() else { return nil }
+            var m = MemberInfo(node: node, member: member, flags: MemberFlags(rawValue: fl), ageS: age, name: name)
+            if m.flags.contains(.hasFix) {
+                guard let f = r.fix(), let pa = r.u16() else { return nil }
+                m.fix = f
+                m.posAgeS = pa
+            }
+            guard r.remaining == 0 else { return nil }
+            self = .member(m)
+        case 0x87:
+            guard r.remaining == 4, let id = r.u32() else { return nil }
+            self = .memberGone(id)
         default:
             return nil
         }

@@ -27,6 +27,12 @@ final class BLEManager: NSObject, ObservableObject {
     /// Last problem, in words for the user. Cleared when a link comes up.
     @Published private(set) var problem: String?
 
+    /// Who this phone is, sent to the node on every connection. Set before connecting; setting
+    /// it again while linked tells the node the new name.
+    var hello: Command? {
+        didSet { if isReady { sendHello() } }
+    }
+
     var onEvent: ((Event) -> Void)?
     var onSpeakerFrame: ((AudioFrame) -> Void)?
     var onLinkDown: (() -> Void)?
@@ -139,7 +145,7 @@ final class BLEManager: NSObject, ObservableObject {
     }
 
     private func sendHello() {
-        guard let p = peripheral, let c = control, let data = Command.hello.encoded() else { return }
+        guard let p = peripheral, let c = control, let data = hello?.encoded() else { return }
         p.writeValue(data, for: c, type: .withResponse)
     }
 

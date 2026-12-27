@@ -100,13 +100,15 @@ struct TalkView: View {
     private var status: String {
         guard model.ble.isReady else { return "Not connected. Choose your node on the Node tab." }
         if model.sosActive { return "Your SOS is on: your microphone is open to everyone." }
+        if model.nodeSOSByOthers { return "SOS is on at your node. Open Emergency to see who, or to cancel it." }
         if model.headsetOnNode { return "A USB headset is plugged into the node: talk and listen there." }
         if model.micDenied { return "Microphone access is off (Settings). You can listen and send text." }
         if model.pttHeld { return "You are on air" }
-        let talkers = model.link.talking.map { $0.info.displayName }
+        let talkers = model.link.talking.map { $0.name }
         if !talkers.isEmpty { return talkers.joined(separator: ", ") + (talkers.count == 1 ? " is talking" : " are talking") }
+        if model.micBusy { return "Someone on your node is talking. Wait for them to finish." }
         if model.node?.flags.contains(.receiving) == true { return "Receiving" }
-        let online = model.link.sorted.filter { $0.online(now: model.now) }.map { $0.info.displayName }
+        let online = model.link.sorted.filter { $0.online(now: model.now) }.map { $0.name }
         return online.isEmpty ? "Nobody else is in range" : "In range: " + online.joined(separator: ", ")
     }
 
@@ -140,7 +142,8 @@ struct TalkView: View {
     }
 
     private var canTalk: Bool {
-        model.ble.isReady && !model.sosActive && !model.headsetOnNode && !model.micDenied
+        model.ble.isReady && !model.sosActive && !model.nodeSOSByOthers && !model.micBusy && !model.headsetOnNode
+            && !model.micDenied
     }
 
     private var talkButton: some View {
@@ -169,7 +172,7 @@ struct TalkView: View {
     }
 
     private var sosButton: some View {
-        let alarm = model.sosActive || !model.link.inDistress.isEmpty
+        let alarm = model.sosActive || model.nodeSOSByOthers || !model.link.inDistress.isEmpty
         return Button(action: { showSOS = true }) {
             VStack(spacing: 4) {
                 Text("SOS")

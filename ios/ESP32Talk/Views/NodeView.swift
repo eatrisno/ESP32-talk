@@ -6,6 +6,8 @@ struct NodeView: View {
     @EnvironmentObject var model: AppModel
     @State private var newName = ""
     @State private var nameRefused = false
+    @State private var myNewName = ""
+    @State private var myNameRefused = false
 
     var body: some View {
         NavigationView {
@@ -19,14 +21,34 @@ struct NodeView: View {
                                 .font(.subheadline)
                         }
                     }
+                    Section(header: Text("You"),
+                            footer: Text(myNameRefused ? "Use 1 to 11 plain letters, digits or symbols."
+                                                       : "The name the others see for you, on messages, on the Find tab and on an SOS.")) {
+                        HStack {
+                            Text("Your name")
+                            Spacer()
+                            Text(model.myName).foregroundColor(.secondary)
+                        }
+                        HStack {
+                            TextField("New name", text: $myNewName)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button("Set") {
+                                myNameRefused = !model.setMyName(myNewName.trimmingCharacters(in: .whitespaces))
+                                if !myNameRefused { myNewName = "" }
+                            }
+                            .disabled(myNewName.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                    }
                     if let node = model.node {
                         linked(node)
                     } else {
                         chooser
                     }
                     Section(header: Text("How it connects")) {
-                        Text("Your phone talks to one node over Bluetooth. The node carries voice, positions and SOS to the other nodes over long-range radio, and their phones do the same on the other side.")
-                        Text("The first phone pairs with a new node straight away. To pair another phone, click the node's BOOT button three times quickly, then connect within two minutes.")
+                        Text("Your phone talks to one node over Bluetooth. The node carries voice, messages, positions and SOS to the other nodes over long-range radio, and their phones do the same on the other side.")
+                        Text("Up to three phones can share one node. Each is its own person in the group; one of them talks at a time.")
+                        Text("The first phone pairs with a new node straight away. To pair more, click the node's BOOT button three times quickly, then connect within two minutes.")
                     }
                     .font(.footnote)
                     .foregroundColor(.secondary)
@@ -40,10 +62,14 @@ struct NodeView: View {
         .onDisappear { model.ble.stopScan() }
     }
 
+    /// The other people whose phones are linked to the same node.
+    private var sharing: [String] { model.link.sorted.filter { $0.isLocal }.map { $0.name } }
+
     @ViewBuilder
     private func linked(_ node: NodeState) -> some View {
         Section(header: Text("Connected")) {
-            row("Name", node.name.isEmpty ? "(none)" : node.name)
+            row("Node name", node.name.isEmpty ? "(none)" : node.name)
+            row("Also on this node", sharing.isEmpty ? "nobody" : sharing.joined(separator: ", "))
             row("Node ID", String(format: "%08X", node.selfID))
             row("Radio channel", "\(node.channel)")
             if node.voltageMV > 0 {
@@ -51,7 +77,7 @@ struct NodeView: View {
             }
             row("Audio", model.headsetOnNode ? "USB headset on the node" : (model.micDenied ? "Phone (listen only)" : "This phone"))
         }
-        Section(header: Text("Rename node"), footer: Text(nameRefused ? "Use 1 to 11 plain letters, digits or symbols." : "Shown to everyone in the group.")) {
+        Section(header: Text("Rename node"), footer: Text(nameRefused ? "Use 1 to 11 plain letters, digits or symbols." : "The radio's name, shared by everyone linked to it.")) {
             HStack {
                 TextField("New name", text: $newName)
                     .textInputAutocapitalization(.never)

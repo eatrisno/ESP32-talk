@@ -2285,10 +2285,20 @@ void test_menu_inbox_and_prompt_volume() {
 // The byte layouts below are the contract with the iOS app (ios/TalkCore has the same vectors).
 void test_phone_commands_parse_and_reject_bad_input() {
     phone::Command c;
-    const uint8_t hello[] = {0x01, 0x01};
+    const uint8_t hello[] = {0x01, 0x02, 0x01, 0xEE, 0xFF, 0xC0, 0x45, 0x6B, 0x6F};  // version 2, member C0FFEE01, "Eko"
     TEST_ASSERT_TRUE(phone::read_command(hello, sizeof hello, c));
     TEST_ASSERT_EQUAL(phone::CMD_HELLO, c.type);
-    TEST_ASSERT_EQUAL(1, c.version);
+    TEST_ASSERT_EQUAL(2, c.version);
+    TEST_ASSERT_EQUAL_HEX32(0xC0FFEE01, c.member);
+    TEST_ASSERT_EQUAL_STRING("Eko", c.name);
+    TEST_ASSERT_FALSE(phone::read_command(hello, 6, c));             // no name
+    uint8_t anon[sizeof hello];
+    memcpy(anon, hello, sizeof hello);
+    memset(anon + 2, 0, 4);                                           // member id 0 is "nobody"
+    TEST_ASSERT_FALSE(phone::read_command(anon, sizeof anon, c));
+    const uint8_t hello_long[] = {0x01, 0x02, 1, 0, 0, 0, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '1', '2'};
+    TEST_ASSERT_FALSE(phone::read_command(hello_long, sizeof hello_long, c));
+    TEST_ASSERT_TRUE(phone::read_command(hello_long, sizeof hello_long - 1, c));
     const uint8_t ptt[] = {0x02, 0x01};
     TEST_ASSERT_TRUE(phone::read_command(ptt, sizeof ptt, c));
     TEST_ASSERT_TRUE(c.on);
@@ -2314,13 +2324,14 @@ void test_phone_commands_parse_and_reject_bad_input() {
     TEST_ASSERT_TRUE(phone::read_command(bad, sizeof bad, c));
     uint8_t zero[15] = {0x03};       // 0,0 = "no fix" from a phone, never a real position here
     TEST_ASSERT_FALSE(phone::read_command(zero, sizeof zero, c));
-    const uint8_t name[] = {0x06, 'E', 'k', 'o'};
+    const uint8_t name[] = {0x06, 'H', 'u', 't'};
     TEST_ASSERT_TRUE(phone::read_command(name, sizeof name, c));
-    TEST_ASSERT_EQUAL_STRING("Eko", c.name);
+    TEST_ASSERT_EQUAL_STRING("Hut", c.name);
     const uint8_t name_long[] = {0x06, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '1', '2'};
     TEST_ASSERT_FALSE(phone::read_command(name_long, sizeof name_long, c));
     const uint8_t name_ctl[] = {0x06, 'a', 0x0A};
     TEST_ASSERT_FALSE(phone::read_command(name_ctl, sizeof name_ctl, c));
+    TEST_ASSERT_FALSE(phone::read_command(name, 1, c));
     const uint8_t unknown[] = {0x7F, 0x00};
     TEST_ASSERT_FALSE(phone::read_command(unknown, sizeof unknown, c));
     TEST_ASSERT_FALSE(phone::read_command(nullptr, 0, c));
@@ -2331,13 +2342,12 @@ void test_phone_events_have_the_documented_layout() {
     phone::NodeState s;
     s.self_id = 0xA1B2C3D4;
     s.channel = 13;
-    s.flags = phone::kStateMicOpen | phone::kStateSos;
+    s.flags = phone::kStateMicOpen | phone::kStateSos | phone::kStateBusy;
     s.voltage_mv = 3912;
     s.sos_peer = 0x01020304;
     strcpy(s.name, "Node-A");
     TEST_ASSERT_EQUAL(26, phone::write_state(s, out, sizeof out));
-    const uint8_t want_state[26] = {0x81, 0x01, 0xD4, 0xC3, 0xB2, 0xA1, 13, 0x03, 0x48, 0x0F,
-                                    0x04, 0x03, 0x02, 0x01, 'N', 'o', 'd', 'e', '-', 'A'};
+    const uint8_t want_state[26] = {0x81, 0x02, 0xD4, 0xC3, 0xB2, 0xA1, 0x0D, 0x23, 0x48, 0x0F, 0x04, 0x03, 0x02, 0x01, 0x4E, 0x6F, 0x64, 0x65, 0x2D, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     TEST_ASSERT_EQUAL_HEX8_ARRAY(want_state, out, 26);
     TEST_ASSERT_EQUAL(0, phone::write_state(s, out, 25));
 
@@ -2350,20 +2360,35 @@ void test_phone_events_have_the_documented_layout() {
     p.voltage_mv = 4100;
     strcpy(p.name, "Bravo");
     TEST_ASSERT_EQUAL(24, phone::write_peer(p, out, sizeof out));
-    const uint8_t want_peer[24] = {0x82, 0x44, 0x33, 0x22, 0x11, 0x01, 0xA9, 0x01, 0x2C, 0x01,
-                                   0x04, 0x10, 'B', 'r', 'a', 'v', 'o'};
+    const uint8_t want_peer[24] = {0x82, 0x44, 0x33, 0x22, 0x11, 0x01, 0xA9, 0x01, 0x2C, 0x01, 0x04, 0x10, 0x42, 0x72, 0x61, 0x76, 0x6F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     TEST_ASSERT_EQUAL_HEX8_ARRAY(want_peer, out, 24);
-    p.flags |= phone::kPeerHasPos;
-    p.fix.lat_e7 = -338567844;   // Sydney Opera House, southern and eastern hemisphere
-    p.fix.lon_e7 = 1512152967;
-    p.fix.alt_m = -3;
-    p.fix.acc_m = 12;
-    p.fix.heading_cdeg = kHeadingUnknown;
-    p.pos_age_s = 7;
-    TEST_ASSERT_EQUAL(40, phone::write_peer(p, out, sizeof out));
-    const uint8_t want_pos[16] = {0x5C, 0xDD, 0xD1, 0xEB, 0x87, 0x9F, 0x21, 0x5A, 0xFD, 0xFF, 0x0C, 0x00, 0xFF, 0xFF, 0x07, 0x00};
-    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_pos, out + 24, 16);
-    TEST_ASSERT_EQUAL(0, phone::write_peer(p, out, 39));
+    TEST_ASSERT_EQUAL(0, phone::write_peer(p, out, 23));
+
+    // A person on node 11223344, talking and in distress, no GPS yet
+    phone::MemberInfo m;
+    m.node = 0x11223344;
+    m.member = 0xC0FFEE02;
+    m.flags = phone::kMemberEvtTalking | phone::kMemberEvtSos;
+    m.age_s = 4;
+    strcpy(m.name, "Budi");
+    TEST_ASSERT_EQUAL(24, phone::write_member(m, out, sizeof out));
+    const uint8_t want_member[24] = {0x86, 0x44, 0x33, 0x22, 0x11, 0x02, 0xEE, 0xFF, 0xC0, 0x03, 0x04, 0x00, 0x42, 0x75, 0x64, 0x69, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_member, out, 24);
+    // with a fix (Sydney Opera House: southern and eastern hemisphere), on the phone's own node
+    m.flags = phone::kMemberEvtSos | phone::kMemberEvtFix | phone::kMemberEvtLocal;
+    m.fix.lat_e7 = -338567844;
+    m.fix.lon_e7 = 1512152967;
+    m.fix.alt_m = -3;
+    m.fix.acc_m = 12;
+    m.fix.heading_cdeg = kHeadingUnknown;
+    m.pos_age_s = 7;
+    TEST_ASSERT_EQUAL(40, phone::write_member(m, out, sizeof out));
+    const uint8_t want_fix[40] = {0x86, 0x44, 0x33, 0x22, 0x11, 0x02, 0xEE, 0xFF, 0xC0, 0x0E, 0x04, 0x00, 0x42, 0x75, 0x64, 0x69, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5C, 0xDD, 0xD1, 0xEB, 0x87, 0x9F, 0x21, 0x5A, 0xFD, 0xFF, 0x0C, 0x00, 0xFF, 0xFF, 0x07, 0x00};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_fix, out, 40);
+    TEST_ASSERT_EQUAL(0, phone::write_member(m, out, 39));
+    TEST_ASSERT_EQUAL(5, phone::write_member_gone(0xC0FFEE02, out, sizeof out));
+    const uint8_t want_mgone[5] = {0x87, 0x02, 0xEE, 0xFF, 0xC0};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_mgone, out, 5);
 
     TEST_ASSERT_EQUAL(5, phone::write_peer_gone(0x11223344, out, sizeof out));
     const uint8_t want_gone[5] = {0x83, 0x44, 0x33, 0x22, 0x11};
@@ -2373,7 +2398,7 @@ void test_phone_events_have_the_documented_layout() {
     TEST_ASSERT_EQUAL_HEX8_ARRAY(want_pong, out, 9);
 }
 
-void test_phone_text_messages_layout_repeats_and_inbox() {
+void test_phone_text_messages_layout_repeats_and_cursors() {
     // phone -> node
     const uint8_t cmd[] = {0x07, 0x78, 0x56, 0x34, 0x12, 'O', 'K', ' ', 0xF0, 0x9F, 0x91, 0x8D};  // "OK " + thumbs-up
     phone::Command c;
@@ -2388,60 +2413,68 @@ void test_phone_text_messages_layout_repeats_and_inbox() {
     TEST_ASSERT_EQUAL(kMaxTextBytes, c.text_len);
     TEST_ASSERT_FALSE(phone::read_command(big, sizeof big, c));  // one byte too long
 
-    // on air
+    // on air: node A1B2C3D4, member C0FFEE01
     uint8_t air[kMaxPlainV1];
-    size_t n = phone::write_text_payload(0xA1B2C3D4, 0x12345678, cmd + 5, 7, air, sizeof air);
-    const uint8_t want_air[] = {0xD4, 0xC3, 0xB2, 0xA1, 0x78, 0x56, 0x34, 0x12, 'O', 'K', ' ', 0xF0, 0x9F, 0x91, 0x8D};
+    size_t n = phone::write_text_payload(0xA1B2C3D4, 0xC0FFEE01, 0x12345678, cmd + 5, 7, air, sizeof air);
+    const uint8_t want_air[] = {0xD4, 0xC3, 0xB2, 0xA1, 0x01, 0xEE, 0xFF, 0xC0, 0x78, 0x56, 0x34, 0x12, 0x4F, 0x4B, 0x20, 0xF0, 0x9F, 0x91, 0x8D};
     TEST_ASSERT_EQUAL(sizeof want_air, n);
     TEST_ASSERT_EQUAL_HEX8_ARRAY(want_air, air, n);
-    TEST_ASSERT_EQUAL(0, phone::write_text_payload(1, 1, cmd + 5, 0, air, sizeof air));
-    TEST_ASSERT_EQUAL(0, phone::write_text_payload(1, 1, big + 5, kMaxTextBytes + 1, air, sizeof air));
-    uint32_t sender, id;
+    TEST_ASSERT_EQUAL(0, phone::write_text_payload(1, 1, 1, cmd + 5, 0, air, sizeof air));
+    TEST_ASSERT_EQUAL(0, phone::write_text_payload(1, 1, 1, big + 5, kMaxTextBytes + 1, air, sizeof air));
+    TEST_ASSERT_EQUAL(kTextHdr + kMaxTextBytes, phone::write_text_payload(1, 1, 1, big + 5, kMaxTextBytes, air, sizeof air));
+    uint32_t sender, member, id;
     const uint8_t* text;
     size_t len;
-    TEST_ASSERT_TRUE(phone::read_text_payload(air, n, sender, id, text, len));
+    TEST_ASSERT_TRUE(phone::read_text_payload(want_air, sizeof want_air, sender, member, id, text, len));
     TEST_ASSERT_EQUAL_HEX32(0xA1B2C3D4, sender);
+    TEST_ASSERT_EQUAL_HEX32(0xC0FFEE01, member);
     TEST_ASSERT_EQUAL(7, len);
-    TEST_ASSERT_FALSE(phone::read_text_payload(air, 8, sender, id, text, len));
-    TEST_ASSERT_FALSE(phone::read_text_payload(air, kTextHdr + kMaxTextBytes + 1, sender, id, text, len));
+    TEST_ASSERT_FALSE(phone::read_text_payload(want_air, kTextHdr, sender, member, id, text, len));
+    TEST_ASSERT_FALSE(phone::read_text_payload(air, kTextHdr + kMaxTextBytes + 1, sender, member, id, text, len));
 
     // node -> phone
     uint8_t evt[phone::kMaxEventLen];
-    n = phone::write_text(0xA1B2C3D4, 0x12345678, 75, cmd + 5, 7, evt, sizeof evt);
-    const uint8_t want_evt[] = {0x85, 0xD4, 0xC3, 0xB2, 0xA1, 0x78, 0x56, 0x34, 0x12, 0x4B, 0x00,
-                                'O', 'K', ' ', 0xF0, 0x9F, 0x91, 0x8D};
+    n = phone::write_text(0xA1B2C3D4, 0xC0FFEE01, 0x12345678, 75, cmd + 5, 7, evt, sizeof evt);
+    const uint8_t want_evt[] = {0x85, 0xD4, 0xC3, 0xB2, 0xA1, 0x01, 0xEE, 0xFF, 0xC0, 0x78, 0x56, 0x34, 0x12, 0x4B, 0x00, 0x4F, 0x4B, 0x20, 0xF0, 0x9F, 0x91, 0x8D};
     TEST_ASSERT_EQUAL(sizeof want_evt, n);
     TEST_ASSERT_EQUAL_HEX8_ARRAY(want_evt, evt, n);
-    TEST_ASSERT_EQUAL(phone::kMaxEventLen, phone::write_text(1, 1, 0, big + 5, kMaxTextBytes, evt, sizeof evt));
-    TEST_ASSERT_TRUE(phone::kMaxEventLen + 3 <= 185);  // fits one notification on any iPhone
+    TEST_ASSERT_EQUAL(phone::kMaxEventLen, phone::write_text(1, 1, 1, 0, big + 5, kMaxTextBytes, evt, sizeof evt));
+    TEST_ASSERT_TRUE(phone::kMinAttMtu <= 185);  // the longest event fits one notification on any iPhone
 
-    // The sender repeats every message three times: one copy reaches the phone, also when
-    // another message arrives between the repeats. Same id from another sender is another message.
+    // The sender repeats every message three times: it is kept once, also when another message
+    // arrives between the repeats. The same id from another member is another message.
     phone::TextLog log;
-    TEST_ASSERT_TRUE(log.add(7, 100, cmd + 5, 7, 1000));
-    TEST_ASSERT_FALSE(log.add(7, 100, cmd + 5, 7, 1400));
-    TEST_ASSERT_TRUE(log.add(8, 100, cmd + 5, 2, 1500));
-    TEST_ASSERT_FALSE(log.add(7, 100, cmd + 5, 7, 2200));
-    TEST_ASSERT_FALSE(log.add(0, 5, cmd + 5, 7, 2200));
-    TEST_ASSERT_FALSE(log.add(7, 101, cmd + 5, 0, 2200));
-    TEST_ASSERT_EQUAL(2, log.waiting());
-    TEST_ASSERT_EQUAL(7, log.front()->sender);
-    TEST_ASSERT_EQUAL(1000, log.front()->rx_ms);
-    log.pop();
-    TEST_ASSERT_EQUAL(8, log.front()->sender);
-    TEST_ASSERT_EQUAL(2, log.front()->len);
-    log.pop();
-    TEST_ASSERT_NULL(log.front());
-    log.pop();  // nothing to pop: no effect
-    // No phone for a while: the newest kInbox messages wait, older ones are dropped, in order.
-    for (uint32_t i = 0; i < 11; i++) TEST_ASSERT_TRUE(log.add(9, 200 + i, cmd + 5, 3, 5000 + i));
-    TEST_ASSERT_EQUAL(phone::TextLog::kInbox, log.waiting());
-    TEST_ASSERT_EQUAL(3, log.dropped());
-    for (uint32_t i = 3; i < 11; i++) {
-        TEST_ASSERT_EQUAL(200 + i, log.front()->id);
-        log.pop();
+    TEST_ASSERT_NULL(log.next_after(0));
+    TEST_ASSERT_TRUE(log.add(7, 70, 100, cmd + 5, 7, 1000));
+    TEST_ASSERT_FALSE(log.add(7, 70, 100, cmd + 5, 7, 1400));
+    TEST_ASSERT_TRUE(log.add(7, 71, 100, cmd + 5, 2, 1500));   // second person on the same node
+    TEST_ASSERT_FALSE(log.add(7, 70, 100, cmd + 5, 7, 2200));
+    TEST_ASSERT_FALSE(log.add(0, 70, 5, cmd + 5, 7, 2200));
+    TEST_ASSERT_FALSE(log.add(7, 0, 5, cmd + 5, 7, 2200));
+    TEST_ASSERT_FALSE(log.add(7, 70, 101, cmd + 5, 0, 2200));
+    // Two phones read the same log, each with its own cursor: both get both messages once.
+    uint32_t cur_a = 0, cur_b = 0;
+    const phone::TextLog::Msg* m = log.next_after(cur_a);
+    TEST_ASSERT_EQUAL(70, m->member);
+    TEST_ASSERT_EQUAL(1000, m->rx_ms);
+    cur_a = m->serial;
+    m = log.next_after(cur_a);
+    TEST_ASSERT_EQUAL(71, m->member);
+    TEST_ASSERT_EQUAL(2, m->len);
+    cur_a = m->serial;
+    TEST_ASSERT_NULL(log.next_after(cur_a));
+    TEST_ASSERT_EQUAL(70, log.next_after(cur_b)->member);     // phone B has not moved
+    TEST_ASSERT_EQUAL(cur_a, log.newest());
+    // A phone away for a while gets the newest kKeep messages, in order; older ones are gone.
+    for (uint32_t i = 0; i < 11; i++) TEST_ASSERT_TRUE(log.add(9, 90, 200 + i, cmd + 5, 3, 5000 + i));
+    int got = 0;
+    for (m = log.next_after(cur_b); m; m = log.next_after(cur_b)) {
+        TEST_ASSERT_EQUAL(200 + 3 + got, m->id);
+        cur_b = m->serial;
+        got++;
     }
-    TEST_ASSERT_EQUAL(0, log.waiting());
+    TEST_ASSERT_EQUAL(phone::TextLog::kKeep, got);
+    TEST_ASSERT_EQUAL(3, static_cast<int>(log.next_after(cur_a)->id) - 200);  // phone A missed 3: its cursor skips ahead
 }
 
 // A frame written on one side decodes on the other to what the encoder itself reconstructed,
@@ -2474,51 +2507,89 @@ void test_phone_audio_frame_round_trip_and_independence() {
     TEST_ASSERT_FALSE(phone::read_audio(msg[2], sizeof msg[2] - 1, seq, st, data));
     msg[2][3] = 89;  // step index out of the table
     TEST_ASSERT_FALSE(phone::read_audio(msg[2], sizeof msg[2], seq, st, data));
-    TEST_ASSERT_TRUE(phone::kMinAttMtu <= 185);  // the smallest MTU an iPhone negotiates
 }
 
-void test_position_table_keeps_newest_per_peer_and_ages() {
-    phone::PositionTable t;
+// Two people on one node are two entries; each keeps its own name, position and SOS.
+void test_member_table_tracks_each_person_separately() {
     phone::Fix f;
     f.lat_e7 = 356585805;
     f.lon_e7 = 1397454329;
-    PositionPayload p = phone::to_payload(7, f, true, 3500);
-    TEST_ASSERT_EQUAL(3, p.age_s);
-    TEST_ASSERT_EQUAL(kPosFlagSos, p.flags);
-    TEST_ASSERT_EQUAL(255, phone::to_payload(7, f, false, 400000).age_s);
-    TEST_ASSERT_TRUE(t.put(p, 1000));
-    const auto* e = t.find(7);
+    f.alt_m = 150;
+    f.acc_m = 5;
+    f.heading_cdeg = 12345;
+    MemberPayload eko = phone::to_payload(0xA1B2C3D4, 0xC0FFEE01, "Eko", &f, kMemberSos, 3500);
+    const uint8_t want_air[36] = {0xD4, 0xC3, 0xB2, 0xA1, 0x01, 0xEE, 0xFF, 0xC0, 0x4D, 0x11, 0x41, 0x15, 0xF9, 0x75, 0x4B, 0x53, 0x96, 0x00, 0x05, 0x00, 0x39, 0x30, 0x03, 0x03, 0x45, 0x6B, 0x6F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_air, reinterpret_cast<const uint8_t*>(&eko), 36);
+    TEST_ASSERT_EQUAL(255, phone::to_payload(1, 1, "x", &f, 0, 400000).age_s);
+    MemberPayload budi = phone::to_payload(0xA1B2C3D4, 0xC0FFEE02, "Budi", nullptr, kMemberTalking, 9999);
+    TEST_ASSERT_EQUAL(kMemberTalking, budi.flags);   // no fix: no fix flag, no age
+    TEST_ASSERT_EQUAL(0, budi.age_s);
+    TEST_ASSERT_EQUAL(0, phone::to_payload(1, 1, "x", nullptr, 0xFF, 0).flags & kMemberFix);
+    TEST_ASSERT_EQUAL_STRING("12345678901", phone::to_payload(1, 1, "123456789012345", nullptr, 0, 0).name);
+
+    phone::MemberTable t;
+    TEST_ASSERT_TRUE(t.put(eko, 1000));
+    TEST_ASSERT_TRUE(t.put(budi, 1200));
+    const auto* e = t.find(0xC0FFEE01);
     TEST_ASSERT_NOT_NULL(e);
-    TEST_ASSERT_EQUAL(3, phone::PositionTable::age_s(*e, 1000));
-    TEST_ASSERT_EQUAL(13, phone::PositionTable::age_s(*e, 11000));
-    TEST_ASSERT_EQUAL(3, phone::PositionTable::age_s(*e, 900));  // clock read a moment earlier
-    p.lat_e7 += 100;
-    p.age_s = 0;
-    TEST_ASSERT_TRUE(t.put(p, 5000));
-    TEST_ASSERT_EQUAL_INT32(356585905, t.find(7)->pos.lat_e7);
-    // invalid fixes are not stored
-    PositionPayload bad = p;
+    TEST_ASSERT_EQUAL_STRING("Eko", e->m.name);
+    TEST_ASSERT_EQUAL(3, phone::MemberTable::fix_age_s(*e, 1000));
+    TEST_ASSERT_EQUAL(13, phone::MemberTable::fix_age_s(*e, 11000));
+    TEST_ASSERT_EQUAL(3, phone::MemberTable::fix_age_s(*e, 900));  // clock read a moment earlier
+    TEST_ASSERT_EQUAL(0, t.find(0xC0FFEE02)->m.flags & kMemberFix);
+    TEST_ASSERT_EQUAL_HEX32(0xA1B2C3D4, t.find(0xC0FFEE02)->m.sender);
+    // Eko cancels the SOS and moves; Budi is untouched
+    eko.flags = kMemberFix;
+    eko.lat_e7 += 100;
+    eko.age_s = 0;
+    TEST_ASSERT_TRUE(t.put(eko, 5000));
+    TEST_ASSERT_EQUAL_INT32(356585905, t.find(0xC0FFEE01)->m.lat_e7);
+    TEST_ASSERT_EQUAL(0, t.find(0xC0FFEE01)->m.flags & kMemberSos);
+    TEST_ASSERT_EQUAL(kMemberTalking, t.find(0xC0FFEE02)->m.flags);
+    // invalid announcements are not stored
+    MemberPayload bad = eko;
     bad.lat_e7 = 900000001;
     TEST_ASSERT_FALSE(t.put(bad, 5000));
-    bad = p;
+    bad = eko;
     bad.lat_e7 = 0; bad.lon_e7 = 0;
     TEST_ASSERT_FALSE(t.put(bad, 5000));
-    bad = p;
+    bad.flags = 0;                       // 0,0 without the fix flag is simply "no GPS": fine
+    bad.member = 0x77;
+    TEST_ASSERT_TRUE(t.put(bad, 5000));
+    bad = eko;
+    bad.member = 0;
+    TEST_ASSERT_FALSE(t.put(bad, 5000));
+    bad = eko;
     bad.sender = 0;
     TEST_ASSERT_FALSE(t.put(bad, 5000));
-    // a full table drops the peer heard longest ago
-    for (uint32_t id = 100; id < 100 + kMaxPeers - 1; id++) {
-        p.sender = id;
-        TEST_ASSERT_TRUE(t.put(p, 6000 + id));
+    // a name that fills all 12 bytes is cut, not read past its end
+    bad = eko;
+    bad.member = 0x78;
+    memset(bad.name, 'Z', sizeof bad.name);
+    TEST_ASSERT_TRUE(t.put(bad, 5000));
+    TEST_ASSERT_EQUAL(11, strlen(t.find(0x78)->m.name));
+    // Budi's phone goes quiet: after the limit only Budi is dropped and reported
+    uint32_t gone[4];
+    TEST_ASSERT_EQUAL(0, t.prune(60000, 120000, gone, 4));
+    eko.member = 0xC0FFEE01;
+    t.put(eko, 100000);
+    t.forget(0x77);
+    t.forget(0x78);
+    TEST_ASSERT_EQUAL(1, t.prune(125000, 120000, gone, 4));
+    TEST_ASSERT_EQUAL_HEX32(0xC0FFEE02, gone[0]);
+    TEST_ASSERT_NULL(t.find(0xC0FFEE02));
+    TEST_ASSERT_NOT_NULL(t.find(0xC0FFEE01));
+    // a full table drops whoever was heard longest ago
+    for (uint32_t id = 100; id < 100 + phone::MemberTable::kCap - 1; id++) {
+        eko.member = id;
+        TEST_ASSERT_TRUE(t.put(eko, 130000 + id));
     }
-    TEST_ASSERT_NOT_NULL(t.find(7));
-    p.sender = 999;
-    TEST_ASSERT_TRUE(t.put(p, 9000));
-    TEST_ASSERT_NULL(t.find(7));
+    TEST_ASSERT_NOT_NULL(t.find(0xC0FFEE01));
+    eko.member = 999;
+    TEST_ASSERT_TRUE(t.put(eko, 140000));
+    TEST_ASSERT_NULL(t.find(0xC0FFEE01));
     TEST_ASSERT_NOT_NULL(t.find(999));
     TEST_ASSERT_NOT_NULL(t.find(100));
-    t.forget(999);
-    TEST_ASSERT_NULL(t.find(999));
 }
 
 // Bursty phone audio comes out as a steady stream: no gap inside an over, silence between
@@ -2660,9 +2731,9 @@ int main() {
     RUN_TEST(test_jitter_adaptive_delay_recovers_losses_with_copies);
     RUN_TEST(test_phone_commands_parse_and_reject_bad_input);
     RUN_TEST(test_phone_events_have_the_documented_layout);
-    RUN_TEST(test_phone_text_messages_layout_repeats_and_inbox);
+    RUN_TEST(test_phone_text_messages_layout_repeats_and_cursors);
     RUN_TEST(test_phone_audio_frame_round_trip_and_independence);
-    RUN_TEST(test_position_table_keeps_newest_per_peer_and_ages);
+    RUN_TEST(test_member_table_tracks_each_person_separately);
     RUN_TEST(test_phone_mic_buffer_smooths_bursts_and_bounds_delay);
     return UNITY_END();
 }

@@ -4,9 +4,11 @@
 //
 //   phone --BLE--> this node --ESP-NOW LR--> other nodes --BLE--> their phones
 //
-// One phone at a time. The link is encrypted (LE Secure Connections bonding). A new phone can
-// bond only while the pairing window is open: always when no phone is bonded yet, otherwise for
-// two minutes after three quick BOOT clicks (or the console command `ble pair`).
+// Up to three phones per node, each its own member of the group (own name, position, SOS and
+// messages); one of them at a time holds the node's microphone. The links are encrypted (LE
+// Secure Connections bonding). A new phone can bond only while the pairing window is open:
+// always when no phone is bonded yet, otherwise for two minutes after three quick BOOT clicks
+// (or the console command `ble pair`).
 //
 // Built only with CONFIG_BT_NIMBLE_ENABLED (sdkconfig.defaults); without it every function here
 // is an empty stub and the firmware is the headset-only walkie-talkie.
@@ -21,13 +23,13 @@ namespace ble_link {
 void start();               // after radio::start() and audio::start()
 void tick(uint32_t now);    // main loop: events to the phone, position broadcasts
 
-bool connected();           // a bonded phone is connected and the link is encrypted
+bool connected();           // at least one bonded phone is connected and its link is encrypted
 void open_pairing();        // let a new phone bond for the next two minutes
 void forget_phones();       // delete all bonds and drop the connection
 void print_status();
 
 // From the radio task.
-void on_position(const radio::Rx& rx);
+void on_member(const radio::Rx& rx);
 void on_text(const radio::Rx& rx);
 void on_pong(uint32_t id, uint32_t rtt_ms, int8_t rssi, uint8_t hops);
 

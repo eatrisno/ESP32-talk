@@ -1,26 +1,49 @@
-// What the app knows from the node: its state, the teammates, and who is calling for help.
-// Pure state: the app feeds it events and a clock, and draws what it holds.
+// What the app knows from the node: its state, the people and nodes around, the message thread,
+// and who is calling for help. Pure state: the app feeds it events and a clock, and draws what
+// it holds.
 import Foundation
 
+/// One row of the team list: a person (a phone on some node), or a node nobody's phone is
+/// linked to (a headset-only node).
 public struct Teammate: Equatable, Identifiable {
-    public var info: PeerInfo
-    /// When this report arrived (the ages inside `info` count from then).
+    /// Stable key: people and nodes cannot collide.
+    public let id: UInt64
+    public var name: String
+    public var nodeID: UInt32
+    /// The node this person is on; nil for a node row, or when the node itself is not listed.
+    public var nodeName: String?
+    /// nil for a node row.
+    public var memberID: UInt32?
+    /// On the same node as this phone (so within Bluetooth range of it).
+    public var isLocal: Bool
+    public var talking: Bool
+    public var sos: Bool
+    public var fix: Fix?
+    /// Radio signal of the teammate's node; nil for someone on this phone's own node.
+    public var rssi: Int8?
+    public var hops: UInt8
+    var silenceAtReceipt: Double
+    var posAgeAtReceipt: Double
+    /// When this report arrived (the ages count from then).
     public var receivedAt: Date
 
-    public var id: UInt32 { info.id }
+    public var isPerson: Bool { memberID != nil }
 
-    /// Seconds since the node last heard this teammate.
-    public func silence(now: Date) -> Double { Double(info.ageS) + max(0, now.timeIntervalSince(receivedAt)) }
+    public static func key(member: UInt32) -> UInt64 { (1 << 32) | UInt64(member) }
+    public static func key(node: UInt32) -> UInt64 { UInt64(node) }
+
+    /// Seconds since this teammate was last heard.
+    public func silence(now: Date) -> Double { silenceAtReceipt + max(0, now.timeIntervalSince(receivedAt)) }
     /// Seconds since the teammate's GPS fix was taken.
-    public func positionAge(now: Date) -> Double { Double(info.posAgeS) + max(0, now.timeIntervalSince(receivedAt)) }
-    /// Beacons come every 5 s; three missed in a row is "lost", as on the node.
+    public func positionAge(now: Date) -> Double { posAgeAtReceipt + max(0, now.timeIntervalSince(receivedAt)) }
+    /// Announcements come every 5 s; three missed in a row is "lost", as on the node.
     public func online(now: Date) -> Bool { silence(now: now) < 15 }
 }
 
 /// One line of the message thread.
 public struct ChatMessage: Equatable, Identifiable {
     public let id: Int
-    /// nil = written on this phone.
+    /// The sender's member id; nil = written on this phone.
     public var from: UInt32?
     public var name: String
     public var text: String
@@ -29,32 +52,58 @@ public struct ChatMessage: Equatable, Identifiable {
 }
 
 public enum LinkEffect: Equatable {
-    case text(from: UInt32, name: String, text: String)
-    case sosStarted(id: UInt32, name: String)
-    case sosCleared(id: UInt32, name: String)
-    case pong(id: UInt32, name: String, rttMs: UInt16, rssi: Int8, hops: UInt8)
+    case text(name: String, text: String)
+    case sosStarted(id: UInt64, name: String)
+    case sosCleared(id: UInt64, name: String)
+    case pong(node: UInt32, name: String, rttMs: UInt16, rssi: Int8, hops: UInt8)
 }
 
 public struct LinkModel {
     public private(set) var node: NodeState?
-    public private(set) var teammates: [UInt32: Teammate] = [:]
-    private var sosIDs: Set<UInt32> = []
+    /// The team, people calling for help first, then by name. Rebuilt after every event.
+    public private(set) var sorted: [Teammate] = []
     /// The message thread, oldest first. Survives a Bluetooth drop; lost when the app quits.
     public private(set) var messages: [ChatMessage] = []
+
+    private var nodes: [UInt32: (info: PeerInfo, at: Date)] = [:]
+    private var members: [UInt32: (info: MemberInfo, at: Date)] = [:]
+    private var sosIDs: Set<UInt64> = []
+    /// Alerts the user dismissed while they are still on; they do not come back until the
+    /// SOS has been off in between.
+    private var dismissed: Set<UInt64> = []
+    /// Since when each node's own alert has been on, and which of those alerts a person has
+    /// put their name to.
+    private var nodeAlertSince: [UInt32: Date] = [:]
+    private var nodeAlertClaimed: Set<UInt32> = []
+    /// A person's SOS and their node's alert travel separately and arrive in either order;
+    /// the alert counts as nobody's (the node's button) only after this long unclaimed.
+    static let unclaimedAfter: TimeInterval = 6
     private var seenTexts: [UInt64] = []
     private var nextMessageID = 0
     static let maxMessages = 200
-    /// A report this recent means the node is hearing the teammate now (beacons come every 5 s).
+    /// A report this recent means the teammate is being heard now (announcements every 5 s).
     static let freshSeconds: UInt16 = 6
+    /// The node forgets a silent teammate after 2 minutes; a little longer here.
+    static let forgetSeconds: Double = 180
 
     public init() {}
 
-    /// Bluetooth link lost: nothing we knew is current any more.
+    /// Bluetooth link lost: nothing we knew about the team is current any more.
     public mutating func reset() {
         node = nil
-        teammates.removeAll()
+        nodes.removeAll()
+        members.removeAll()
         sosIDs.removeAll()
+        dismissed.removeAll()
+        nodeAlertSince.removeAll()
+        nodeAlertClaimed.removeAll()
+        sorted = []
     }
+
+    public func teammate(_ id: UInt64) -> Teammate? { sorted.first { $0.id == id } }
+    public var inDistress: [Teammate] { sorted.filter { sosIDs.contains($0.id) } }
+    public var talking: [Teammate] { sorted.filter { $0.talking } }
+    public func isInDistress(_ id: UInt64) -> Bool { sosIDs.contains(id) }
 
     /// Applies one event; returns what the user should be told about.
     public mutating func apply(_ event: Event, now: Date) -> [LinkEffect] {
@@ -62,38 +111,114 @@ public struct LinkModel {
         switch event {
         case .state(let s):
             node = s
+            return effects
         case .peer(let p):
-            teammates[p.id] = Teammate(info: p, receivedAt: now)
-            let sos = p.flags.contains(.sos)
-            if sos && !sosIDs.contains(p.id) {
-                sosIDs.insert(p.id)
-                effects.append(.sosStarted(id: p.id, name: p.displayName))
-            } else if !sos && sosIDs.contains(p.id) && p.ageS <= LinkModel.freshSeconds {
-                // Only a teammate we still hear can have called its SOS off. One that walked
-                // out of range also loses the flag on the node (after 8-10 s of silence), and
-                // that must never read as "they are OK".
-                sosIDs.remove(p.id)
-                effects.append(.sosCleared(id: p.id, name: p.displayName))
-            }
+            nodes[p.id] = (p, now)
+        case .member(let m):
+            members[m.member] = (m, now)
         case .peerGone(let id):
-            // A teammate in distress stays on screen with its last position: that is when the
+            // Someone in distress stays on screen with the last position: that is when the
             // last known place matters most.
-            if !sosIDs.contains(id) { teammates[id] = nil }
+            if !sosIDs.contains(Teammate.key(node: id)) { nodes[id] = nil }
+        case .memberGone(let id):
+            if !sosIDs.contains(Teammate.key(member: id)) { members[id] = nil }
         case .pong(let id, let rtt, let rssi, let hops):
-            let name = teammates[id]?.info.displayName ?? String(format: "%08X", id)
-            effects.append(.pong(id: id, name: name, rttMs: rtt, rssi: rssi, hops: hops))
-        case .text(let from, let msgID, let ageS, let text):
+            let name = nodes[id]?.info.displayName ?? String(format: "%08X", id)
+            return [.pong(node: id, name: name, rttMs: rtt, rssi: rssi, hops: hops)]
+        case .text(let nodeID, let member, let msgID, let ageS, let text):
             // The node drops repeats already; this covers a message delivered twice around a
             // reconnect.
-            let key = (UInt64(from) << 32) | UInt64(msgID)
-            guard !seenTexts.contains(key), !text.isEmpty else { break }
+            let key = (UInt64(member) << 32) | UInt64(msgID)
+            guard !seenTexts.contains(key), !text.isEmpty else { return effects }
             seenTexts.append(key)
             if seenTexts.count > 64 { seenTexts.removeFirst() }
-            let name = teammates[from]?.info.displayName ?? String(format: "%08X", from)
-            append(ChatMessage(id: nextMessageID, from: from, name: name, text: text,
+            let name = members[member]?.info.displayName ?? nodes[nodeID]?.info.displayName
+                ?? String(format: "%08X", member)
+            append(ChatMessage(id: nextMessageID, from: member, name: name, text: text,
                                date: now.addingTimeInterval(-Double(ageS))))
-            effects.append(.text(from: from, name: name, text: text))
+            return [.text(name: name, text: text)]
         }
+        effects += rebuild(now: now)
+        return effects
+    }
+
+    /// Rebuilds the team list and works out whose SOS started or was called off.
+    private mutating func rebuild(now: Date) -> [LinkEffect] {
+        // Entries only kept for an alert that is over, and long silent, go.
+        for (id, m) in members where !sosIDs.contains(Teammate.key(member: id))
+            && Double(m.info.ageS) + now.timeIntervalSince(m.at) > LinkModel.forgetSeconds { members[id] = nil }
+        for (id, n) in nodes where !sosIDs.contains(Teammate.key(node: id))
+            && Double(n.info.ageS) + now.timeIntervalSince(n.at) > LinkModel.forgetSeconds { nodes[id] = nil }
+        var rows: [Teammate] = []
+        var fresh: [UInt64: Bool] = [:]
+        var nodesWithPeople: Set<UInt32> = []
+        for (id, n) in nodes {
+            if n.info.flags.contains(.sos) {
+                if nodeAlertSince[id] == nil { nodeAlertSince[id] = now }
+            } else {
+                nodeAlertSince[id] = nil
+                nodeAlertClaimed.remove(id)
+            }
+        }
+        for (_, m) in members {
+            nodesWithPeople.insert(m.info.node)
+            if m.info.flags.contains(.sos) { nodeAlertClaimed.insert(m.info.node) }
+        }
+        for (_, m) in members {
+            let info = m.info
+            let local = info.flags.contains(.local)
+            let n = nodes[info.node]
+            // The node's alert without anyone's name on it (its button was used): any of the
+            // people on that node may be the one.
+            var nodeAlert = false
+            if let since = nodeAlertSince[info.node], !nodeAlertClaimed.contains(info.node) {
+                nodeAlert = now.timeIntervalSince(since) >= LinkModel.unclaimedAfter
+            }
+            let id = Teammate.key(member: info.member)
+            rows.append(Teammate(
+                id: id, name: info.displayName, nodeID: info.node, nodeName: n?.info.displayName,
+                memberID: info.member, isLocal: local,
+                // The member flag says who; the node flag (sent the moment talking stops) says when.
+                talking: info.flags.contains(.talking) && (local || n == nil || n!.info.flags.contains(.talking)),
+                sos: info.flags.contains(.sos) || nodeAlert,
+                fix: info.fix, rssi: local ? nil : n?.info.rssi, hops: n?.info.hops ?? 0,
+                silenceAtReceipt: Double(info.ageS), posAgeAtReceipt: Double(info.posAgeS), receivedAt: m.at))
+            fresh[id] = info.ageS <= LinkModel.freshSeconds
+        }
+        for (_, n) in nodes where !nodesWithPeople.contains(n.info.id) {
+            let id = Teammate.key(node: n.info.id)
+            rows.append(Teammate(
+                id: id, name: n.info.displayName, nodeID: n.info.id, nodeName: nil, memberID: nil, isLocal: false,
+                talking: n.info.flags.contains(.talking), sos: n.info.flags.contains(.sos), fix: nil,
+                rssi: n.info.rssi, hops: n.info.hops,
+                silenceAtReceipt: Double(n.info.ageS), posAgeAtReceipt: 0, receivedAt: n.at))
+            fresh[id] = n.info.ageS <= LinkModel.freshSeconds
+        }
+
+        var effects: [LinkEffect] = []
+        let present = Set(rows.map { $0.id })
+        sosIDs.formIntersection(present)  // a node row that turned into people rows, and the like
+        for row in rows {
+            if !row.sos { dismissed.remove(row.id) }
+            if row.sos && !sosIDs.contains(row.id) && !dismissed.contains(row.id) {
+                sosIDs.insert(row.id)
+                effects.append(.sosStarted(id: row.id, name: row.name))
+            } else if !row.sos && sosIDs.contains(row.id) && fresh[row.id] == true {
+                // Only someone we still hear can have called the SOS off. One who walked out of
+                // range also loses the flag on the node (after 8-10 s of silence), and that
+                // must never read as "they are OK".
+                sosIDs.remove(row.id)
+                effects.append(.sosCleared(id: row.id, name: row.name))
+            }
+        }
+        let distress = sosIDs
+        sorted = rows.sorted { a, b in
+            let sa = distress.contains(a.id), sb = distress.contains(b.id)
+            if sa != sb { return sa }
+            if a.name != b.name { return a.name < b.name }
+            return a.id < b.id
+        }
+        effects.sort { String(describing: $0) < String(describing: $1) }  // stable order for callers
         return effects
     }
 
@@ -112,28 +237,13 @@ public struct LinkModel {
         if messages.count > LinkModel.maxMessages { messages.removeFirst(messages.count - LinkModel.maxMessages) }
     }
 
-    /// The user dismissed a teammate's SOS that will never be cleared (it went out of range).
-    public mutating func dismissSOS(id: UInt32) {
+    /// The user has seen an SOS and put it away (for example, they went out of range for good).
+    public mutating func dismissSOS(id: UInt64, now: Date) {
+        guard sosIDs.contains(id) else { return }
         sosIDs.remove(id)
-        if var t = teammates[id] {
-            t.info.flags.remove(.sos)
-            teammates[id] = t
-        }
+        dismissed.insert(id)
+        _ = rebuild(now: now)
     }
-
-    /// Teammates calling for help, then the rest; within each group by name.
-    public var sorted: [Teammate] {
-        teammates.values.sorted { a, b in
-            let sa = sosIDs.contains(a.id), sb = sosIDs.contains(b.id)
-            if sa != sb { return sa }
-            if a.info.displayName != b.info.displayName { return a.info.displayName < b.info.displayName }
-            return a.id < b.id
-        }
-    }
-
-    public var inDistress: [Teammate] { sorted.filter { sosIDs.contains($0.id) } }
-    public var talking: [Teammate] { sorted.filter { $0.info.flags.contains(.talking) } }
-    public func isInDistress(_ id: UInt32) -> Bool { sosIDs.contains(id) }
 }
 
 /// Decides when the phone's position is worth sending to the node: at once when it moved or

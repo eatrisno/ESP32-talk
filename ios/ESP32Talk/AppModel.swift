@@ -40,9 +40,14 @@ final class AppModel: ObservableObject {
     static let fallCountdownSeconds = 30
 
     struct SOSAlert: Identifiable, Equatable {
-        let id: UInt32
+        let id: UInt64
         let name: String
     }
+
+    /// The name the others see for this phone (1 to 11 plain characters).
+    @Published private(set) var myName: String
+    /// This phone's identity in the group: a random number picked at first launch.
+    let memberID: UInt32
 
     private var throttle = PositionThrottle()
     private var pttSince = Date.distantPast
@@ -50,11 +55,27 @@ final class AppModel: ObservableObject {
     private var clock: Timer?
 
     var node: NodeState? { link.node }
+    /// This person's own SOS.
     var sosActive: Bool { link.node?.flags.contains(.sos) ?? false }
+    /// The node's alert is on although this person did not start it (someone sharing the node,
+    /// or its button).
+    var nodeSOSByOthers: Bool { !sosActive && (link.node?.flags.contains(.nodeSOS) ?? false) }
+    /// Somebody else on this node holds the microphone.
+    var micBusy: Bool { link.node?.flags.contains(.busy) ?? false }
     /// A USB headset on the node has the audio; the phone's microphone and speaker are not used.
     var headsetOnNode: Bool { link.node?.flags.contains(.headset) ?? false }
 
     init() {
+        let defaults = UserDefaults.standard
+        var id = UInt32(truncatingIfNeeded: defaults.integer(forKey: "memberID"))
+        if id == 0 {
+            id = UInt32.random(in: 1...UInt32.max)
+            defaults.set(Int(id), forKey: "memberID")
+        }
+        memberID = id
+        let saved = defaults.string(forKey: "myName") ?? ""
+        myName = Command.validName(saved) ? saved : String(format: "P-%04X", id & 0xFFFF)
+        ble.hello = .hello(member: memberID, name: myName)
         ble.onEvent = { [weak self] event in self?.handle(event) }
         ble.onSpeakerFrame = { [weak self] frame in self?.audio.play(frame) }
         ble.onLinkDown = { [weak self] in self?.linkDown() }
@@ -86,7 +107,7 @@ final class AppModel: ObservableObject {
     func ptt(_ down: Bool) {
         guard down != pttHeld else { return }
         if down {
-            guard ble.isReady, !sosActive, !headsetOnNode, !micDenied else { return }
+            guard ble.isReady, !sosActive, !nodeSOSByOthers, !micBusy, !headsetOnNode, !micDenied else { return }
             pttHeld = true
             pttSince = Date()
             ble.send(.ptt(true))
@@ -117,7 +138,7 @@ final class AppModel: ObservableObject {
     // MARK: - fall detection
 
     private func updateFallWatch() {
-        if fallDetection && ble.isReady && !sosActive {
+        if fallDetection && ble.isReady && !sosActive {  // one's own SOS; somebody else's is no reason to stop
             motion.start()
         } else {
             motion.stop()
@@ -152,21 +173,31 @@ final class AppModel: ObservableObject {
         ble.send(.ping)
     }
 
+    /// Changes the name the others see for this phone. False for a name the node would refuse.
+    func setMyName(_ name: String) -> Bool {
+        guard Command.validName(name) else { return false }
+        myName = name
+        UserDefaults.standard.set(name, forKey: "myName")
+        ble.hello = .hello(member: memberID, name: name)
+        return true
+    }
+
+    /// Renames the node.
     func rename(_ name: String) -> Bool {
         guard Command.setName(name).encoded() != nil else { return false }
         ble.send(.setName(name))
         return true
     }
 
-    func dismissSOS(_ id: UInt32) {
-        link.dismissSOS(id: id)
+    func dismissSOS(_ id: UInt64) {
+        link.dismissSOS(id: id, now: Date())
         if sosAlert?.id == id { sosAlert = nil }
     }
 
     // MARK: - where is everyone
 
     func direction(to mate: Teammate) -> Direction? {
-        Direction(from: location.fix, heading: location.heading, to: mate.info.fix)
+        Direction(from: location.fix, heading: location.heading, to: mate.fix)
     }
 
     // MARK: - events
@@ -191,8 +222,8 @@ final class AppModel: ObservableObject {
                 notify(title: "SOS from \(name)", body: "Open the app to see where they are.")
             case .sosCleared(let id, let name):
                 if sosAlert?.id == id { sosAlert = nil }
-                notify(title: "\(name) cancelled the SOS", body: "Their node is still in range.")
-            case .text(_, let name, let text):
+                notify(title: "\(name) cancelled the SOS", body: "They are still in range.")
+            case .text(let name, let text):
                 notify(title: name, body: text)
             case .pong(_, let name, let rtt, let rssi, let hops):
                 let via = hops == 0 ? "direct" : "via \(hops) relay\(hops == 1 ? "" : "s")"

@@ -523,8 +523,8 @@ void on_rx(const radio::Rx& rx) {
         case wt::MSG_CONFIG:
             handle_config(rx);
             break;
-        case wt::MSG_POSITION:
-            ble_link::on_position(rx);
+        case wt::MSG_MEMBER:
+            ble_link::on_member(rx);
             break;
         case wt::MSG_TEXT:
             ble_link::on_text(rx);

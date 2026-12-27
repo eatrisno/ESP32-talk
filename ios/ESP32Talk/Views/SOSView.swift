@@ -29,7 +29,7 @@ struct SOSView: View {
                     Section(footer: Text(footer)) {
                         VStack(spacing: 12) {
                             sosButton
-                            Text(model.sosActive ? "SOS is on" : (holding ? "Keep holding…" : "Hold 2 seconds to send SOS"))
+                            Text(model.sosActive ? "Your SOS is on" : (model.nodeSOSByOthers ? "SOS is on at your node" : (holding ? "Keep holding…" : "Hold 2 seconds to send SOS")))
                                 .font(.headline)
                         }
                         .frame(maxWidth: .infinity)
@@ -56,17 +56,20 @@ struct SOSView: View {
 
     private var footer: String {
         if !model.ble.isReady { return "Connect to your node first: the SOS goes out through it." }
+        if model.nodeSOSByOthers {
+            return "The SOS alert is on at your node: someone sharing it started it, or its button was pressed. If everyone here is fine, cancel it."
+        }
         if model.sosActive {
             return "Every node in range is sounding an alert and showing your position, repeated every 2 seconds. Your microphone is open to all of them."
         }
-        return "Sends an alert and your position to every node in range (and through relays), and opens your microphone so they can hear you."
+        return "Sends an alert with your name and position to everyone in range (and through relays), and opens your microphone so they can hear you."
     }
 
     private var sosButton: some View {
         Group {
-            if model.sosActive {
+            if model.sosActive || model.nodeSOSByOthers {
                 Button(action: { model.setSOS(false) }) {
-                    Text("I'm OK — cancel SOS")
+                    Text(model.sosActive ? "I'm OK — cancel SOS" : "Cancel the node's SOS")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding()

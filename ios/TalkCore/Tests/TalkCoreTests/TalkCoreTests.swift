@@ -26,12 +26,14 @@ private func fnv(_ bytes: [UInt8]) -> UInt32 {
 
 final class WireTests: XCTestCase {
     func testCommandsHaveTheFirmwareLayout() {
-        XCTAssertEqual(Command.hello.encoded(), hex("01 01"))
+        XCTAssertEqual(Command.hello(member: 0xC0FF_EE01, name: "Eko").encoded(), hex("01 02 01 EE FF C0 45 6B 6F"))
+        XCTAssertNil(Command.hello(member: 0, name: "Eko").encoded())          // 0 means "nobody"
+        XCTAssertNil(Command.hello(member: 1, name: "").encoded())
         XCTAssertEqual(Command.ptt(true).encoded(), hex("02 01"))
         XCTAssertEqual(Command.ptt(false).encoded(), hex("02 00"))
         XCTAssertEqual(Command.sos(true).encoded(), hex("04 01"))
         XCTAssertEqual(Command.ping.encoded(), hex("05"))
-        XCTAssertEqual(Command.setName("Eko").encoded(), hex("06 45 6B 6F"))
+        XCTAssertEqual(Command.setName("Hut").encoded(), hex("06 48 75 74"))
         // Tokyo Tower, 150 m, accuracy 5 m, heading 123.45 deg: same bytes as the firmware test
         let fix = Fix(latitude: 35.6585805, longitude: 139.7454329, altitude: 150, accuracy: 5, heading: 123.45)
         XCTAssertEqual(Command.position(fix!).encoded(), hex("03 4D 11 41 15 F9 75 4B 53 96 00 05 00 39 30"))
@@ -40,17 +42,17 @@ final class WireTests: XCTestCase {
     func testTextMessagesHaveTheFirmwareLayout() {
         // "OK " + thumbs-up emoji: the same bytes as the firmware test
         XCTAssertEqual(Command.text(id: 0x1234_5678, "OK \u{1F44D}").encoded(), hex("07 78 56 34 12 4F 4B 20 F0 9F 91 8D"))
-        XCTAssertEqual(Event(data: hex("85 D4 C3 B2 A1 78 56 34 12 4B 00 4F 4B 20 F0 9F 91 8D")),
-                       .text(from: 0xA1B2_C3D4, msgID: 0x1234_5678, ageS: 75, text: "OK \u{1F44D}"))
+        XCTAssertEqual(Event(data: hex("85 D4 C3 B2 A1 01 EE FF C0 78 56 34 12 4B 00 4F 4B 20 F0 9F 91 8D")),
+                       .text(node: 0xA1B2_C3D4, member: 0xC0FF_EE01, msgID: 0x1234_5678, ageS: 75, text: "OK \u{1F44D}"))
         XCTAssertNil(Command.text(id: 1, "").encoded())
         XCTAssertNotNil(Command.text(id: 1, String(repeating: "a", count: 160)).encoded())
         XCTAssertNil(Command.text(id: 1, String(repeating: "a", count: 161)).encoded())
         // the limit is bytes, not characters: 54 three-byte characters = 162 bytes
         XCTAssertNil(Command.text(id: 1, String(repeating: "\u{3042}", count: 54)).encoded())
         XCTAssertNotNil(Command.text(id: 1, String(repeating: "\u{3042}", count: 53)).encoded())
-        XCTAssertNil(Event(data: hex("85 D4 C3 B2 A1 78 56 34 12 4B 00")))   // no text
+        XCTAssertNil(Event(data: hex("85 D4 C3 B2 A1 01 EE FF C0 78 56 34 12 4B 00")))   // no text
         // cut in the middle of the emoji: shown with a replacement character, not dropped
-        guard case .text(_, _, _, let cut)? = Event(data: hex("85 D4 C3 B2 A1 78 56 34 12 00 00 4F 4B F0 9F")) else {
+        guard case .text(_, _, _, _, let cut)? = Event(data: hex("85 D4 C3 B2 A1 01 EE FF C0 78 56 34 12 00 00 4F 4B F0 9F")) else {
             return XCTFail("cut text did not parse")
         }
         XCTAssertTrue(cut.hasPrefix("OK"))
@@ -85,19 +87,21 @@ final class WireTests: XCTestCase {
     }
 
     func testEventsParseTheFirmwareBytes() {
-        let state = Event(data: hex("81 01 D4 C3 B2 A1 0D 03 48 0F 04 03 02 01 4E 6F 64 65 2D 41 00 00 00 00 00 00"))
-        XCTAssertEqual(state, .state(NodeState(version: 1, selfID: 0xA1B2_C3D4, channel: 13, flags: [.micOpen, .sos],
+        let state = Event(data: hex("81 02 D4 C3 B2 A1 0D 23 48 0F 04 03 02 01 4E 6F 64 65 2D 41 00 00 00 00 00 00"))
+        XCTAssertEqual(state, .state(NodeState(version: 2, selfID: 0xA1B2_C3D4, channel: 13, flags: [.micOpen, .sos, .busy],
                                                voltageMV: 3912, sosPeer: 0x0102_0304, name: "Node-A")))
         let peer = Event(data: hex("82 44 33 22 11 01 A9 01 2C 01 04 10 42 72 61 76 6F 00 00 00 00 00 00 00"))
         XCTAssertEqual(peer, .peer(PeerInfo(id: 0x1122_3344, flags: [.talking], rssi: -87, hops: 1, ageS: 300,
                                             voltageMV: 4100, name: "Bravo")))
-        let withPos = Event(data: hex("""
-            82 44 33 22 11 05 A9 01 2C 01 04 10 42 72 61 76 6F 00 00 00 00 00 00 00
-            5C DD D1 EB 87 9F 21 5A FD FF 0C 00 FF FF 07 00
-            """))
-        guard case .peer(let p)? = withPos else { return XCTFail("peer with position did not parse") }
-        XCTAssertEqual(p.fix, Fix(latE7: -338_567_844, lonE7: 1_512_152_967, altM: -3, accM: 12))
-        XCTAssertEqual(p.posAgeS, 7)
+        // a person on that node, talking and in distress, no GPS yet
+        XCTAssertEqual(Event(data: hex("86 44 33 22 11 02 EE FF C0 03 04 00 42 75 64 69 00 00 00 00 00 00 00 00")),
+                       .member(MemberInfo(node: 0x1122_3344, member: 0xC0FF_EE02, flags: [.talking, .sos], ageS: 4, name: "Budi")))
+        // with a fix, on this phone's own node
+        XCTAssertEqual(Event(data: hex("86 44 33 22 11 02 EE FF C0 0E 04 00 42 75 64 69 00 00 00 00 00 00 00 00 5C DD D1 EB 87 9F 21 5A FD FF 0C 00 FF FF 07 00")),
+                       .member(MemberInfo(node: 0x1122_3344, member: 0xC0FF_EE02, flags: [.sos, .hasFix, .local], ageS: 4,
+                                          name: "Budi", fix: Fix(latE7: -338_567_844, lonE7: 1_512_152_967, altM: -3, accM: 12),
+                                          posAgeS: 7)))
+        XCTAssertEqual(Event(data: hex("87 02 EE FF C0")), .memberGone(0xC0FF_EE02))
         XCTAssertEqual(Event(data: hex("83 44 33 22 11")), .peerGone(0x1122_3344))
         XCTAssertEqual(Event(data: hex("84 44 33 22 11 A4 01 A5 02")),
                        .pong(id: 0x1122_3344, rttMs: 420, rssi: -91, hops: 2))
@@ -105,17 +109,19 @@ final class WireTests: XCTestCase {
 
     func testMalformedEventsAreIgnoredNotCrashed() {
         XCTAssertNil(Event(data: Data()))
-        XCTAssertNil(Event(data: hex("81 01")))
+        XCTAssertNil(Event(data: hex("81 02")))
         XCTAssertNil(Event(data: hex("7F 00 00")))                  // unknown type
         XCTAssertNil(Event(data: hex("83 44 33 22")))               // short
         XCTAssertNil(Event(data: hex("83 44 33 22 11 00")))         // long
-        // flag says "has position" but the position is missing
-        XCTAssertNil(Event(data: hex("82 44 33 22 11 04 A9 01 2C 01 04 10 42 72 61 76 6F 00 00 00 00 00 00 00")))
-        // position present but the flag is not set
-        XCTAssertNil(Event(data: hex("""
-            82 44 33 22 11 01 A9 01 2C 01 04 10 42 72 61 76 6F 00 00 00 00 00 00 00
-            5C DD D1 EB 87 9F 21 5A FD FF 0C 00 FF FF 07 00
-            """)))
+        let member = hex("86 44 33 22 11 02 EE FF C0 03 04 00 42 75 64 69 00 00 00 00 00 00 00 00")
+        let withFix = hex("86 44 33 22 11 02 EE FF C0 0E 04 00 42 75 64 69 00 00 00 00 00 00 00 00 5C DD D1 EB 87 9F 21 5A FD FF 0C 00 FF FF 07 00")
+        var lying = member
+        lying[lying.startIndex + 9] = 0x04                          // says "has a fix" but none follows
+        XCTAssertNil(Event(data: lying))
+        var hiding = withFix
+        hiding[hiding.startIndex + 9] = 0x02                        // a fix follows but the flag is off
+        XCTAssertNil(Event(data: hiding))
+        XCTAssertNil(Event(data: member.dropLast()))
         // a slice of a larger Data (its indices do not start at 0) parses the same
         let padded = hex("FF FF 83 44 33 22 11")
         XCTAssertEqual(Event(data: padded.dropFirst(2)), .peerGone(0x1122_3344))
@@ -263,107 +269,165 @@ final class GeoTests: XCTestCase {
 
 final class LinkModelTests: XCTestCase {
     private let t0 = Date(timeIntervalSince1970: 1_000_000)
+    private let nodeA: UInt32 = 0xA
+    private let nodeB: UInt32 = 0xB
+    private func person(_ m: UInt32) -> UInt64 { Teammate.key(member: m) }
 
-    func testSOSIsAnnouncedOnceAndClearedOnce() {
+    func testThreePhonesOnOneNodeAreThreePeople() {
         var m = LinkModel()
-        var p = PeerInfo(id: 7, name: "Bravo")
-        XCTAssertEqual(m.apply(.peer(p), now: t0), [])
-        p.flags = [.sos]
-        XCTAssertEqual(m.apply(.peer(p), now: t0), [.sosStarted(id: 7, name: "Bravo")])
-        XCTAssertEqual(m.apply(.peer(p), now: t0 + 2), [])       // repeated every 2 s by the node
-        XCTAssertEqual(m.inDistress.map { $0.id }, [7])
-        p.flags = []
-        XCTAssertEqual(m.apply(.peer(p), now: t0 + 4), [.sosCleared(id: 7, name: "Bravo")])
-        XCTAssertEqual(m.apply(.peer(p), now: t0 + 6), [])
-        XCTAssertTrue(m.inDistress.isEmpty)
+        _ = m.apply(.peer(PeerInfo(id: nodeB, flags: [.talking], rssi: -80, hops: 1, name: "Car")), now: t0)
+        XCTAssertEqual(m.sorted.map { $0.name }, ["Car"])                // nobody announced yet: the node itself
+        XCTAssertFalse(m.sorted[0].isPerson)
+        let tokyo = Fix(latitude: 35.0, longitude: 139.0)!
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 1, flags: [.talking], name: "Ani")), now: t0)
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 2, flags: [.hasFix], name: "Budi", fix: tokyo, posAgeS: 4)), now: t0)
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 3, name: "Citra")), now: t0)
+        XCTAssertEqual(m.sorted.map { $0.name }, ["Ani", "Budi", "Citra"])   // the node row is replaced by its people
+        XCTAssertEqual(m.sorted.map { $0.nodeName }, ["Car", "Car", "Car"])
+        XCTAssertEqual(m.sorted.map { $0.rssi }, [-80, -80, -80])           // they share the node's radio signal
+        XCTAssertEqual(m.sorted.map { $0.hops }, [1, 1, 1])
+        XCTAssertEqual(m.talking.map { $0.name }, ["Ani"])                  // only the one holding the mic
+        XCTAssertEqual(m.teammate(person(2))?.fix, tokyo)
+        XCTAssertNil(m.teammate(person(3))?.fix)
+        XCTAssertEqual(m.teammate(person(2))!.positionAge(now: t0 + 6), 10, accuracy: 0.001)
+        // The node says "talking stopped" at once; Ani's own flag only follows with her next
+        // announcement. Nobody is shown talking in between.
+        _ = m.apply(.peer(PeerInfo(id: nodeB, rssi: -80, hops: 1, name: "Car")), now: t0 + 1)
+        XCTAssertTrue(m.talking.isEmpty)
+        // Budi's phone leaves the node: the others stay
+        _ = m.apply(.memberGone(2), now: t0 + 2)
+        XCTAssertEqual(m.sorted.map { $0.name }, ["Ani", "Citra"])
     }
 
-    func testSOSIsNotCalledOffWhenTheTeammateOnlyWentOutOfRange() {
+    func testSomeoneOnMyOwnNodeHasNoRadioSignalAndShowsTalkingAtOnce() {
         var m = LinkModel()
-        var p = PeerInfo(id: 7, flags: [.sos], ageS: 1, name: "Bravo")
-        _ = m.apply(.peer(p), now: t0)
-        // Out of range: the node drops the flag after ~8 s without packets, and says how long
-        // it has not heard them.
-        p.flags = []
-        p.ageS = 9
-        XCTAssertEqual(m.apply(.peer(p), now: t0 + 9), [])
-        p.ageS = 60
-        XCTAssertEqual(m.apply(.peer(p), now: t0 + 60), [])
-        XCTAssertEqual(m.inDistress.map { $0.id }, [7])
-        // Back in range and still in distress: no second alarm, still listed.
-        p.flags = [.sos]
-        p.ageS = 0
-        XCTAssertEqual(m.apply(.peer(p), now: t0 + 90), [])
+        _ = m.apply(.member(MemberInfo(node: nodeA, member: 9, flags: [.local, .talking], name: "Dewi")), now: t0)
+        let dewi = m.teammate(person(9))!
+        XCTAssertTrue(dewi.isLocal)
+        XCTAssertNil(dewi.rssi)
+        XCTAssertTrue(dewi.talking)
+        XCTAssertTrue(dewi.online(now: t0 + 3))
+    }
+
+    func testSOSBelongsToThePersonNotTheNode() {
+        var m = LinkModel()
+        _ = m.apply(.peer(PeerInfo(id: nodeB, name: "Car")), now: t0)
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 1, name: "Ani")), now: t0)
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 2, name: "Budi")), now: t0)
+        XCTAssertEqual(m.apply(.member(MemberInfo(node: nodeB, member: 2, flags: [.sos], name: "Budi")), now: t0 + 1),
+                       [.sosStarted(id: person(2), name: "Budi")])
+        // the node's alert arrives too: it is Budi's, Ani is not flagged
+        XCTAssertEqual(m.apply(.peer(PeerInfo(id: nodeB, flags: [.sos], name: "Car")), now: t0 + 1), [])
+        XCTAssertEqual(m.inDistress.map { $0.name }, ["Budi"])
+        XCTAssertEqual(m.sorted.map { $0.name }, ["Budi", "Ani"])           // in distress first
+        XCTAssertEqual(m.apply(.member(MemberInfo(node: nodeB, member: 2, flags: [.sos], name: "Budi")), now: t0 + 3), [])
+        // Budi cancels. The node's alert flag reaches the phone a little later than Budi's
+        // own: in between, and long after, Ani must not be shown in distress.
+        XCTAssertEqual(m.apply(.member(MemberInfo(node: nodeB, member: 2, name: "Budi")), now: t0 + 5),
+                       [.sosCleared(id: person(2), name: "Budi")])
+        XCTAssertEqual(m.apply(.member(MemberInfo(node: nodeB, member: 1, name: "Ani")), now: t0 + 30), [])
+        XCTAssertTrue(m.inDistress.isEmpty)
+        XCTAssertEqual(m.apply(.peer(PeerInfo(id: nodeB, name: "Car")), now: t0 + 31), [])
+    }
+
+    func testSOSFromTheNodeButtonFlagsEveryoneOnThatNode() {
+        var m = LinkModel()
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 1, name: "Ani")), now: t0)
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 2, name: "Budi")), now: t0)
+        // Five clicks on the node's headset button: nobody's name is on it. For a few seconds
+        // it could still turn out to be one person's SOS whose own flag is on its way...
+        XCTAssertEqual(m.apply(.peer(PeerInfo(id: nodeB, flags: [.sos], name: "Car")), now: t0), [])
+        XCTAssertEqual(m.apply(.member(MemberInfo(node: nodeB, member: 1, name: "Ani")), now: t0 + 3), [])
+        // ...after that it is anybody's on that node.
+        XCTAssertEqual(m.apply(.peer(PeerInfo(id: nodeB, flags: [.sos], name: "Car")), now: t0 + 6),
+                       [.sosStarted(id: person(1), name: "Ani"), .sosStarted(id: person(2), name: "Budi")])
+        // a headset-only node in distress is listed as itself
+        XCTAssertEqual(m.apply(.peer(PeerInfo(id: 0xC, flags: [.sos], name: "Solo")), now: t0 + 7),
+                       [.sosStarted(id: Teammate.key(node: 0xC), name: "Solo")])
+        XCTAssertEqual(m.inDistress.count, 3)
+    }
+
+    func testSOSIsNotCalledOffWhenTheyOnlyWentOutOfRange() {
+        var m = LinkModel()
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 2, flags: [.sos, .hasFix], ageS: 1, name: "Budi",
+                                       fix: Fix(latitude: 35.0, longitude: 139.0)!, posAgeS: 3)), now: t0)
+        // Out of range: the node keeps reporting the last announcement, growing older.
+        XCTAssertEqual(m.apply(.member(MemberInfo(node: nodeB, member: 2, flags: [.sos], ageS: 60, name: "Budi")), now: t0 + 60), [])
+        // Even a report without the flag does not clear it while they are not being heard...
+        XCTAssertEqual(m.apply(.member(MemberInfo(node: nodeB, member: 2, ageS: 90, name: "Budi")), now: t0 + 90), [])
+        // ...nor does the node dropping them from its list: the row and last position stay.
+        XCTAssertEqual(m.apply(.memberGone(2), now: t0 + 130), [])
+        XCTAssertEqual(m.inDistress.map { $0.name }, ["Budi"])
+        XCTAssertFalse(m.inDistress[0].online(now: t0 + 130))
         // Heard again without the flag: now it really was cancelled.
-        p.flags = []
-        p.ageS = 2
-        XCTAssertEqual(m.apply(.peer(p), now: t0 + 95), [.sosCleared(id: 7, name: "Bravo")])
+        XCTAssertEqual(m.apply(.member(MemberInfo(node: nodeB, member: 2, ageS: 2, name: "Budi")), now: t0 + 200),
+                       [.sosCleared(id: person(2), name: "Budi")])
     }
 
-    func testTeammateInDistressStaysWithLastPositionWhenItGoesSilent() {
+    func testDismissedSOSStaysAwayUntilANewOne() {
         var m = LinkModel()
-        let fix = Fix(latitude: 35.0, longitude: 139.0)!
-        _ = m.apply(.peer(PeerInfo(id: 7, flags: [.sos, .hasPosition], name: "Bravo", fix: fix, posAgeS: 3)), now: t0)
-        _ = m.apply(.peer(PeerInfo(id: 8, name: "Charlie")), now: t0)
-        _ = m.apply(.peerGone(7), now: t0 + 130)
-        _ = m.apply(.peerGone(8), now: t0 + 130)
-        XCTAssertEqual(m.sorted.map { $0.id }, [7])
-        XCTAssertEqual(m.teammates[7]?.info.fix, fix)
-        XCTAssertEqual(m.teammates[7]!.positionAge(now: t0 + 130), 133, accuracy: 0.001)
-        m.dismissSOS(id: 7)
+        let sos = Event.member(MemberInfo(node: nodeB, member: 2, flags: [.sos], name: "Budi"))
+        XCTAssertEqual(m.apply(sos, now: t0), [.sosStarted(id: person(2), name: "Budi")])
+        m.dismissSOS(id: person(2), now: t0 + 1)
         XCTAssertTrue(m.inDistress.isEmpty)
-        XCTAssertFalse(m.teammates[7]!.info.flags.contains(.sos))
+        XCTAssertEqual(m.apply(sos, now: t0 + 2), [])                       // still on: no second alarm
+        XCTAssertEqual(m.apply(.member(MemberInfo(node: nodeB, member: 2, name: "Budi")), now: t0 + 4), [])
+        XCTAssertEqual(m.apply(sos, now: t0 + 60), [.sosStarted(id: person(2), name: "Budi")])   // a new emergency
     }
 
-    func testAgesKeepCountingBetweenReports() {
+    func testAgesKeepCountingAndLongSilentPeopleGo() {
         var m = LinkModel()
-        _ = m.apply(.peer(PeerInfo(id: 7, ageS: 4, name: "Bravo")), now: t0)
-        let t = m.teammates[7]!
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 2, ageS: 4, name: "Budi")), now: t0)
+        let t = m.teammate(person(2))!
         XCTAssertEqual(t.silence(now: t0 + 3), 7, accuracy: 0.001)
         XCTAssertTrue(t.online(now: t0 + 3))
         XCTAssertFalse(t.online(now: t0 + 12))
         XCTAssertEqual(t.silence(now: t0 - 5), 4, accuracy: 0.001)   // clock stepped back: never negative
+        // the "gone" event was missed; any later event sweeps out who has been silent for minutes
+        _ = m.apply(.peer(PeerInfo(id: nodeA, name: "Hut")), now: t0 + 200)
+        XCTAssertEqual(m.sorted.map { $0.name }, ["Hut"])
     }
 
-    func testSortingPongAndReset() {
+    func testPongAndReset() {
         var m = LinkModel()
-        _ = m.apply(.peer(PeerInfo(id: 3, name: "Zulu")), now: t0)
-        _ = m.apply(.peer(PeerInfo(id: 2, name: "Alpha")), now: t0)
-        _ = m.apply(.peer(PeerInfo(id: 1, flags: [.sos], name: "Mike")), now: t0)
-        _ = m.apply(.peer(PeerInfo(id: 0xAB, name: "")), now: t0)
-        XCTAssertEqual(m.sorted.map { $0.info.displayName }, ["Mike", "000000AB", "Alpha", "Zulu"])
-        XCTAssertEqual(m.apply(.pong(id: 2, rttMs: 80, rssi: -70, hops: 0), now: t0),
-                       [.pong(id: 2, name: "Alpha", rttMs: 80, rssi: -70, hops: 0)])
+        _ = m.apply(.peer(PeerInfo(id: nodeB, name: "Car")), now: t0)
+        XCTAssertEqual(m.apply(.pong(id: nodeB, rttMs: 80, rssi: -70, hops: 0), now: t0),
+                       [.pong(node: nodeB, name: "Car", rttMs: 80, rssi: -70, hops: 0)])
         XCTAssertEqual(m.apply(.pong(id: 0x99, rttMs: 80, rssi: -70, hops: 1), now: t0),
-                       [.pong(id: 0x99, name: "00000099", rttMs: 80, rssi: -70, hops: 1)])
+                       [.pong(node: 0x99, name: "00000099", rttMs: 80, rssi: -70, hops: 1)])
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 1, flags: [.sos], name: "Ani")), now: t0)
         m.reset()
         XCTAssertNil(m.node)
         XCTAssertTrue(m.sorted.isEmpty)
         // after a reconnect an SOS still in progress is announced again
-        XCTAssertEqual(m.apply(.peer(PeerInfo(id: 1, flags: [.sos], name: "Mike")), now: t0),
-                       [.sosStarted(id: 1, name: "Mike")])
+        XCTAssertEqual(m.apply(.member(MemberInfo(node: nodeB, member: 1, flags: [.sos], name: "Ani")), now: t0),
+                       [.sosStarted(id: person(1), name: "Ani")])
     }
 
-    func testMessageThreadKeepsOrderNamesAndDropsDuplicates() {
+    func testMessageThreadNamesThePersonAndDropsDuplicates() {
         var m = LinkModel()
-        _ = m.apply(.peer(PeerInfo(id: 7, name: "Bravo")), now: t0)
+        _ = m.apply(.peer(PeerInfo(id: nodeB, name: "Car")), now: t0)
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 2, name: "Budi")), now: t0)
         XCTAssertNil(m.compose("   ", id: 1, now: t0))
         XCTAssertNil(m.compose(String(repeating: "x", count: 161), id: 1, now: t0))
         XCTAssertTrue(m.messages.isEmpty)
         XCTAssertEqual(m.compose("  where are you?\n", id: 0xAA, now: t0), .text(id: 0xAA, "where are you?"))
         // held 30 s by the node while the phone was away: shown at the time it was received
-        XCTAssertEqual(m.apply(.text(from: 7, msgID: 5, ageS: 30, text: "at the hut"), now: t0 + 60),
-                       [.text(from: 7, name: "Bravo", text: "at the hut")])
-        XCTAssertEqual(m.apply(.text(from: 7, msgID: 5, ageS: 31, text: "at the hut"), now: t0 + 61), [])
-        XCTAssertEqual(m.apply(.text(from: 0x99, msgID: 5, ageS: 0, text: "hello"), now: t0 + 62),
-                       [.text(from: 0x99, name: "00000099", text: "hello")])
-        XCTAssertEqual(m.messages.map { $0.text }, ["where are you?", "at the hut", "hello"])
-        XCTAssertEqual(m.messages.map { $0.mine }, [true, false, false])
+        XCTAssertEqual(m.apply(.text(node: nodeB, member: 2, msgID: 5, ageS: 30, text: "at the hut"), now: t0 + 60),
+                       [.text(name: "Budi", text: "at the hut")])
+        XCTAssertEqual(m.apply(.text(node: nodeB, member: 2, msgID: 5, ageS: 31, text: "at the hut"), now: t0 + 61), [])
+        // same message number from another person on the same node is another message
+        XCTAssertEqual(m.apply(.text(node: nodeB, member: 3, msgID: 5, ageS: 0, text: "me too"), now: t0 + 62),
+                       [.text(name: "Car", text: "me too")])               // not announced yet: the node's name
+        XCTAssertEqual(m.apply(.text(node: 0x99, member: 0x77, msgID: 5, ageS: 0, text: "hello"), now: t0 + 63),
+                       [.text(name: "00000077", text: "hello")])
+        XCTAssertEqual(m.messages.map { $0.text }, ["where are you?", "at the hut", "me too", "hello"])
+        XCTAssertEqual(m.messages.map { $0.mine }, [true, false, false, false])
         XCTAssertEqual(m.messages[1].date, t0 + 30)
-        XCTAssertEqual(Set(m.messages.map { $0.id }).count, 3)
+        XCTAssertEqual(Set(m.messages.map { $0.id }).count, 4)
         // the thread survives a Bluetooth drop
         m.reset()
-        XCTAssertEqual(m.messages.count, 3)
+        XCTAssertEqual(m.messages.count, 4)
         // and is bounded
         for i in 0..<300 { _ = m.compose("m\(i)", id: UInt32(i), now: t0) }
         XCTAssertEqual(m.messages.count, 200)

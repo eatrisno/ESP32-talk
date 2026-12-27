@@ -1,7 +1,8 @@
 # ESP32 Talk for iPhone
 
 The phone is the screen, the GPS and (when no USB headset is plugged into the node) the microphone
-and speaker of a walkie-talkie node.
+and speaker of a walkie-talkie node. Up to three phones can share one node, and each phone is its
+own person in the group.
 
 ```
 phone --Bluetooth LE--> node --ESP-NOW long range--> node --Bluetooth LE--> phone
@@ -17,13 +18,29 @@ The SOS button opens the emergency screen. Hold the big button there for 2 secon
 sounds an alert, gets your position every 2 seconds, and hears your open microphone. Teammates
 calling for help are listed there with their arrow. Fall detection is switched on there too.
 
+## Sharing a node
+
+Up to three phones can link to the same node, for people who stay near it (a car, a tent, a base).
+Each phone has its own name, set on the Node tab, and is listed separately on everyone's Find tab
+with its own arrow; a message shows the name of the person who wrote it, and an SOS names the person
+who sent it.
+
+* One person talks at a time. While someone on your node holds the microphone, your talk button is
+  grey and the status line says so. The others on the node hear the talker through the node.
+* An SOS takes the microphone from whoever is talking on that node.
+* If a phone disappears while its SOS is on (out of Bluetooth range, battery dead), the node keeps
+  sending that person's alert and last position until they come back and cancel, or someone cancels
+  on the node.
+* The first time, the app names you `P-` and four characters; change it on the Node tab.
+
 ## Text messages
 
 A message goes to everyone in range, like voice (there are no private messages). It is at most 160
 bytes: 160 plain letters, about 53 Japanese characters, 40 emoji. The node sends each message three
 times within 1.2 seconds because a broadcast has no acknowledgement; receivers show it once. There
-is no "delivered" mark: like a spoken transmission, you do not know who received it. A node whose
-phone is away keeps the last 8 messages and hands them over when the phone connects. The thread is
+is no "delivered" mark: like a spoken transmission, you do not know who received it. A node keeps
+the last 8 messages and hands them to a phone when it connects, so after restarting the app you may
+see the most recent ones again. The thread is
 kept while the app runs, not across a restart.
 
 ## Fall detection (off by default)
@@ -66,8 +83,8 @@ Add Local, and set the target's Info.plist File to `ESP32Talk/Info.plist`.
 3. iOS asks to pair: tap Pair. The node plays a rising double beep when the phone is linked.
 4. Allow microphone, location and notifications when asked.
 
-A node accepts the first phone straight away. To pair another phone later, click the node's BOOT
-button three times quickly (the gesture that also starts node pairing), then connect within two
+A node accepts the first phone straight away. To pair more phones, click the node's BOOT button
+three times quickly (the gesture that also starts node pairing), then connect them within two
 minutes. `ble forget` on the node's console removes all phones; also forget the WT device in iOS
 Settings > Bluetooth then.
 
@@ -103,7 +120,7 @@ cd ios/TalkCore && swift test
 ```
 
 `TalkCore` holds everything that is not UI or hardware: the Bluetooth wire format, the codec, the
-compass maths, SOS bookkeeping, the message thread and the fall detector. It is Foundation-only and its 26 tests also run on Linux. The byte
+compass maths, SOS bookkeeping, the message thread and the fall detector. It is Foundation-only and its 29 tests also run on Linux. The byte
 vectors are the same ones the firmware's host tests check, and the codec test compares against
 hashes produced by the firmware's C++ codec, so the two sides cannot drift apart unnoticed.
 

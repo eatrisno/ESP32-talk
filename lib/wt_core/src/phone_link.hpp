@@ -3,6 +3,10 @@
 // Hardware-free (host-tested); src/ble_link.cpp carries these bytes over GATT and the iOS app
 // (ios/TalkCore) implements the same format. All integers are little-endian.
 //
+// Up to kMaxPhones phones share one node. Each phone is one member of the group: it picks a
+// random member id once and tells the node its id and name in HELLO. Positions, SOS and text
+// messages belong to the member, not to the node.
+//
 // GATT service 8E400001-F315-4F60-9FB8-838830DAEA50, every characteristic needs an encrypted
 // (bonded) link:
 //   8E400002  control, phone -> node   write / write without response
@@ -11,25 +15,28 @@
 //   8E400005  speaker, node -> phone   notify
 //
 // Control (first byte = type):
-//   0x01 HELLO     version(1)                       node answers with STATE and every PEER
-//   0x02 PTT       on(1)
+//   0x01 HELLO     version(1) member(4) name(1..11)   who this phone is; again to rename
+//   0x02 PTT       on(1)                              refused while another phone holds the mic
 //   0x03 POSITION  lat_e7(4) lon_e7(4) alt_m(2) acc_m(2) heading_cdeg(2)
-//   0x04 SOS       on(1)
+//   0x04 SOS       on(1)                              this member's SOS
 //   0x05 PING
-//   0x06 SET_NAME  name(1..11, no terminator)
+//   0x06 SET_NAME  name(1..11, no terminator)         the NODE's name
 //   0x07 TEXT      msg_id(4) text(1..160 bytes UTF-8)   msg_id: any number new for each message
 // Events:
 //   0x81 STATE     version(1) self_id(4) channel(1) flags(1) voltage_mv(2) sos_peer(4) name(12)
-//   0x82 PEER      id(4) flags(1) rssi(1) hops(1) age_s(2) voltage_mv(2) name(12)
-//                  [lat_e7(4) lon_e7(4) alt_m(2) acc_m(2) heading_cdeg(2) pos_age_s(2)]
+//   0x82 PEER      id(4) flags(1) rssi(1) hops(1) age_s(2) voltage_mv(2) name(12)        a node
 //   0x83 PEER_GONE id(4)
 //   0x84 PONG      id(4) rtt_ms(2) rssi(1) hops(1)
-//   0x85 TEXT      sender(4) msg_id(4) age_s(2) text(1..160)   age: how long the node held it
+//   0x85 TEXT      node(4) member(4) msg_id(4) age_s(2) text(1..160)   age: held by the node
+//   0x86 MEMBER    node(4) member(4) flags(1) age_s(2) name(12)                          a person
+//                  [lat_e7(4) lon_e7(4) alt_m(2) acc_m(2) heading_cdeg(2) pos_age_s(2)]
+//   0x87 MEMBER_GONE member(4)
 // Audio, both directions, one 40 ms frame of 8 kHz IMA-ADPCM per message:
 //   seq(1) predictor(2) index(1) data(160)
 // The codec state travels with every frame, so a dropped message costs 40 ms and nothing more.
 // The node transcodes: phone ADPCM -> PCM -> Opus on air, and the mixed speaker output (all
-// talkers, beeps, prompts) -> ADPCM to the phone. Needs an ATT MTU of at least 167.
+// talkers, beeps, prompts, and the other phones on the same node) -> ADPCM to each phone.
+// Needs an ATT MTU of at least 178 (the longest event; audio needs 167).
 #include <cstddef>
 #include <cstdint>
 
@@ -40,7 +47,8 @@
 namespace wt {
 namespace phone {
 
-constexpr uint8_t kVersion = 1;
+constexpr uint8_t kVersion = 2;
+constexpr int kMaxPhones = 3;
 
 enum ToNode : uint8_t {
     CMD_HELLO = 0x01,
@@ -57,28 +65,37 @@ enum ToPhone : uint8_t {
     EVT_PEER_GONE = 0x83,
     EVT_PONG = 0x84,
     EVT_TEXT = 0x85,
+    EVT_MEMBER = 0x86,
+    EVT_MEMBER_GONE = 0x87,
 };
 
-// STATE flags
-constexpr uint8_t kStateMicOpen = 0x01;    // the node wants mic audio (PTT held, or SOS)
-constexpr uint8_t kStateSos = 0x02;        // this node's SOS is active
+// STATE flags (each phone gets its own)
+constexpr uint8_t kStateMicOpen = 0x01;    // the node wants mic audio from THIS phone
+constexpr uint8_t kStateSos = 0x02;        // this member's SOS is on
 constexpr uint8_t kStateSending = 0x04;    // voice is going out on air right now
 constexpr uint8_t kStateReceiving = 0x08;  // somebody is being played
 constexpr uint8_t kStateHeadset = 0x10;    // a USB headset has the audio; phone audio is unused
+constexpr uint8_t kStateBusy = 0x20;       // another phone on this node holds the microphone
+constexpr uint8_t kStateNodeSos = 0x40;    // the node's SOS is on (this member's or another's)
 // PEER flags
 constexpr uint8_t kPeerTalking = 0x01;
-constexpr uint8_t kPeerSos = 0x02;
-constexpr uint8_t kPeerHasPos = 0x04;
+constexpr uint8_t kPeerSos = 0x02;         // the node's SOS alert is being received
 constexpr uint8_t kPeerPaired = 0x08;
+// MEMBER flags
+constexpr uint8_t kMemberEvtTalking = 0x01;
+constexpr uint8_t kMemberEvtSos = 0x02;
+constexpr uint8_t kMemberEvtFix = 0x04;
+constexpr uint8_t kMemberEvtLocal = 0x08;  // on the same node as the phone this is sent to
 
 constexpr size_t kStateLen = 26;
 constexpr size_t kPeerLen = 24;
-constexpr size_t kPeerPosLen = kPeerLen + 16;
-constexpr size_t kTextEvtHdr = 11;
-constexpr size_t kMaxEventLen = kTextEvtHdr + kMaxTextBytes;  // 171: the longest event
+constexpr size_t kMemberLen = 24;
+constexpr size_t kMemberFixLen = kMemberLen + 16;
+constexpr size_t kTextEvtHdr = 15;
+constexpr size_t kMaxEventLen = kTextEvtHdr + kMaxTextBytes;  // 175: the longest event
 constexpr size_t kAudioHdrLen = 4;
 constexpr size_t kAudioMsgLen = kAudioHdrLen + kAdpcmBytes;  // 164
-constexpr size_t kMinAttMtu = kAudioMsgLen + 3;
+constexpr size_t kMinAttMtu = kMaxEventLen + 3;
 
 struct Fix {
     int32_t  lat_e7 = 0;
@@ -89,16 +106,18 @@ struct Fix {
 };
 
 struct Command {
-    uint8_t type = 0;
-    uint8_t version = 0;  // HELLO
-    bool    on = false;   // PTT, SOS
-    Fix     fix;          // POSITION
-    char    name[12] = {};  // SET_NAME, always terminated
+    uint8_t  type = 0;
+    uint8_t  version = 0;   // HELLO
+    uint32_t member = 0;    // HELLO
+    bool     on = false;    // PTT, SOS
+    Fix      fix;           // POSITION
+    char     name[12] = {}; // HELLO (the member's), SET_NAME (the node's); always terminated
     uint32_t msg_id = 0;    // TEXT
     uint8_t  text_len = 0;
     uint8_t  text[kMaxTextBytes] = {};
 };
-// False for an unknown type, a wrong length, or a position outside the globe.
+// False for an unknown type, a wrong length, a position outside the globe, a member id of 0,
+// or a name that is not 1..11 printable ASCII characters.
 bool read_command(const uint8_t* in, size_t len, Command& c);
 
 struct NodeState {
@@ -106,7 +125,7 @@ struct NodeState {
     uint8_t  channel = 0;
     uint8_t  flags = 0;
     uint16_t voltage_mv = 0;
-    uint32_t sos_peer = 0;  // id of a peer whose SOS is being received, 0 = none
+    uint32_t sos_peer = 0;  // id of a node whose SOS alert is being received, 0 = none
     char     name[12] = {};
 };
 struct PeerInfo {
@@ -114,10 +133,17 @@ struct PeerInfo {
     uint8_t  flags = 0;
     int8_t   rssi = 0;
     uint8_t  hops = 0;
-    uint16_t age_s = 0;       // since anything was heard from this peer
+    uint16_t age_s = 0;       // since anything was heard from this node
     uint16_t voltage_mv = 0;
     char     name[12] = {};
-    Fix      fix;             // when kPeerHasPos
+};
+struct MemberInfo {
+    uint32_t node = 0;
+    uint32_t member = 0;
+    uint8_t  flags = 0;       // kMemberEvt*
+    uint16_t age_s = 0;       // since this member was last announced
+    char     name[12] = {};
+    Fix      fix;             // when kMemberEvtFix
     uint16_t pos_age_s = 0;
 };
 // Each returns the bytes written, 0 if `max` is too small.
@@ -125,70 +151,77 @@ size_t write_state(const NodeState& s, uint8_t* out, size_t max);
 size_t write_peer(const PeerInfo& p, uint8_t* out, size_t max);
 size_t write_peer_gone(uint32_t id, uint8_t* out, size_t max);
 size_t write_pong(uint32_t id, uint16_t rtt_ms, int8_t rssi, uint8_t hops, uint8_t* out, size_t max);
-
-size_t write_text(uint32_t sender, uint32_t msg_id, uint16_t age_s, const uint8_t* text, size_t len,
-                  uint8_t* out, size_t max);
+size_t write_member(const MemberInfo& m, uint8_t* out, size_t max);
+size_t write_member_gone(uint32_t member, uint8_t* out, size_t max);
+size_t write_text(uint32_t node, uint32_t member, uint32_t msg_id, uint16_t age_s, const uint8_t* text,
+                  size_t len, uint8_t* out, size_t max);
 // On-air MSG_TEXT payload. Returns bytes written (0: empty, too long, or `max` too small).
-size_t write_text_payload(uint32_t sender, uint32_t msg_id, const uint8_t* text, size_t len,
-                          uint8_t* out, size_t max);
+size_t write_text_payload(uint32_t sender, uint32_t member, uint32_t msg_id, const uint8_t* text,
+                          size_t len, uint8_t* out, size_t max);
 // text points into `in`.
-bool read_text_payload(const uint8_t* in, size_t len, uint32_t& sender, uint32_t& msg_id,
-                       const uint8_t*& text, size_t& text_len);
+bool read_text_payload(const uint8_t* in, size_t len, uint32_t& sender, uint32_t& member,
+                       uint32_t& msg_id, const uint8_t*& text, size_t& text_len);
 
 // `state` is the codec state BEFORE the frame's first sample.
 size_t write_audio(uint8_t seq, const AdpcmState& state, const uint8_t* data, uint8_t* out, size_t max);
 // data points into `in`.
 bool read_audio(const uint8_t* in, size_t len, uint8_t& seq, AdpcmState& state, const uint8_t*& data);
 
-// On-air payload for a fix.
-PositionPayload to_payload(uint32_t sender, const Fix& f, bool sos, uint32_t fix_age_ms);
+// On-air MSG_MEMBER payload. `fix` may be null (no GPS yet). `flags`: kMemberSos, kMemberTalking.
+MemberPayload to_payload(uint32_t sender, uint32_t member, const char* name, const Fix* fix,
+                         uint8_t flags, uint32_t fix_age_ms);
 
-// Last known position of every peer.
-class PositionTable {
+// Everyone announced by other nodes: who they are and where they were last.
+class MemberTable {
 public:
+    static constexpr int kCap = 16;
     struct Entry {
         bool     used = false;
-        PositionPayload pos = {};
+        MemberPayload m = {};
         uint32_t rx_ms = 0;
     };
-    // Stores a valid fix (replacing the sender's older one, or the oldest entry when full).
-    bool put(const PositionPayload& p, uint32_t now_ms);
-    const Entry* find(uint32_t id) const;
-    // Age of the fix itself in seconds: age when sent plus time since it arrived (max 65535).
-    static uint16_t age_s(const Entry& e, uint32_t now_ms);
-    void forget(uint32_t id);
+    // Stores a valid announcement (replacing that member's older one, or the entry heard
+    // longest ago when full). Invalid: member or sender 0, or a fix outside the globe.
+    bool put(const MemberPayload& p, uint32_t now_ms);
+    const Entry* find(uint32_t member) const;
+    const Entry* begin() const { return e_; }
+    const Entry* end() const { return e_ + kCap; }
+    // Age of the GPS fix in seconds: age when sent plus time since it arrived (max 65535).
+    static uint16_t fix_age_s(const Entry& e, uint32_t now_ms);
+    // Drops members not announced for max_age_ms; their ids go to gone[0..n). Returns n.
+    int prune(uint32_t now_ms, uint32_t max_age_ms, uint32_t* gone, int max);
+    void forget(uint32_t member);
 
 private:
-    Entry e_[kMaxPeers];
+    Entry e_[kCap];
 };
 
-// Text messages received from the air: drops the repeats every sender transmits, and holds the
-// newest messages until a phone takes them (it may connect minutes later).
+// The newest text messages, from the air and from this node's own phones. Drops the repeats
+// every sender transmits. Each phone keeps a cursor (the serial of the last message it got), so
+// a phone that connects later still gets what it missed, and several phones each get every
+// message once.
 class TextLog {
 public:
     static constexpr int kSeen = 16;
-    static constexpr int kInbox = 8;
+    static constexpr int kKeep = 8;
     struct Msg {
-        uint32_t sender = 0, id = 0, rx_ms = 0;
+        uint32_t serial = 0;   // 1, 2, 3, ... in order of arrival; 0 = empty slot
+        uint32_t sender = 0, member = 0, id = 0, rx_ms = 0;
         uint8_t  len = 0;
         uint8_t  text[kMaxTextBytes] = {};
     };
-    // True if this message is new (then it is queued for the phone); false for a repeat or an
-    // invalid one. When the inbox is full the oldest undelivered message is dropped.
-    bool add(uint32_t sender, uint32_t id, const uint8_t* text, size_t len, uint32_t now_ms);
-    // Oldest message not yet handed to the phone, nullptr if none. pop() once it was sent.
-    const Msg* front() const { return count_ ? &inbox_[head_] : nullptr; }
-    void pop();
-    int waiting() const { return count_; }
-    uint32_t dropped() const { return dropped_; }
+    // True if this message is new (then it is kept); false for a repeat or an invalid one.
+    bool add(uint32_t sender, uint32_t member, uint32_t id, const uint8_t* text, size_t len, uint32_t now_ms);
+    // Oldest kept message with a serial above `serial`, nullptr if none.
+    const Msg* next_after(uint32_t serial) const;
+    uint32_t newest() const { return next_ - 1; }
 
 private:
-    struct Seen { uint32_t sender = 0, id = 0; bool used = false; };
+    struct Seen { uint32_t member = 0, id = 0; bool used = false; };
     Seen seen_[kSeen];
     int  seen_next_ = 0;
-    Msg  inbox_[kInbox];
-    int  head_ = 0, count_ = 0;
-    uint32_t dropped_ = 0;
+    Msg  keep_[kKeep];
+    uint32_t next_ = 1;
 };
 
 // Mic audio from the phone arrives in bursts (one 40 ms frame per message, grouped by the BLE
