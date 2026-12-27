@@ -9,6 +9,7 @@
 #include "voice_test.hpp"
 #include "codec_bench.hpp"
 #include "audio.hpp"
+#include "ble_link.hpp"
 #include "board_io.hpp"
 #include "distress.hpp"
 #include "esp_heap_caps.h"
@@ -292,6 +293,7 @@ void help() {
         "  vm         record voice mail / send\n"
         "  send       send recorded voice mail (or flush outbox)\n"
         "  sos        distress SOS on/off\n"
+        "  ble        phone link status / ble pair (let a new phone bond) / ble forget\n"
         "  range [N]  run range test with N probes (default 20)\n"
         "  walk       toggle walk range mode\n"
         "  repeater   toggle active repeater mode\n"
@@ -394,6 +396,18 @@ void handle_line(char* line) {
             pairing::start(static_cast<uint8_t>(grp_size), false);
         } else {
             printf("Usage: pair | pair add | pair <2..5> | pair fresh [N] | pair info | pair clear\n");
+        }
+    } else if (!strncmp(line, "ble", 3) && (line[3] == 0 || line[3] == ' ')) {
+        const char* arg = line + 3;
+        while (*arg == ' ') arg++;
+        if (!strcmp(arg, "pair")) {
+            ble_link::open_pairing();
+            printf("phone pairing open for 2 minutes: connect from the app now\n");
+        } else if (!strcmp(arg, "forget")) {
+            ble_link::forget_phones();
+            printf("all phones forgotten (also remove the node in iOS Settings > Bluetooth)\n");
+        } else {
+            ble_link::print_status();
         }
     } else if (!strcmp(line, "walk")) {
         range_walk::toggle_walk_mode();

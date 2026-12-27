@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "audio.hpp"
+#include "ble_link.hpp"
 #include "board_io.hpp"
 #include "config.hpp"
 #include "distress.hpp"
@@ -202,6 +203,7 @@ void handle_pong(const radio::Rx& rx) {
     printf("pong %-11s %3lu ms  %-16s  rssi %d (%d%%)\n",
            name, (unsigned long)(board_io::now_ms() - sent_ms), relay_info,
            rx.rssi, wt::rssi_to_percent(rx.rssi));
+    ble_link::on_pong(rx.hdr.sender, board_io::now_ms() - sent_ms, rx.rssi, rx.hops);
     led::blink(led::Color::Green, 2, 120, 80);
     audio::tone(988, 25, 250);
 }
@@ -520,6 +522,9 @@ void on_rx(const radio::Rx& rx) {
             break;
         case wt::MSG_CONFIG:
             handle_config(rx);
+            break;
+        case wt::MSG_POSITION:
+            ble_link::on_position(rx);
             break;
         default:
             break;

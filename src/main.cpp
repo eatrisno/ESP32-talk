@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "audio.hpp"
+#include "ble_link.hpp"
 #include "board_io.hpp"
 #include "config.hpp"
 #include "console.hpp"
@@ -68,6 +69,7 @@ extern "C" void app_main() {
     audio::start();
     range_walk::init(board_io::nvs_u8("walk", 0) != 0);
     usb_headset::start(input::on_hid_buttons, on_headset_state);
+    ble_link::start();
     console::start();
 
     char name[12];
@@ -80,7 +82,7 @@ extern "C" void app_main() {
         uint32_t now = board_io::now_ms();
 
         static bool s_ready_announced = false;
-        if (!s_ready_announced && usb_headset::spk_ready()) {
+        if (!s_ready_announced && (usb_headset::spk_ready() || ble_link::spk_ready())) {
             s_ready_announced = true;
             audio::prompt(wt::PROMPT_READY);
         }
@@ -92,6 +94,7 @@ extern "C" void app_main() {
         net_ctrl::tick(now);
         range_walk::tick(now, audio::talking() || audio::sending() || audio::receiving());
         distress::tick(now);
+        ble_link::tick(now);
         pairing::tick(now);
         board_io::update_led(now);
 

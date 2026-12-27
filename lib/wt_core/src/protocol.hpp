@@ -83,6 +83,7 @@ enum MsgType : uint8_t {
     MSG_CONFIG     = 18,  // group-wide PHY rate settings set from any node
     MSG_PAIR_SYNC  = 19,  // authenticated group-roster sync from an already-paired teammate
     MSG_VOICE      = 20,  // live voice: one coded frame + copy of an earlier one (see top)
+    MSG_POSITION   = 21,  // GPS position of the phone linked to a node (phone_link.hpp)
 };
 
 #pragma pack(push, 1)
@@ -129,6 +130,26 @@ struct DistressPayload {
     uint8_t  active; // 1 = SOS active, 0 = all-clear / cancelled
     char     name[12];
 };
+
+// GPS fix of the phone linked to the sender, broadcast every few seconds (2 s during an SOS).
+// Nodes on older firmware ignore the type.
+constexpr uint16_t kHeadingUnknown = 0xFFFF;
+constexpr uint8_t  kPosFlagSos = 0x01;       // sender has its SOS active
+struct PositionPayload {
+    uint32_t sender;
+    int32_t  lat_e7;        // degrees * 1e7, WGS84
+    int32_t  lon_e7;
+    int16_t  alt_m;         // metres above sea level
+    uint16_t acc_m;         // horizontal accuracy (radius), metres; 0xFFFF = unknown
+    uint16_t heading_cdeg;  // direction the phone points, 0.01 deg from true north; kHeadingUnknown
+    uint8_t  flags;         // kPosFlag*
+    uint8_t  age_s;         // age of the fix when sent (255 = that or older)
+};
+inline bool position_valid(const PositionPayload& p) {
+    return p.lat_e7 >= -900000000 && p.lat_e7 <= 900000000 &&
+           p.lon_e7 >= -1800000000 && p.lon_e7 <= 1800000000 &&
+           !(p.lat_e7 == 0 && p.lon_e7 == 0);
+}
 
 struct VoicemailPayload {
     uint32_t vm_id;        // unique token for this voice message
@@ -186,6 +207,7 @@ struct PiggybackBeacon {
 static_assert(sizeof(VoicemailPayload) + 10 <= kMaxPlainV1, "VoicemailPayload within 10 B of v1 frame limit");
 static_assert(sizeof(VoicemailContPayload) + 10 <= kMaxPlainV1, "VoicemailContPayload within 10 B of v1 frame limit");
 static_assert(sizeof(PiggybackBeacon) <= kMaxPlainV1, "PiggybackBeacon exceeds v1 plain size");
+static_assert(sizeof(PositionPayload) == 20, "PositionPayload is 20 bytes on the wire");
 static_assert(sizeof(PairPayload) <= kMaxPlainV1, "PairPayload exceeds v1 plain size");
 static_assert(sizeof(PairSyncPayload) <= kMaxPlainV1, "PairSyncPayload exceeds v1 plain size");
 static_assert(sizeof(VoicemailBatchHeader) != sizeof(VoicemailPayload), "batch header size distinct");

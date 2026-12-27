@@ -1,0 +1,44 @@
+#pragma once
+// Bluetooth LE link to the phone app (ios/). The phone is the screen, the GPS and, when no USB
+// headset is plugged in, the microphone and speaker. Wire format: lib/wt_core/src/phone_link.hpp.
+//
+//   phone --BLE--> this node --ESP-NOW LR--> other nodes --BLE--> their phones
+//
+// One phone at a time. The link is encrypted (LE Secure Connections bonding). A new phone can
+// bond only while the pairing window is open: always when no phone is bonded yet, otherwise for
+// two minutes after three quick BOOT clicks (or the console command `ble pair`).
+//
+// Built only with CONFIG_BT_NIMBLE_ENABLED (sdkconfig.defaults); without it every function here
+// is an empty stub and the firmware is the headset-only walkie-talkie.
+#include <cstddef>
+#include <cstdint>
+
+#include "format.hpp"
+#include "radio.hpp"
+
+namespace ble_link {
+
+void start();               // after radio::start() and audio::start()
+void tick(uint32_t now);    // main loop: events to the phone, position broadcasts
+
+bool connected();           // a bonded phone is connected and the link is encrypted
+void open_pairing();        // let a new phone bond for the next two minutes
+void forget_phones();       // delete all bonds and drop the connection
+void print_status();
+
+// From the radio task.
+void on_position(const radio::Rx& rx);
+void on_pong(uint32_t id, uint32_t rtt_ms, int8_t rssi, uint8_t hops);
+
+// The phone as microphone and speaker (audio.cpp uses it while no USB headset stream is up).
+bool mic_ready();
+wt::StreamFormat mic_format();   // 8 kHz mono 16-bit
+// Paced like a real microphone: returns 10 ms of audio every 10 ms, silence when the phone
+// sends nothing.
+size_t mic_read(uint8_t* buf, size_t max, uint32_t timeout_ms);
+bool spk_ready();
+// One mixed 40 ms frame (wt::kFrameSamples at 8 kHz). Blocks until the frame's time has passed,
+// as a sound card would. Silence is not sent.
+void spk_frame(const int16_t* pcm);
+
+}  // namespace ble_link
