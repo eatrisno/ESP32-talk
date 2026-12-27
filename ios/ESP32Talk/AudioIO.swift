@@ -43,6 +43,14 @@ final class AudioIO {
     private var attached = false
     private var observers: [NSObjectProtocol] = []
 
+    /// Lets a Bluetooth headset on the phone carry the call. Apple renamed the option in the
+    /// iOS 26 SDK (Xcode 26, Swift 6.2); older Xcode only knows the old name.
+    #if compiler(>=6.2)
+    private static let bluetoothHeadsets: AVAudioSession.CategoryOptions = .allowBluetoothHFP
+    #else
+    private static let bluetoothHeadsets: AVAudioSession.CategoryOptions = .allowBluetooth
+    #endif
+
     private static let cushionFrames = AVAudioFrameCount(480)   // 60 ms of silence before a burst
     private static let maxQueued = 8                            // 320 ms: beyond this, drop
 
@@ -107,7 +115,7 @@ final class AudioIO {
             // voiceChat: echo cancellation and noise suppression, so the speaker does not feed
             // the microphone. allowBluetooth: a Bluetooth headset on the phone works too.
             try session.setCategory(withMic ? .playAndRecord : .playback, mode: withMic ? .voiceChat : .default,
-                                    options: withMic ? [.allowBluetooth] : [])
+                                    options: withMic ? [Self.bluetoothHeadsets] : [])
             try session.setActive(true)
         } catch {
             return
