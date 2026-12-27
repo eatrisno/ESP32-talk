@@ -66,6 +66,8 @@ final class AudioIO {
     }
 
     func stop() {
+        wanted = false
+        resumeCapture = false
         guard running else { return }
         running = false
         capturing = false
@@ -75,7 +77,9 @@ final class AudioIO {
         player.stop()
         engine.stop()
         queued = 0
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        sessionQueue.async {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     /// Plays one frame from the node.
@@ -108,18 +112,39 @@ final class AudioIO {
         }
     }
 
+    /// Switching the audio session on or off can block for a moment (other apps' audio, a
+    /// Bluetooth headset waking up), so it happens on this queue, never on the main thread.
+    private let sessionQueue = DispatchQueue(label: "esp32talk.audio-session")
+    private var wanted = false          // start() was called and stop() has not been since
+    private var starting = false
+    private var resumeCapture = false   // the microphone was open when the engine had to restart
+
     private func startEngine(withMic: Bool) {
-        guard !running else { return }
-        let session = AVAudioSession.sharedInstance()
-        do {
-            // voiceChat: echo cancellation and noise suppression, so the speaker does not feed
-            // the microphone. allowBluetooth: a Bluetooth headset on the phone works too.
-            try session.setCategory(withMic ? .playAndRecord : .playback, mode: withMic ? .voiceChat : .default,
-                                    options: withMic ? [Self.bluetoothHeadsets] : [])
-            try session.setActive(true)
-        } catch {
-            return
+        guard !running, !starting else { return }
+        wanted = true
+        starting = true
+        sessionQueue.async {
+            let session = AVAudioSession.sharedInstance()
+            var ok = true
+            do {
+                // voiceChat: echo cancellation and noise suppression, so the speaker does not feed
+                // the microphone. allowBluetooth: a Bluetooth headset on the phone works too.
+                try session.setCategory(withMic ? .playAndRecord : .playback, mode: withMic ? .voiceChat : .default,
+                                        options: withMic ? [Self.bluetoothHeadsets] : [])
+                try session.setActive(true)
+            } catch {
+                ok = false
+            }
+            DispatchQueue.main.async {
+                self.starting = false
+                guard ok, self.wanted, !self.running else { return }
+                self.finishStart(withMic: withMic)
+            }
         }
+    }
+
+    private func finishStart(withMic: Bool) {
+        let session = AVAudioSession.sharedInstance()
         if !attached {
             engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: playFormat)
@@ -142,6 +167,10 @@ final class AudioIO {
         running = true
         queued = 0
         applyRoute()
+        if resumeCapture {
+            resumeCapture = false
+            capturing = true
+        }
 
         let nc = NotificationCenter.default
         // Headphones plugged in, a phone call ended, ...: the hardware format may have changed.
@@ -158,8 +187,8 @@ final class AudioIO {
     private func restart(withMic: Bool) {
         let wasCapturing = capturing
         stop()
+        resumeCapture = wasCapturing
         startEngine(withMic: withMic)
-        capturing = wasCapturing && running
     }
 
     private func installTap() {
