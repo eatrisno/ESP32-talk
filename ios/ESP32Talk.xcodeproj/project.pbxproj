@@ -19,6 +19,7 @@
 		A4E43ED5061FA0F0CEE41D1E /* AudioIO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A2D9E397995AD00595D85E9 /* AudioIO.swift */; };
 		AA73379CCF4014F443B39540 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4223C31F9000B739CC38EFBC /* AppModel.swift */; };
 		AB5076B3140F8CEA90DCDC28 /* TeamView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7472BA011841F883553CAF7 /* TeamView.swift */; };
+		BC12421FAC3486B764F214F1 /* RadarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74774867785817132FF8840A /* RadarView.swift */; };
 		CB9CC25A05341EA3F77DCDEC /* NetworkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BCB51B9AB7D1EAEA8CD423E /* NetworkView.swift */; };
 /* End PBXBuildFile section */
 
@@ -31,6 +32,7 @@
 		4223C31F9000B739CC38EFBC /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		65E905763C98227698DA8AC6 /* BLEManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BLEManager.swift; sourceTree = "<group>"; };
 		6E6D67A3886ED03683D3F008 /* NodeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodeView.swift; sourceTree = "<group>"; };
+		74774867785817132FF8840A /* RadarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RadarView.swift; sourceTree = "<group>"; };
 		7A26C5F6875E226E078350E4 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		80D1DC3F1B0FD216BC9B578C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		9BCB51B9AB7D1EAEA8CD423E /* NetworkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkView.swift; sourceTree = "<group>"; };
@@ -73,6 +75,7 @@
 			children = (
 				9BCB51B9AB7D1EAEA8CD423E /* NetworkView.swift */,
 				6E6D67A3886ED03683D3F008 /* NodeView.swift */,
+				74774867785817132FF8840A /* RadarView.swift */,
 				7A26C5F6875E226E078350E4 /* RootView.swift */,
 				1BB0AA45273F6C87D013C549 /* TalkView.swift */,
 				D7472BA011841F883553CAF7 /* TeamView.swift */,
@@ -186,6 +189,7 @@
 				2E69E2FE583650CE64327739 /* MotionService.swift in Sources */,
 				CB9CC25A05341EA3F77DCDEC /* NetworkView.swift in Sources */,
 				42CF0EF57DE8905652DEF2A3 /* NodeView.swift in Sources */,
+				BC12421FAC3486B764F214F1 /* RadarView.swift in Sources */,
 				1D9B8CA9453C25EF68E52E68 /* RootView.swift in Sources */,
 				7CAC73CF2CC20EF98A7F7234 /* TalkView.swift in Sources */,
 				AB5076B3140F8CEA90DCDC28 /* TeamView.swift in Sources */,

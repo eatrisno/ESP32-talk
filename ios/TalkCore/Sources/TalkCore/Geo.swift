@@ -29,6 +29,29 @@ public enum Geo {
         return d >= 180 ? d - 360 : d
     }
 
+    /// A round distance for the outer ring of a radar that must show something `metres` away:
+    /// 25, 50, 100, 250, 500, 1000, 2500 ...
+    public static func ringScale(for metres: Double) -> Double {
+        var scale = 25.0
+        let steps = [2.0, 2.0, 2.5]
+        var i = 0
+        while scale < metres && scale < 1e7 {
+            scale *= steps[i % 3]
+            i += 1
+        }
+        return scale
+    }
+
+    /// Where to draw someone on a radar seen from above: `distance` metres away at `bearing`,
+    /// on a disc of radius 1 whose outer ring is `scale` metres. `heading` is the direction
+    /// the top of the screen faces (the phone's compass heading; 0 = north up).
+    /// x grows to the right, y grows DOWN (screen coordinates). Beyond the ring: on its edge.
+    public static func radarPoint(distance: Double, bearing: Double, heading: Double, scale: Double) -> (x: Double, y: Double) {
+        let r = scale > 0 ? min(1, distance / scale) : 0
+        let a = (bearing - heading) * .pi / 180
+        return (x: r * sin(a), y: -r * cos(a))
+    }
+
     public static func normalize(_ degrees: Double) -> Double {
         let d = degrees.truncatingRemainder(dividingBy: 360)
         return d < 0 ? d + 360 : d

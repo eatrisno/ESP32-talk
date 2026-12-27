@@ -51,6 +51,10 @@ struct NodeView: View {
                             Toggle("Fall detection", isOn: $model.fallDetection)
                         }
                     }
+                    Section(header: Text("Quick messages"),
+                            footer: Text("Shown above the keyboard on the Talk screen; one tap sends. Keep them short: every letter is radio time.")) {
+                        NavigationLink("Edit quick messages (\(model.quickTexts.count))") { QuickTextEditor() }
+                    }
                     Section(header: Text("How it connects")) {
                         Text("Your phone talks to one node over Bluetooth. The node carries voice, messages, positions and SOS to the other nodes over long-range radio, and their phones do the same on the other side.")
                         Text("Up to three phones can share one node. Each is its own person in the group; one of them talks at a time.")
@@ -152,5 +156,43 @@ struct NodeView: View {
             Spacer()
             Text(value).foregroundColor(.secondary)
         }
+    }
+}
+
+/// The list of one-tap messages: add, delete, reorder, or go back to the defaults.
+struct QuickTextEditor: View {
+    @EnvironmentObject var model: AppModel
+    @State private var draft = ""
+    static let limit = 12
+    static let maxBytes = 40
+
+    var body: some View {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bytes = Wire.textBytes(text)
+        List {
+            Section(footer: Text(bytes > Self.maxBytes ? "Too long for a quick message (\(Self.maxBytes) letters at most)."
+                                 : "Up to \(Self.limit) messages.")) {
+                HStack {
+                    TextField("New quick message", text: $draft)
+                    Button("Add") {
+                        model.quickTexts.append(text)
+                        draft = ""
+                    }
+                    .disabled(bytes == 0 || bytes > Self.maxBytes || model.quickTexts.count >= Self.limit
+                              || model.quickTexts.contains(text))
+                }
+            }
+            Section {
+                ForEach(Array(model.quickTexts.enumerated()), id: \.offset) { _, text in Text(text) }
+                    .onDelete { model.quickTexts.remove(atOffsets: $0) }
+                    .onMove { model.quickTexts.move(fromOffsets: $0, toOffset: $1) }
+            }
+            Section {
+                Button("Back to the defaults") { model.quickTexts = AppModel.defaultQuickTexts }
+            }
+        }
+        .navigationTitle("Quick messages")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { EditButton() }
     }
 }

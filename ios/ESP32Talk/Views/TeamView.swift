@@ -13,6 +13,7 @@ struct TeamView: View {
                 LinkBanner()
                 Picker("View", selection: $mode) {
                     Text("People").tag(0)
+                    Text("Radar").tag(3)
                     Text("Network").tag(1)
                     Text("Map").tag(2)
                 }
@@ -23,6 +24,8 @@ struct TeamView: View {
                     NetworkTreeView()
                 } else if mode == 2 {
                     TeamMapView()
+                } else if mode == 3 {
+                    RadarView()
                 } else {
                     people
                 }
@@ -112,6 +115,15 @@ struct TeammateRow: View {
                     .foregroundColor(.secondary)
             }
             Spacer()
+            if mate.isPerson && online {
+                Button(action: { model.buzz(mate) }) {
+                    Image(systemName: "bell.badge.fill").font(.body).padding(8)
+                        .background(Circle().fill(Color(.secondarySystemBackground)))
+                }
+                .buttonStyle(.borderless)   // so the row's own tap (open the arrow) still works
+                .disabled(!model.ble.isReady)
+                .accessibilityLabel("Buzz \(mate.name)")
+            }
             if !online {
                 Image(systemName: "wifi.slash").foregroundColor(.secondary)
             } else if let rssi = mate.rssi {
@@ -190,10 +202,22 @@ struct FinderView: View {
                 if let pong = model.lastPong {
                     Text(pong).font(.footnote).foregroundColor(.secondary)
                 }
-                Button("Ping all nodes") { model.ping() }
-                    .buttonStyle(.bordered)
-                    .padding(.bottom)
-                    .navigationTitle(mate.name)
+                if let note = model.buzzNote {
+                    Text(note).font(.footnote.weight(.semibold))
+                }
+                HStack(spacing: 12) {
+                    if mate.isPerson {
+                        Button(action: { model.buzz(mate) }) {
+                            Label("Buzz \(mate.name)", systemImage: "bell.badge.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!model.ble.isReady)
+                    }
+                    Button("Test radio") { model.ping() }
+                        .buttonStyle(.bordered)
+                }
+                .padding(.bottom)
+                .navigationTitle(mate.name)
             } else {
                 Text("This teammate is no longer listed.")
                     .foregroundColor(.secondary)

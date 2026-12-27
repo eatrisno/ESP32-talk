@@ -158,3 +158,10 @@ This code has not run on a phone or a board. `TalkCore` is compiled and tested; 
 audio and location code and the SwiftUI screens were written without a Mac at hand and are only
 syntax-checked, so expect small build fixes in Xcode. Things to check first on hardware are listed
 in the top-level README under "Phone link".
+
+## Buzz, quick messages, radar
+
+- **Buzz**: tap a person in the strip at the top of the Talk screen, the bell in Find, or their dot on the radar. Their phone vibrates and rings and answers by itself ("got your buzz"). On air it is a 5-byte text sent twice, delivered only to the phone it names.
+- **Quick messages**: the chips above the keyboard send with one tap. Edit them in Settings > Quick messages (defaults: OK, On my way, Where are you?, Come to me, Wait for me, Need help).
+- **Radar** (Find > Radar): everyone from above, you in the middle, rings with distances. Needs GPS on both phones; without it the strip shows a range guessed from the signal, marked "~".
+- **Air time**: positions, texts and buzzes go at the lowest radio priority and wait while anyone is talking (20 s at most; an SOS never waits). A person standing still is announced every 15 s instead of every 5 s.

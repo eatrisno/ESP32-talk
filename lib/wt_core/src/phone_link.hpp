@@ -32,6 +32,20 @@
 //   0x86 MEMBER    node(4) member(4) flags(1) age_s(2) name(12)                          a person
 //                  [lat_e7(4) lon_e7(4) alt_m(2) acc_m(2) heading_cdeg(2) pos_age_s(2)]
 //   0x87 MEMBER_GONE member(4)
+// A TEXT whose text is exactly 5 bytes starting with 0x01 or 0x02 is a ping, not words:
+//   0x01 target_member(4)   "are you there?" to one person
+//   0x02 target_member(4)   that person's phone answering by itself
+// It travels like any text (so old nodes relay it), goes on air twice instead of three times,
+// and is handed only to the phone of the member it names.
+//
+// Keeping the air free for voice. Everything here is small next to voice (one member
+// announcement is ~5 ms on air; one talker uses ~240 ms of every second), but each packet a
+// node sends is a moment it cannot hear, so the node:
+//   - sends announcements, texts and pings at the lowest radio priority (after all voice);
+//   - holds them back while voice is on the channel (up to 20 s; never during an SOS);
+//   - announces a member every 5 s only while they move, every 15 s when they stand still;
+//   - sends one announcement when a member starts talking and none when they stop (the node's
+//     own "stopped talking" packet already says so).
 // Audio, both directions, one 40 ms frame of 8 kHz IMA-ADPCM per message:
 //   seq(1) predictor(2) index(1) data(160)
 // The codec state travels with every frame, so a dropped message costs 40 ms and nothing more.
@@ -196,6 +210,23 @@ public:
 
 private:
     Entry e_[kCap];
+};
+
+constexpr uint8_t kPingAsk = 0x01;
+constexpr uint8_t kPingAnswer = 0x02;
+constexpr size_t  kPingLen = 5;
+// True for a ping; `target` is the member it is for.
+bool is_ping(const uint8_t* text, size_t len, uint32_t& target);
+
+// When to announce a member on air: at once when `urgent` (started talking, SOS changed, just
+// arrived); otherwise every fast_ms while they move and every slow_ms while they stand still;
+// and not while voice is on the channel, unless the announcement is already hold_max_ms overdue
+// or the member's SOS is on (then every sos_ms, voice or not).
+struct BeaconPolicy {
+    uint32_t fast_ms = 5000, slow_ms = 15000, sos_ms = 2000, hold_max_ms = 20000;
+    int32_t  move_e7 = 900;  // ~10 m of latitude; used for both axes (coarser east-west, fine)
+    bool due(uint32_t since_last_ms, bool urgent, bool sos, bool moved, bool voice_on_air) const;
+    bool moved(const Fix& last_sent, const Fix& now, bool had_fix, bool has_fix) const;
 };
 
 // The newest text messages, from the air and from this node's own phones. Drops the repeats

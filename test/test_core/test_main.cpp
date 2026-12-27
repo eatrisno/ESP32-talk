@@ -2482,6 +2482,60 @@ void test_phone_text_messages_layout_repeats_and_cursors() {
     TEST_ASSERT_EQUAL(3, static_cast<int>(log.next_after(cur_a)->id) - 200);  // phone A missed 3: its cursor skips ahead
 }
 
+// Data must stay out of the way of voice: announcements slow down when nobody moves, wait
+// while someone is talking, and an SOS overrides both.
+void test_member_announcements_yield_to_voice_and_slow_down_when_still() {
+    phone::BeaconPolicy p;
+    // walking, quiet channel: every 5 s
+    TEST_ASSERT_FALSE(p.due(4900, false, false, true, false));
+    TEST_ASSERT_TRUE(p.due(5000, false, false, true, false));
+    // standing still: every 15 s (a third of the packets)
+    TEST_ASSERT_FALSE(p.due(14000, false, false, false, false));
+    TEST_ASSERT_TRUE(p.due(15000, false, false, false, false));
+    // somebody is talking: wait, even when due and even when "urgent" ...
+    TEST_ASSERT_FALSE(p.due(6000, false, false, true, true));
+    TEST_ASSERT_FALSE(p.due(6000, true, false, true, true));
+    // ... but not for ever: a long conversation must not make people disappear
+    TEST_ASSERT_TRUE(p.due(20000, false, false, false, true));
+    // started talking / just arrived on a quiet channel: at once
+    TEST_ASSERT_TRUE(p.due(100, true, false, false, false));
+    // SOS: every 2 s whatever else is on the air, and at once when it starts
+    TEST_ASSERT_TRUE(p.due(2000, false, true, false, true));
+    TEST_ASSERT_FALSE(p.due(1500, false, true, false, true));
+    TEST_ASSERT_TRUE(p.due(10, true, true, false, true));
+
+    phone::Fix a, b;
+    a.lat_e7 = 356585805; a.lon_e7 = 1397454329;
+    b = a;
+    TEST_ASSERT_FALSE(p.moved(a, b, true, true));
+    b.lat_e7 += 500;                                  // ~5.5 m: GPS noise
+    TEST_ASSERT_FALSE(p.moved(a, b, true, true));
+    b.lat_e7 += 500;                                  // ~11 m
+    TEST_ASSERT_TRUE(p.moved(a, b, true, true));
+    b = a;
+    b.lon_e7 -= 1000;
+    TEST_ASSERT_TRUE(p.moved(a, b, true, true));
+    TEST_ASSERT_TRUE(p.moved(a, a, false, true));     // got a first fix
+    TEST_ASSERT_TRUE(p.moved(a, a, true, false));     // lost it
+    TEST_ASSERT_FALSE(p.moved(a, b, false, false));
+    b.lat_e7 = -900000000; a.lat_e7 = 900000000;      // pole to pole: no overflow
+    TEST_ASSERT_TRUE(p.moved(a, b, true, true));
+
+    // pings: 5 bytes, 0x01 ask / 0x02 answer, then the member they are for
+    const uint8_t ask[] = {0x01, 0x02, 0xEE, 0xFF, 0xC0};
+    uint32_t target = 0;
+    TEST_ASSERT_TRUE(phone::is_ping(ask, sizeof ask, target));
+    TEST_ASSERT_EQUAL_HEX32(0xC0FFEE02, target);
+    const uint8_t answer[] = {0x02, 0x01, 0xEE, 0xFF, 0xC0};
+    TEST_ASSERT_TRUE(phone::is_ping(answer, sizeof answer, target));
+    const uint8_t words[] = {'h', 'e', 'l', 'l', 'o'};   // five letters are words, not a ping
+    TEST_ASSERT_FALSE(phone::is_ping(words, sizeof words, target));
+    TEST_ASSERT_FALSE(phone::is_ping(ask, 4, target));
+    const uint8_t longer[] = {0x01, 1, 2, 3, 4, 5};
+    TEST_ASSERT_FALSE(phone::is_ping(longer, sizeof longer, target));
+    TEST_ASSERT_FALSE(phone::is_ping(nullptr, 5, target));
+}
+
 // A frame written on one side decodes on the other to what the encoder itself reconstructed,
 // and each frame stands alone (the frame before it may be lost).
 void test_phone_audio_frame_round_trip_and_independence() {
@@ -2737,6 +2791,7 @@ int main() {
     RUN_TEST(test_phone_commands_parse_and_reject_bad_input);
     RUN_TEST(test_phone_events_have_the_documented_layout);
     RUN_TEST(test_phone_text_messages_layout_repeats_and_cursors);
+    RUN_TEST(test_member_announcements_yield_to_voice_and_slow_down_when_still);
     RUN_TEST(test_phone_audio_frame_round_trip_and_independence);
     RUN_TEST(test_member_table_tracks_each_person_separately);
     RUN_TEST(test_phone_mic_buffer_smooths_bursts_and_bounds_delay);

@@ -114,6 +114,29 @@ bool read_text_payload(const uint8_t* in, size_t len, uint32_t& sender, uint32_t
     return true;
 }
 
+bool is_ping(const uint8_t* text, size_t len, uint32_t& target) {
+    if (!text || len != kPingLen || (text[0] != kPingAsk && text[0] != kPingAnswer)) return false;
+    target = get32(text + 1);
+    return true;
+}
+
+bool BeaconPolicy::due(uint32_t since_last_ms, bool urgent, bool sos, bool moved, bool voice_on_air) const {
+    if (sos) return urgent || since_last_ms >= sos_ms;
+    if (voice_on_air && since_last_ms < hold_max_ms) return false;  // also holds an urgent one
+    if (urgent) return true;
+    return since_last_ms >= (moved ? fast_ms : slow_ms);
+}
+
+bool BeaconPolicy::moved(const Fix& last_sent, const Fix& now, bool had_fix, bool has_fix) const {
+    if (had_fix != has_fix) return true;
+    if (!has_fix) return false;
+    int64_t dlat = static_cast<int64_t>(now.lat_e7) - last_sent.lat_e7;
+    int64_t dlon = static_cast<int64_t>(now.lon_e7) - last_sent.lon_e7;
+    if (dlat < 0) dlat = -dlat;
+    if (dlon < 0) dlon = -dlon;
+    return dlat >= move_e7 || dlon >= move_e7;
+}
+
 bool TextLog::add(uint32_t sender, uint32_t member, uint32_t id, const uint8_t* text, size_t len,
                   uint32_t now_ms) {
     if (!text || len == 0 || len > kMaxTextBytes || sender == 0 || member == 0) return false;

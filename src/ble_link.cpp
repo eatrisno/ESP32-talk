@@ -48,15 +48,16 @@ const ble_uuid128_t kSpkUuid = WT_UUID(0x05);
 constexpr int kMaxPhones = phone::kMaxPhones;
 static_assert(kMaxPhones <= CONFIG_BT_NIMBLE_MAX_CONNECTIONS, "raise CONFIG_BT_NIMBLE_MAX_CONNECTIONS");
 constexpr uint32_t kPairWindowMs = 120000;
-constexpr uint32_t kPushMs = 2000;            // STATE, PEER and MEMBER refresh
+constexpr uint32_t kPushMs = 5000;            // full STATE, PEER and MEMBER refresh; changes go at once
 constexpr int      kPushPerTick = 8;          // events per phone per 10 ms pass
-constexpr uint32_t kBeaconMs = 5000;          // each member on air
-constexpr uint32_t kBeaconSosMs = 2000;
+const phone::BeaconPolicy kBeacon;            // when each member goes on air (phone_link.hpp)
+constexpr uint32_t kTextHoldMs = 10000;       // a text waits this long at most for voice to end
 constexpr uint32_t kFixStaleMs = 120000;      // a fix this old is no longer sent (unless SOS)
 constexpr uint32_t kMemberGoneMs = 120000;    // forget a remote member not announced this long
 constexpr uint32_t kPttAudioTimeoutMs = 1500; // phone holds PTT but sends no audio: release
 constexpr int      kSpkHangFrames = 3;        // silent frames still sent after sound ends
 constexpr int      kTextSends = 3;            // each text goes on air this often (no ACK on broadcast)
+constexpr int      kPingSends = 2;            // a ping: twice is enough, the answer confirms it
 constexpr uint32_t kTextRepeatMs[kTextSends] = {0, 400, 1200};
 constexpr int      kTextOutbox = 4;
 
@@ -87,6 +88,8 @@ struct Phone {
     uint32_t fix_ms = 0;
     uint32_t beacon_ms = 0;
     bool     beacon_now = false;
+    phone::Fix beacon_fix;            // what the last announcement carried
+    bool     beacon_had_fix = false;
     uint32_t text_cursor = 0;
     // Main loop only.
     uint8_t  last_state[phone::kStateLen] = {};
@@ -114,6 +117,7 @@ phone::TextLog s_texts;
 struct TextOut {
     bool     used = false;
     int      sent = 0;
+    int      sends = kTextSends;
     uint32_t t0_ms = 0;
     uint8_t  len = 0;                       // of the whole MSG_TEXT payload
     uint8_t  payload[kTextHdr + kMaxTextBytes];
@@ -200,7 +204,8 @@ void release_talk(int i) {
         audio::tone(0, 10);
         audio::tone(880, 35, 300);
     }
-    announce(i);
+    // No member announcement here: the node's own "stopped talking" packet already tells
+    // everyone, and one packet less per over is air time for the next talker.
     refresh_all();
 }
 
@@ -277,6 +282,8 @@ void queue_text(uint32_t member, const phone::Command& c) {
                                                                   c.text_len, slot->payload, sizeof slot->payload));
         slot->used = slot->len != 0;
         slot->sent = 0;
+        uint32_t ping_target;
+        slot->sends = phone::is_ping(c.text, c.text_len, ping_target) ? kPingSends : kTextSends;
         slot->t0_ms = now_ms();
         if (slot->used) {
             s_text_tx++;
@@ -868,13 +875,19 @@ void flush_gone() {
 // Main loop: (re)send queued texts at their times.
 void send_texts(uint32_t now) {
     uint8_t payload[kTextHdr + kMaxTextBytes];
+    // Words can wait a few seconds for a gap; a voice packet lost to them cannot be re-said.
+    const bool voice = audio::sending() || audio::receiving();
     for (auto& o : s_text_out) {
         size_t len = 0;
         lock();
-        if (o.used && age_ms(now, o.t0_ms) >= kTextRepeatMs[o.sent]) {
+        if (o.used && voice && o.sent == 0 && age_ms(now, o.t0_ms) < kTextHoldMs) {
+            // not started yet: wait for the channel
+        } else if (o.used && voice && o.sent > 0 && age_ms(now, o.t0_ms) < kTextHoldMs) {
+            o.t0_ms = now - kTextRepeatMs[o.sent] + 300;  // repeats also wait, then resume
+        } else if (o.used && age_ms(now, o.t0_ms) >= kTextRepeatMs[o.sent]) {
             len = o.len;
             memcpy(payload, o.payload, len);
-            if (++o.sent >= kTextSends) o.used = false;
+            if (++o.sent >= o.sends) o.used = false;
         }
         unlock();
         if (len) radio::send(MSG_TEXT, payload, len);
@@ -892,7 +905,9 @@ void push_texts(int i, uint32_t now) {
         lock();
         if (const phone::TextLog::Msg* m = s_texts.next_after(p.text_cursor)) {
             serial = m->serial;
-            own = m->member == p.member;
+            uint32_t ping_target;
+            // not the member's own message, and a ping only for the person it names
+            own = m->member == p.member || (phone::is_ping(m->text, m->len, ping_target) && ping_target != p.member);
             uint32_t age = age_ms(now, m->rx_ms) / 1000;
             n = phone::write_text(m->sender, m->member, m->id, static_cast<uint16_t>(age > 65535 ? 65535 : age),
                                   m->text, m->len, out, sizeof out);
@@ -907,28 +922,32 @@ void push_texts(int i, uint32_t now) {
     }
 }
 
-// Each member of this node on air: who, where, SOS, talking.
+// Each member of this node on air: who, where, SOS, talking. How often: phone::BeaconPolicy.
 void send_beacons(uint32_t now) {
     const uint32_t self = radio::self_id();
     const int talker = s_talker;
+    // Another talker's voice, or our own: announcements wait (BeaconPolicy::due).
+    const bool voice = audio::sending() || audio::receiving();
     for (int i = 0; i < kMaxPhones; i++) {
         Phone& p = s_ph[i];
         MemberPayload out;
         bool send = false;
         lock();
         if (p.member && (p.hello || p.ghost)) {
-            uint32_t every = p.sos ? kBeaconSosMs : kBeaconMs;
-            if (p.beacon_now || age_ms(now, p.beacon_ms) >= every) {
-                uint32_t fix_age = age_ms(now, p.fix_ms);
-                // A stale fix is not repeated, except in an SOS, where the last known place
-                // (with its age) is still worth sending.
-                const bool with_fix = p.fix_valid && (p.sos || fix_age <= kFixStaleMs);
+            uint32_t fix_age = age_ms(now, p.fix_ms);
+            // A stale fix is not repeated, except in an SOS, where the last known place
+            // (with its age) is still worth sending.
+            const bool with_fix = p.fix_valid && (p.sos || fix_age <= kFixStaleMs);
+            const bool moved = kBeacon.moved(p.beacon_fix, p.fix, p.beacon_had_fix, with_fix);
+            if (kBeacon.due(age_ms(now, p.beacon_ms), p.beacon_now, p.sos, moved, voice && talker != i)) {
                 uint8_t flags = 0;
                 if (p.sos) flags |= kMemberSos;
                 if (talker == i) flags |= kMemberTalking;
                 out = phone::to_payload(self, p.member, p.name, with_fix ? &p.fix : nullptr, flags, fix_age);
                 p.beacon_ms = now;
                 p.beacon_now = false;
+                p.beacon_fix = p.fix;
+                p.beacon_had_fix = with_fix;
                 send = true;
             }
         }
@@ -1115,8 +1134,15 @@ void on_member(const radio::Rx& rx) {
     lock();
     bool local = false;  // one of ours, heard back through a relay or just moved here
     for (const auto& ph : s_ph) local = local || (ph.member == p.member && ph.member != 0);
-    if (!local) s_members.put(p, now_ms());
+    bool changed = false;
+    if (!local) {
+        const auto* old = s_members.find(p.member);
+        changed = !old || old->m.flags != p.flags || old->m.lat_e7 != p.lat_e7 || old->m.lon_e7 != p.lon_e7 ||
+                  strncmp(old->m.name, p.name, sizeof p.name) != 0;
+        s_members.put(p, now_ms());
+    }
     unlock();
+    if (changed) refresh_all();  // otherwise the next periodic refresh is soon enough
 }
 
 void on_text(const radio::Rx& rx) {
@@ -1130,11 +1156,24 @@ void on_text(const radio::Rx& rx) {
     bool fresh = s_texts.add(sender, member, id, text, len, now_ms());
     if (fresh) s_text_rx++;
     unlock();
+    uint32_t ping_target = 0;
+    if (fresh && phone::is_ping(text, len, ping_target)) {
+        // A ping concerns one person: no beep on the nodes of everybody else.
+        bool ours = false;
+        lock();
+        for (const auto& ph : s_ph) ours = ours || (ph.member == ping_target && ph.member != 0);
+        unlock();
+        fresh = ours;
+    }
     if (fresh) {  // two short high beeps: "message", also for a node whose phone is away
         audio::tone(1319, 20, 250);
         audio::tone(0, 30);
         audio::tone(1319, 20, 250);
     }
+}
+
+void refresh() {
+    if (s_mtx) refresh_all();
 }
 
 void on_pong(uint32_t id, uint32_t rtt_ms, int8_t rssi, uint8_t hops) {
@@ -1231,6 +1270,7 @@ void open_pairing() {}
 void forget_phones() {}
 void print_status() { printf("phone link: not built in (CONFIG_BT_NIMBLE_ENABLED)\n"); }
 void on_member(const radio::Rx&) {}
+void refresh() {}
 void on_text(const radio::Rx&) {}
 void on_pong(uint32_t, uint32_t, int8_t, uint8_t) {}
 bool mic_ready() { return false; }

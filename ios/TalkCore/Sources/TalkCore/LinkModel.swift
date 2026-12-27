@@ -36,8 +36,9 @@ public struct Teammate: Equatable, Identifiable {
     public func silence(now: Date) -> Double { silenceAtReceipt + max(0, now.timeIntervalSince(receivedAt)) }
     /// Seconds since the teammate's GPS fix was taken.
     public func positionAge(now: Date) -> Double { posAgeAtReceipt + max(0, now.timeIntervalSince(receivedAt)) }
-    /// Announcements come every 5 s; three missed in a row is "lost", as on the node.
-    public func online(now: Date) -> Bool { silence(now: now) < 15 }
+    /// A node announces itself every 5 s; a person standing still only every 15 s, to keep the
+    /// air free for voice. Three missed in a row is "lost".
+    public func online(now: Date) -> Bool { silence(now: now) < (isPerson && !isLocal ? 50 : 15) }
 }
 
 /// How this phone's node reaches another node by radio.
@@ -83,6 +84,10 @@ public struct ChatMessage: Equatable, Identifiable {
 
 public enum LinkEffect: Equatable {
     case text(name: String, text: String)
+    /// Someone buzzed this phone: make noise, and send `reply` back so they know it arrived.
+    case buzzed(by: String, reply: Command)
+    /// The phone of someone we buzzed has confirmed it.
+    case buzzAnswered(by: String)
     case sosStarted(id: UInt64, name: String)
     case sosCleared(id: UInt64, name: String)
     case pong(node: UInt32, name: String, rttMs: UInt16, rssi: Int8, hops: UInt8)
@@ -94,6 +99,8 @@ public struct LinkModel {
     public private(set) var sorted: [Teammate] = []
     /// The message thread, oldest first. Survives a Bluetooth drop; lost when the app quits.
     public private(set) var messages: [ChatMessage] = []
+    /// This phone's own member id: buzzes addressed to it are ours.
+    public var myMember: UInt32 = 0
 
     private var nodes: [UInt32: (info: PeerInfo, at: Date)] = [:]
     private var members: [UInt32: (info: MemberInfo, at: Date)] = [:]
@@ -112,7 +119,7 @@ public struct LinkModel {
     private var nextMessageID = 0
     static let maxMessages = 200
     /// A report this recent means the teammate is being heard now (announcements every 5 s).
-    static let freshSeconds: UInt16 = 6
+    static let freshSeconds: UInt16 = 16
     /// The node forgets a silent teammate after 2 minutes; a little longer here.
     static let forgetSeconds: Double = 180
 
@@ -155,6 +162,20 @@ public struct LinkModel {
         case .pong(let id, let rtt, let rssi, let hops):
             let name = nodes[id]?.info.displayName ?? String(format: "%08X", id)
             return [.pong(node: id, name: name, rttMs: rtt, rssi: rssi, hops: hops)]
+        case .buzz(let nodeID, let from, let msgID, let target, let answer):
+            let key = (UInt64(from) << 32) | UInt64(msgID)
+            guard target == myMember, myMember != 0, !seenTexts.contains(key) else { return effects }
+            seenTexts.append(key)
+            if seenTexts.count > 64 { seenTexts.removeFirst() }
+            let name = members[from]?.info.displayName ?? nodes[nodeID]?.info.displayName
+                ?? String(format: "%08X", from)
+            if answer {
+                append(ChatMessage(id: nextMessageID, from: from, name: name, text: "Got your buzz", date: now))
+                return [.buzzAnswered(by: name)]
+            }
+            append(ChatMessage(id: nextMessageID, from: from, name: name, text: "Buzzed you", date: now))
+            // the answer reuses the asker's message number: one buzz, one answer, however often it repeats
+            return [.buzzed(by: name, reply: .buzz(id: msgID, target: from, answer: true))]
         case .text(let nodeID, let member, let msgID, let ageS, let text):
             // The node drops repeats already; this covers a message delivered twice around a
             // reconnect.
@@ -314,6 +335,13 @@ public struct LinkModel {
         guard command.encoded() != nil else { return nil }
         append(ChatMessage(id: nextMessageID, from: nil, name: "Me", text: trimmed, date: now))
         return command
+    }
+
+    /// Buzz one person. Returns the command to send; nil for a node row (nobody's phone there).
+    public mutating func buzz(_ mate: Teammate, id: UInt32, now: Date) -> Command? {
+        guard let member = mate.memberID else { return nil }
+        append(ChatMessage(id: nextMessageID, from: nil, name: "Me", text: "Buzzed \(mate.name)", date: now))
+        return .buzz(id: id, target: member, answer: false)
     }
 
     private mutating func append(_ m: ChatMessage) {

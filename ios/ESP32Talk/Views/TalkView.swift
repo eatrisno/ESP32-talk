@@ -20,8 +20,10 @@ struct TalkView: View {
     var body: some View {
         VStack(spacing: 0) {
             LinkBanner()
+            TeamStrip()
             thread
             statusLine
+            quickTexts
             composer
             Divider()
             controls
@@ -89,6 +91,29 @@ struct TalkView: View {
         if model.sendText(draft) { draft = "" }
     }
 
+    /// Ready-made messages: one tap sends. Edited in Settings.
+    private var quickTexts: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(model.quickTexts.enumerated()), id: \.offset) { _, text in
+                    Button(text) {
+                        if model.sendText(text) { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+                    }
+                    .font(.subheadline)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color(.secondarySystemBackground)))
+                    .foregroundColor(.primary)
+                }
+            }
+            .padding(.horizontal)
+        }
+        .padding(.top, 6)
+        .disabled(!model.ble.isReady)
+        .opacity(model.quickTexts.isEmpty ? 0 : 1)
+        .frame(height: model.quickTexts.isEmpty ? 0 : nil)
+    }
+
     // MARK: who is on air
 
     private var statusLine: some View {
@@ -107,6 +132,9 @@ struct TalkView: View {
 
     private var status: String {
         guard model.ble.isReady else { return "Not connected. Choose your node on the Settings tab." }
+        if let problem = model.sosProblem { return problem }
+        if let pending = model.sosPending { return pending ? "Sending SOS…" : "Cancelling SOS…" }
+        if let note = model.buzzNote { return note }
         if model.sosActive { return "Your SOS is on: everyone gets your position and hears your microphone. Tap OK three times or hold it to cancel." }
         if model.nodeSOSByOthers { return "SOS is on at your node. If everyone here is fine, tap OK three times or hold it to cancel." }
         if model.headsetOnNode { return "A USB headset is plugged into the node: talk and listen there." }
@@ -223,7 +251,7 @@ struct TalkView: View {
     // Emergency: tap three times quickly, or hold for 3 seconds. The same gesture cancels.
     // One or two stray touches do nothing.
     private static let sosHoldSeconds = 3.0
-    private static let sosTapWindow = 1.5
+    private static let sosTapGap = 1.2        // at most this long between one tap and the next
 
     private var sosButton: some View {
         let on = model.sosActive || model.nodeSOSByOthers
@@ -248,6 +276,7 @@ struct TalkView: View {
                     .font(.system(size: 18, weight: .heavy, design: .rounded))
                     .foregroundColor(.white)
             }
+            .contentShape(Circle().inset(by: -10))
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { _ in sosDown() }
                 .onEnded { _ in sosUp() })
@@ -263,7 +292,8 @@ struct TalkView: View {
     }
 
     private func sosCaption(on: Bool) -> String {
-        let recent = sosTaps.filter { model.now.timeIntervalSince($0) < Self.sosTapWindow }.count
+        if model.sosPending != nil { return "Sending…" }
+        let recent = (sosTaps.last.map { model.now.timeIntervalSince($0) < Self.sosTapGap + 1 } ?? false) ? sosTaps.count : 0
         if recent > 0 && recent < 3 { return "\(3 - recent) more tap\(recent == 2 ? "" : "s")" }
         if model.sosActive { return "SOS on\n3 taps or hold: cancel" }
         if model.nodeSOSByOthers { return "Node SOS\n3 taps or hold: cancel" }
@@ -280,7 +310,7 @@ struct TalkView: View {
     }
 
     private func sosDown() {
-        guard !sosHolding, !sosFired, model.ble.isReady else { return }
+        guard !sosHolding, !sosFired else { return }
         typing = false
         sosHolding = true
         sosTimer = Timer.scheduledTimer(withTimeInterval: Self.sosHoldSeconds, repeats: false) { _ in sosFire() }
@@ -297,7 +327,9 @@ struct TalkView: View {
         sosHolding = false
         // a short touch counts as one tap
         let now = Date()
-        sosTaps = sosTaps.filter { now.timeIntervalSince($0) < Self.sosTapWindow } + [now]
+        if let last = sosTaps.last, now.timeIntervalSince(last) > Self.sosTapGap { sosTaps = [] }
+        sosTaps.append(now)
+        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()   // each tap is felt
         if sosTaps.count >= 3 {
             sosFire()
             sosFired = false
@@ -325,5 +357,63 @@ struct MessageBubble: View {
             }
             if !message.mine { Spacer(minLength: 40) }
         }
+    }
+}
+
+/// Along the top of the Talk screen: everyone, nearest first, with how far away they are and an
+/// arrow towards them. Tap a person to buzz them.
+struct TeamStrip: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        let mates = model.link.sorted.filter { $0.online(now: model.now) }
+            .sorted { (model.direction(to: $0)?.distance ?? .infinity) < (model.direction(to: $1)?.distance ?? .infinity) }
+        if !mates.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(mates) { mate in chip(mate) }
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+            }
+            .background(Color(.secondarySystemBackground).opacity(0.5))
+        }
+    }
+
+    private func chip(_ mate: Teammate) -> some View {
+        let direction = model.direction(to: mate)
+        let sos = model.link.isInDistress(mate.id)
+        return Button(action: { model.buzz(mate) }) {
+            HStack(spacing: 6) {
+                if direction != nil {
+                    DirectionArrow(direction: direction, size: 18)
+                } else {
+                    Image(systemName: mate.isPerson ? "person.fill" : "antenna.radiowaves.left.and.right").font(.caption)
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(mate.name).font(.caption.weight(.semibold)).lineLimit(1)
+                    Text(TeamStrip.distanceText(mate, direction: direction))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(sos ? .white : .secondary)
+                }
+                if mate.talking { Image(systemName: "waveform").font(.caption2) }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(sos ? Color.red : Color(.systemBackground)))
+            .foregroundColor(sos ? .white : .primary)
+        }
+        .disabled(!mate.isPerson || !model.ble.isReady)
+        .accessibilityLabel("\(mate.name), \(TeamStrip.distanceText(mate, direction: direction))")
+        .accessibilityHint(mate.isPerson ? "Buzzes \(mate.name)" : "")
+    }
+
+    /// Measured (GPS) when both sides have a position; otherwise a range guessed from the radio
+    /// signal, marked with "~".
+    static func distanceText(_ mate: Teammate, direction: Direction?) -> String {
+        if let d = direction { return Geo.formatDistance(d.distance) }
+        if mate.isLocal { return "with you" }
+        if let rssi = mate.rssi, let band = Signal.formatDistanceBand(rssi: rssi) { return "~" + band }
+        return "no position"
     }
 }

@@ -150,6 +150,7 @@ void handle_beacon_or_state(const radio::Rx& rx) {
             else audio::over_ended(id);  // roger beep after the last words, not over them
             ESP_LOGI(TAG, "%s %s", pb.name, now_talk ? "joined" : "left");
         }
+        if (now_talk != was) ble_link::refresh();
     } else if (rx.len >= 1 + 12) {
         char name[12];
         memcpy(name, rx.plain + 1, sizeof(name));

@@ -82,6 +82,9 @@ public enum Command: Equatable {
     case setName(String)
     /// `id`: any number that is new for each message (the mesh uses it to drop repeats).
     case text(id: UInt32, String)
+    /// A buzz for one person ("are you there?"), or with `answer` their phone's automatic reply.
+    /// Five bytes on the air instead of a sentence.
+    case buzz(id: UInt32, target: UInt32, answer: Bool)
 
     /// A name the node accepts: 1 to 11 printable ASCII characters.
     public static func validName(_ name: String) -> Bool {
@@ -112,6 +115,9 @@ public enum Command: Equatable {
             let bytes = Array(text.utf8)
             guard !bytes.isEmpty, bytes.count <= Wire.maxTextBytes else { return nil }
             w.u8(0x07); w.u32(id); w.bytes.append(contentsOf: bytes)
+        case .buzz(let id, let target, let answer):
+            guard target != 0 else { return nil }
+            w.u8(0x07); w.u32(id); w.u8(answer ? 0x02 : 0x01); w.u32(target)
         }
         return Data(w.bytes)
     }
@@ -226,6 +232,8 @@ public enum Event: Equatable {
     case text(node: UInt32, member: UInt32, msgID: UInt32, ageS: UInt16, text: String)
     case member(MemberInfo)
     case memberGone(UInt32)
+    /// `from` buzzed `target`, or (`answer`) `from`'s phone confirms it got `target`'s buzz.
+    case buzz(node: UInt32, from: UInt32, msgID: UInt32, target: UInt32, answer: Bool)
 
     /// Parses one notification of the events characteristic. nil for anything malformed or of a
     /// type this version does not know (a newer firmware may send more).
@@ -254,9 +262,14 @@ public enum Event: Equatable {
         case 0x85:
             guard r.remaining > 14, r.remaining <= 14 + Wire.maxTextBytes, let node = r.u32(), let member = r.u32(),
                   let id = r.u32(), let age = r.u16() else { return nil }
+            let body = r.rest()
+            if body.count == 5, body[0] == 0x01 || body[0] == 0x02 {
+                let target = UInt32(body[1]) | UInt32(body[2]) << 8 | UInt32(body[3]) << 16 | UInt32(body[4]) << 24
+                self = .buzz(node: node, from: member, msgID: id, target: target, answer: body[0] == 0x02)
+                return
+            }
             // Lossy on purpose: a message cut in the middle of a character still shows.
-            self = .text(node: node, member: member, msgID: id, ageS: age,
-                         text: String(decoding: r.rest(), as: UTF8.self))
+            self = .text(node: node, member: member, msgID: id, ageS: age, text: String(decoding: body, as: UTF8.self))
         case 0x86:
             guard r.remaining == 23 || r.remaining == 39, let node = r.u32(), let member = r.u32(), let fl = r.u8(),
                   let age = r.u16(), let name = r.name() else { return nil }

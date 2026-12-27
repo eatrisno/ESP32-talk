@@ -35,6 +35,9 @@ void print_status();
 void on_member(const radio::Rx& rx);
 void on_text(const radio::Rx& rx);
 void on_pong(uint32_t id, uint32_t rtt_ms, int8_t rssi, uint8_t hops);
+// Something the phones show has changed (a node started or stopped talking): tell them now
+// instead of at the next periodic refresh.
+void refresh();
 
 // The phone as microphone and speaker (audio.cpp uses it while no USB headset stream is up).
 bool mic_ready();

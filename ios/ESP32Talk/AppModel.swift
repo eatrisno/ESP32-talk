@@ -34,6 +34,20 @@ final class AppModel: ObservableObject {
             updateFallWatch()
         }
     }
+    /// One-tap messages on the Talk screen. Short on purpose: a short text is a short packet.
+    @Published var quickTexts: [String] = UserDefaults.standard.stringArray(forKey: "quickTexts") ?? AppModel.defaultQuickTexts {
+        didSet { UserDefaults.standard.set(quickTexts, forKey: "quickTexts") }
+    }
+    static let defaultQuickTexts = ["OK", "On my way", "Where are you?", "Come to me", "Wait for me", "Need help"]
+    /// Who was buzzed last and what came of it ("Buzzed Budi…", "Budi got your buzz").
+    @Published private(set) var buzzNote: String?
+    private var buzzNoteUntil = Date.distantPast
+    /// The SOS button was used and the node has not confirmed yet: true = switching on.
+    @Published private(set) var sosPending: Bool?
+    private var sosPendingSince = Date.distantPast
+    /// The node did not answer an SOS command: shown until the next attempt.
+    @Published private(set) var sosProblem: String?
+
     /// Seconds left before a suspected fall sends the SOS; nil when no countdown runs.
     @Published private(set) var fallCountdown: Int?
     var fallDetectionAvailable: Bool { motion.available }
@@ -76,6 +90,7 @@ final class AppModel: ObservableObject {
         let saved = defaults.string(forKey: "myName") ?? ""
         myName = Command.validName(saved) ? saved : String(format: "P-%04X", id & 0xFFFF)
         ble.hello = .hello(member: memberID, name: myName)
+        link.myMember = memberID
         ble.onEvent = { [weak self] event in self?.handle(event) }
         ble.onSpeakerFrame = { [weak self] frame in self?.audio.play(frame) }
         ble.onLinkDown = { [weak self] in self?.linkDown() }
@@ -93,6 +108,8 @@ final class AppModel: ObservableObject {
             self.now = Date()
             if let fix = self.location.fix { self.positionChanged(fix) }  // keep-alive
             self.tickFallCountdown()
+            if self.buzzNote != nil && self.now > self.buzzNoteUntil { self.buzzNote = nil }
+            self.checkSOSPending()
         }
     }
 
@@ -121,10 +138,47 @@ final class AppModel: ObservableObject {
     }
 
     func setSOS(_ on: Bool) {
-        guard ble.isReady else { return }
+        guard ble.isReady else {
+            sosProblem = "No node connected: the SOS cannot go out."
+            return
+        }
         if pttHeld { ptt(false) }
         ble.send(.sos(on))
+        sosPending = on
+        sosPendingSince = Date()
+        sosProblem = nil
         UINotificationFeedbackGenerator().notificationOccurred(on ? .warning : .success)
+    }
+
+    /// The node answers an SOS command with its new state within a moment. If it has not after
+    /// 2 s, send it again; after 6 s say so instead of leaving the button looking dead.
+    private func checkSOSPending() {
+        guard let want = sosPending else { return }
+        if (want && sosActive) || (!want && !sosActive && !nodeSOSByOthers) {
+            sosPending = nil
+            return
+        }
+        let waited = now.timeIntervalSince(sosPendingSince)
+        if waited > 6 {
+            sosPending = nil
+            sosProblem = want ? "The node did not confirm the SOS. Check the connection and try again."
+                              : "The node did not confirm the cancel. Try again."
+        } else if waited > 2, ble.isReady {
+            ble.send(.sos(want))
+        }
+    }
+
+    /// Buzz one person: their phone vibrates and rings, and answers by itself.
+    func buzz(_ mate: Teammate) {
+        guard ble.isReady, let command = link.buzz(mate, id: UInt32.random(in: 1...UInt32.max), now: Date()) else { return }
+        ble.send(command)
+        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+        showBuzzNote("Buzzed \(mate.name)…", seconds: 8)
+    }
+
+    private func showBuzzNote(_ text: String, seconds: TimeInterval) {
+        buzzNote = text
+        buzzNoteUntil = Date().addingTimeInterval(seconds)
     }
 
     /// Sends a text to everyone. False if it is empty, too long, or there is no node.
@@ -213,6 +267,9 @@ final class AppModel: ObservableObject {
             if pttHeld && !open && Date().timeIntervalSince(pttSince) > 1 { pttHeld = false }
             audio.capturing = !s.flags.contains(.headset) && (pttHeld || (open && s.flags.contains(.sos)))
             updateFallWatch()  // no need to watch while the SOS is already on
+            if let want = sosPending, s.flags.contains(.sos) == want || (!want && !s.flags.contains(.nodeSOS)) {
+                sosPending = nil
+            }
         }
         for effect in effects {
             switch effect {
@@ -225,6 +282,15 @@ final class AppModel: ObservableObject {
                 notify(title: "\(name) cancelled the SOS", body: "They are still in range.")
             case .text(let name, let text):
                 notify(title: name, body: text)
+            case .buzzed(let name, let reply):
+                ble.send(reply)
+                AudioServicesPlayAlertSound(kSystemSoundID_Vibrate)
+                AudioServicesPlaySystemSound(1005)  // short alarm tone; silent switch still vibrates
+                showBuzzNote("\(name) buzzed you", seconds: 15)
+                notify(title: "\(name) buzzed you", body: "Open the app to answer or see where they are.")
+            case .buzzAnswered(let name):
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                showBuzzNote("\(name) got your buzz", seconds: 8)
             case .pong(_, let name, let rtt, let rssi, let hops):
                 let via = hops == 0 ? "direct" : "via \(hops) relay\(hops == 1 ? "" : "s")"
                 lastPong = "\(name): \(rtt) ms, \(via), \(rssi) dBm"
@@ -245,6 +311,10 @@ final class AppModel: ObservableObject {
         link.reset()
         sosAlert = nil
         lastPong = nil
+        if sosPending != nil {
+            sosPending = nil
+            sosProblem = "The node disconnected before it confirmed. Try again when it is back."
+        }
         fallCountdown = nil  // without a node the SOS could not go out anyway
         motion.stop()
     }

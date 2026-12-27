@@ -58,6 +58,19 @@ final class WireTests: XCTestCase {
         XCTAssertTrue(cut.hasPrefix("OK"))
     }
 
+    func testBuzzIsFiveBytesAndNeverMistakenForWords() {
+        XCTAssertEqual(Command.buzz(id: 0x1234_5678, target: 0xC0FF_EE02, answer: false).encoded(),
+                       hex("07 78 56 34 12 01 02 EE FF C0"))
+        XCTAssertEqual(Command.buzz(id: 0x1234_5678, target: 0xC0FF_EE01, answer: true).encoded(),
+                       hex("07 78 56 34 12 02 01 EE FF C0"))
+        XCTAssertNil(Command.buzz(id: 1, target: 0, answer: false).encoded())
+        XCTAssertEqual(Event(data: hex("85 D4 C3 B2 A1 01 EE FF C0 78 56 34 12 00 00 01 02 EE FF C0")),
+                       .buzz(node: 0xA1B2_C3D4, from: 0xC0FF_EE01, msgID: 0x1234_5678, target: 0xC0FF_EE02, answer: false))
+        // five ordinary letters are still a text
+        XCTAssertEqual(Event(data: hex("85 D4 C3 B2 A1 01 EE FF C0 78 56 34 12 00 00 68 65 6C 6C 6F")),
+                       .text(node: 0xA1B2_C3D4, member: 0xC0FF_EE01, msgID: 0x1234_5678, ageS: 0, text: "hello"))
+    }
+
     func testNamesTheNodeWouldRefuseAreNotSent() {
         XCTAssertNil(Command.setName("").encoded())
         XCTAssertNil(Command.setName("123456789012").encoded())
@@ -249,6 +262,21 @@ final class GeoTests: XCTestCase {
     }
 
     func testLabels() {
+        // radar: a round outer ring that contains the farthest person
+        XCTAssertEqual(Geo.ringScale(for: 0), 25)
+        XCTAssertEqual(Geo.ringScale(for: 30), 50)
+        XCTAssertEqual(Geo.ringScale(for: 100), 100)
+        XCTAssertEqual(Geo.ringScale(for: 120), 250)
+        XCTAssertEqual(Geo.ringScale(for: 800), 1000)
+        XCTAssertEqual(Geo.ringScale(for: 1200), 2500)
+        // someone 50 m to the east: right of centre when north is up, straight ahead (up) when I face east
+        var p = Geo.radarPoint(distance: 50, bearing: 90, heading: 0, scale: 100)
+        XCTAssertEqual(p.x, 0.5, accuracy: 1e-9); XCTAssertEqual(p.y, 0, accuracy: 1e-9)
+        p = Geo.radarPoint(distance: 50, bearing: 90, heading: 90, scale: 100)
+        XCTAssertEqual(p.x, 0, accuracy: 1e-9); XCTAssertEqual(p.y, -0.5, accuracy: 1e-9)
+        // behind me: below centre; beyond the ring: on its edge, same direction
+        p = Geo.radarPoint(distance: 500, bearing: 180, heading: 0, scale: 100)
+        XCTAssertEqual(p.x, 0, accuracy: 1e-9); XCTAssertEqual(p.y, 1, accuracy: 1e-9)
         XCTAssertEqual(Geo.compassPoint(0), "N")
         XCTAssertEqual(Geo.compassPoint(359), "N")
         XCTAssertEqual(Geo.compassPoint(46), "NE")
@@ -395,7 +423,8 @@ final class LinkModelTests: XCTestCase {
         let t = m.teammate(person(2))!
         XCTAssertEqual(t.silence(now: t0 + 3), 7, accuracy: 0.001)
         XCTAssertTrue(t.online(now: t0 + 3))
-        XCTAssertFalse(t.online(now: t0 + 12))
+        XCTAssertTrue(t.online(now: t0 + 30))     // people standing still are announced only every 15 s
+        XCTAssertFalse(t.online(now: t0 + 50))
         XCTAssertEqual(t.silence(now: t0 - 5), 4, accuracy: 0.001)   // clock stepped back: never negative
         // the "gone" event was missed; any later event sweeps out who has been silent for minutes
         _ = m.apply(.peer(PeerInfo(id: nodeA, name: "Hut")), now: t0 + 200)
@@ -451,6 +480,35 @@ final class LinkModelTests: XCTestCase {
         _ = loop.apply(.peer(PeerInfo(id: 2, hops: 1, name: "Y", relayID: 1)), now: t0)
         let lr = loop.network(now: t0, me: "Me", myFix: nil)
         XCTAssertEqual(lr.filter { $0.isNode }.map { $0.name }, ["0000000A", "X", "Y"])
+    }
+
+    func testBuzzReachesOnlyItsTargetAndIsAnsweredOnce() {
+        var budi = LinkModel()
+        budi.myMember = 2
+        _ = budi.apply(.member(MemberInfo(node: nodeA, member: 1, name: "Liko")), now: t0)
+        // Liko buzzes Budi; the node sends it twice, the phone gets it once
+        let ask = Event.buzz(node: nodeA, from: 1, msgID: 77, target: 2, answer: false)
+        XCTAssertEqual(budi.apply(ask, now: t0), [.buzzed(by: "Liko", reply: .buzz(id: 77, target: 1, answer: true))])
+        XCTAssertEqual(budi.apply(ask, now: t0 + 1), [])
+        XCTAssertEqual(budi.messages.map { $0.text }, ["Buzzed you"])
+        // a buzz for somebody else is none of Budi's business
+        XCTAssertEqual(budi.apply(.buzz(node: nodeA, from: 1, msgID: 78, target: 3, answer: false), now: t0), [])
+        XCTAssertEqual(budi.messages.count, 1)
+
+        var liko = LinkModel()
+        liko.myMember = 1
+        _ = liko.apply(.member(MemberInfo(node: nodeB, member: 2, name: "Budi")), now: t0)
+        let mate = liko.teammate(Teammate.key(member: 2))!
+        XCTAssertEqual(liko.buzz(mate, id: 77, now: t0), .buzz(id: 77, target: 2, answer: false))
+        XCTAssertEqual(liko.apply(.buzz(node: nodeB, from: 2, msgID: 77, target: 1, answer: true), now: t0 + 2),
+                       [.buzzAnswered(by: "Budi")])
+        XCTAssertEqual(liko.messages.map { $0.text }, ["Buzzed Budi", "Got your buzz"])
+        // a node without a phone cannot be buzzed
+        _ = liko.apply(.peer(PeerInfo(id: 0xC, name: "Solo")), now: t0)
+        XCTAssertNil(liko.buzz(liko.teammate(Teammate.key(node: 0xC))!, id: 79, now: t0))
+        // before the phone knows who it is, nothing is "for me"
+        var nobody = LinkModel()
+        XCTAssertEqual(nobody.apply(.buzz(node: nodeA, from: 1, msgID: 1, target: 0, answer: false), now: t0), [])
     }
 
     func testPongAndReset() {
