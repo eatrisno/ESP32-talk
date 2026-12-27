@@ -48,7 +48,7 @@ struct RadarView: View {
         if model.location.fix == nil { return "Waiting for your GPS position. Until then only signal-based guesses (dashed squares) can be shown." }
         if blips == 0 { return "Nobody has shared a position yet. Dashed squares: distance guessed from the radio signal, direction unknown." }
         let up = model.location.heading == nil ? "North is up (no compass)." : "Up is the way your phone points."
-        return up + " Tap someone to buzz them. Dashed squares have no GPS: distance guessed from the signal, direction unknown."
+        return up + " Tap someone to buzz them. Faded dots: GPS is too rough to place them (indoors, or right next to you). Dashed squares: no GPS at all."
     }
 }
 
@@ -150,13 +150,14 @@ GeometryReader { geo in
                     .frame(width: 16, height: 16)
                     .overlay(Circle().stroke(Color.white, lineWidth: 2))
                 Text(blip.mate.name).font(.caption2.weight(.semibold))
-                Text(Geo.formatDistance(blip.direction.distance)
+                Text(blip.direction.label(rssi: blip.mate.rssi)
                      + (online ? "" : " · \(Geo.formatAge(blip.mate.silence(now: model.now))) ago"))
                     .font(.caption2.monospacedDigit())
                     .foregroundColor(.secondary)
             }
         }
         .buttonStyle(.plain)
+        .opacity(blip.direction.reliable ? 1 : 0.55)   // GPS cannot place them: the dot is only a rough guess
         .disabled(!interactive || !blip.mate.isPerson || !model.ble.isReady || !online)
         .accessibilityLabel("\(blip.mate.name), \(Geo.formatDistance(blip.direction.distance)) \(Geo.compassPoint(blip.direction.bearing))")
         .accessibilityHint("Buzzes \(blip.mate.name)")

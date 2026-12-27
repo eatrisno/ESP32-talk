@@ -10,8 +10,10 @@
 #include "distress.hpp"
 #include "esp_event.h"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_task_wdt.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "input.hpp"
@@ -82,6 +84,14 @@ extern "C" void app_main() {
 
     for (;;) {
         uint32_t now = board_io::now_ms();
+        // This loop drives buttons, pairing, the phone link and the SOS. If it ever stops for
+        // 5 s (a deadlock), the watchdog restarts the node by itself instead of leaving it
+        // hung until someone power-cycles it; the next boot's log says "task watchdog".
+        static bool s_watched = false;
+        if (!s_watched) {
+            s_watched = esp_task_wdt_add(nullptr) == ESP_OK;
+        }
+        if (s_watched) esp_task_wdt_reset();
 
         static bool s_ready_announced = false;
         if (!s_ready_announced && (usb_headset::spk_ready() || ble_link::spk_ready())) {
@@ -106,6 +116,15 @@ extern "C" void app_main() {
             audio::Stats a = audio::stats();
             uint32_t mic = 0, bad = 0, spk = 0, fail = 0, gaps = 0;
             ble_link::audio_counts(mic, bad, spk, fail, gaps);
+            const board_io::BootInfo& bi = board_io::boot_info();
+            if (now < 25000) {  // at the start of every run: how this boot came about
+                ESP_LOGW("diag", "boot #%lu after %s; crashes so far %lu (last: %s)%s; free RAM %u B (largest block %u)",
+                         (unsigned long)bi.boots, board_io::reset_reason_str(bi.reason), (unsigned long)bi.crashes,
+                         bi.crashes ? board_io::reset_reason_str(bi.last_crash) : "none",
+                         bi.core_dump ? ", core dump in flash" : "",
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+            }
             ESP_LOGW("diag", "up %lus ch %u | radio tx %lu fail %lu heard %lu ok %lu badkey %lu | voice sent %lu played %lu lost %lu late %lu underrun %lu delay %lums opus %d/%d | phone %d mic %lu bad %lu gaps %lu spk %lu fail %lu",
                      (unsigned long)(now / 1000), (unsigned)radio::channel(), (unsigned long)r.tx,
                      (unsigned long)r.tx_fail, (unsigned long)r.heard, (unsigned long)r.rx, (unsigned long)r.auth_fail,

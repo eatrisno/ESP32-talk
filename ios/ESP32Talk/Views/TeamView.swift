@@ -139,7 +139,7 @@ struct TeammateRow: View {
     private func subtitle(direction: Direction?, online: Bool) -> String {
         var parts: [String] = []
         if let d = direction {
-            parts.append("\(Geo.formatDistance(d.distance)) \(Geo.compassPoint(d.bearing))")
+            parts.append(d.reliable ? "\(d.label(rssi: mate.rssi)) \(Geo.compassPoint(d.bearing))" : d.label(rssi: mate.rssi))
             let age = mate.positionAge(now: model.now)
             if age > 20 { parts.append("position \(Geo.formatAge(age)) old") }
         } else if !mate.isPerson {

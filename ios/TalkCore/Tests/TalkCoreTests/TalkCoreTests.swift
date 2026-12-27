@@ -277,6 +277,19 @@ final class GeoTests: XCTestCase {
         // behind me: below centre; beyond the ring: on its edge, same direction
         p = Geo.radarPoint(distance: 500, bearing: 180, heading: 0, scale: 100)
         XCTAssertEqual(p.x, 0, accuracy: 1e-9); XCTAssertEqual(p.y, 1, accuracy: 1e-9)
+        // distance labels: trust GPS only when it can tell
+        let here = Fix(latitude: 36.7, longitude: 137.8, accuracy: 5)!
+        let far = Fix(latitude: 36.7045, longitude: 137.8, accuracy: 5)!          // ~500 m north
+        XCTAssertEqual(Direction(from: here, heading: nil, to: far)!.label(rssi: -90), "500 m")
+        let roughFar = Fix(latitude: 36.7045, longitude: 137.8, accuracy: 40)!
+        XCTAssertEqual(Direction(from: here, heading: nil, to: roughFar)!.label(rssi: nil), "500 m ±45 m")
+        // indoors: two phones on one table, GPS says 150 m apart with ±65 m each
+        let indoorA = Fix(latitude: 36.7, longitude: 137.8, accuracy: 65)!
+        let indoorB = Fix(latitude: 36.70135, longitude: 137.8, accuracy: 65)!    // ~150 m
+        let indoor = Direction(from: indoorA, heading: nil, to: indoorB)!
+        XCTAssertFalse(indoor.reliable)
+        XCTAssertEqual(indoor.label(rssi: -45), "under 5 m")                       // strong signal: right next to each other
+        XCTAssertEqual(indoor.label(rssi: nil), "near (GPS ±130 m)")
         XCTAssertEqual(Geo.compassPoint(0), "N")
         XCTAssertEqual(Geo.compassPoint(359), "N")
         XCTAssertEqual(Geo.compassPoint(46), "NE")

@@ -124,6 +124,23 @@ public struct Direction: Equatable {
 
     public var reliable: Bool { distance > 2 * uncertainty }
 
+    /// How to show the distance, honestly.
+    /// - GPS good enough (the distance is clearly larger than the error of both fixes): the
+    ///   measured distance, with "±" when the error is not small.
+    /// - GPS not good enough (indoors, or standing next to each other): the two positions
+    ///   cannot tell 5 m from 150 m. Then the radio signal decides when there is one ("~" in
+    ///   front), otherwise the answer is "near" with the size of the error.
+    public func label(rssi: Int8?) -> String {
+        if reliable {
+            let d = Geo.formatDistance(distance)
+            return uncertainty > 25 ? "\(d) ±\(Int((uncertainty / 5).rounded()) * 5) m" : d
+        }
+        if let rssi = rssi, let band = Signal.formatDistanceBand(rssi: rssi) {
+            return band.hasPrefix("under") ? band : "~" + band
+        }
+        return "near (GPS ±\(Int((uncertainty / 5).rounded()) * 5) m)"
+    }
+
     public init?(from own: Fix?, heading: Double?, to other: Fix?) {
         guard let own = own, let other = other else { return nil }
         distance = Geo.distance(from: own, to: other)

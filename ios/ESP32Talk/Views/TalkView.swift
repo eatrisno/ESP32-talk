@@ -435,9 +435,11 @@ struct TeamStrip: View {
     /// Measured (GPS) when both sides have a position; otherwise a range guessed from the radio
     /// signal, marked with "~".
     static func distanceText(_ mate: Teammate, direction: Direction?) -> String {
-        if let d = direction { return Geo.formatDistance(d.distance) }
-        if mate.isLocal { return "with you" }
-        if let rssi = mate.rssi, let band = Signal.formatDistanceBand(rssi: rssi) { return "~" + band }
+        if mate.isLocal { return "with you" }      // same node: within Bluetooth reach, whatever GPS says
+        if let d = direction { return d.label(rssi: mate.rssi) }
+        if let rssi = mate.rssi, let band = Signal.formatDistanceBand(rssi: rssi) {
+            return band.hasPrefix("under") ? band : "~" + band
+        }
         return "no position"
     }
 }
