@@ -48,6 +48,10 @@ size_t mic_read(uint8_t* buf, size_t max, uint32_t timeout_ms);
 bool spk_ready();
 // One mixed 40 ms frame (wt::kFrameSamples at 8 kHz). Blocks until the frame's time has passed,
 // as a sound card would. Silence is not sent.
-void spk_frame(const int16_t* pcm);
+// With `pace` the call also waits out the frame (the phone is the only speaker and sets the
+// tempo); without it the caller is paced by something else (a USB headset playing the same frame).
+void spk_frame(const int16_t* pcm, bool pace = true);
+// One 40 ms frame of what the node's own USB headset is sending, so linked phones hear it too.
+void monitor(const int16_t* frame);
 
 }  // namespace ble_link

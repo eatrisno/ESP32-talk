@@ -39,7 +39,7 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(quickTexts, forKey: "quickTexts") }
     }
     /// Draw the radar, faded, behind the messages on the Talk screen.
-    @Published var radarBehindChat: Bool = UserDefaults.standard.bool(forKey: "radarBehindChat") {
+    @Published var radarBehindChat: Bool = UserDefaults.standard.object(forKey: "radarBehindChat") as? Bool ?? true {
         didSet { UserDefaults.standard.set(radarBehindChat, forKey: "radarBehindChat") }
     }
     static let defaultQuickTexts = ["OK", "On my way", "Where are you?", "Come to me", "Wait for me", "Need help"]
@@ -80,7 +80,7 @@ final class AppModel: ObservableObject {
     var nodeSOSByOthers: Bool { !sosActive && (link.node?.flags.contains(.nodeSOS) ?? false) }
     /// Somebody else on this node holds the microphone.
     var micBusy: Bool { link.node?.flags.contains(.busy) ?? false }
-    /// A USB headset on the node has the audio; the phone's microphone and speaker are not used.
+    /// A USB headset on the node has the microphone; this phone still plays what the group says.
     var headsetOnNode: Bool { link.node?.flags.contains(.headset) ?? false }
 
     init() {

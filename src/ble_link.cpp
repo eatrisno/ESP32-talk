@@ -1215,7 +1215,14 @@ size_t mic_read(uint8_t* buf, size_t max, uint32_t) {
 
 bool spk_ready() { return listeners() > 0; }
 
-void spk_frame(const int16_t* pcm) {
+void monitor(const int16_t* frame) {
+    if (listeners() < 1) return;
+    xSemaphoreTake(s_mic_mtx, portMAX_DELAY);
+    for (size_t k = 0; k < kFrameSamples; k += phone::MicBuffer::kChunk) s_monitor.push(frame + k, phone::MicBuffer::kChunk);
+    xSemaphoreGive(s_mic_mtx);
+}
+
+void spk_frame(const int16_t* pcm, bool pace) {
     static int16_t local[kFrameSamples], with_local[kFrameSamples];
     static TickType_t wake = 0;
     // The talker's own voice for the other phones on this node (they may be out of earshot).
@@ -1252,6 +1259,7 @@ void spk_frame(const int16_t* pcm) {
         if (notify(p, s_spk_handle, msg, n)) s_spk_frames++;
         else s_spk_fail++;
     }
+    if (!pace) return;
     TickType_t now = xTaskGetTickCount();
     if (wake == 0 || now - wake > pdMS_TO_TICKS(200)) wake = now;
     vTaskDelayUntil(&wake, pdMS_TO_TICKS(kFrameMs));
@@ -1277,7 +1285,8 @@ bool mic_ready() { return false; }
 wt::StreamFormat mic_format() { return wt::StreamFormat(); }
 size_t mic_read(uint8_t*, size_t, uint32_t) { return 0; }
 bool spk_ready() { return false; }
-void spk_frame(const int16_t*) {}
+void spk_frame(const int16_t*, bool) {}
+void monitor(const int16_t*) {}
 }  // namespace ble_link
 
 #endif

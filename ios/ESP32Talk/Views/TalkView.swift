@@ -55,7 +55,7 @@ struct TalkView: View {
                 Group {
                     if model.radarBehindChat {
                         RadarDisc(interactive: false)
-                            .opacity(0.45)
+                            .opacity(model.link.messages.isEmpty ? 0.9 : 0.5)
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                     }
@@ -135,6 +135,14 @@ struct TalkView: View {
             }
             Text(status).font(.footnote).foregroundColor(.secondary).lineLimit(2)
             Spacer()
+            Button(action: { model.radarBehindChat.toggle() }) {
+                Image(systemName: "scope")
+                    .font(.body)
+                    .padding(6)
+                    .background(Circle().fill(model.radarBehindChat ? Color.accentColor.opacity(0.2) : Color(.secondarySystemBackground)))
+            }
+            .foregroundColor(model.radarBehindChat ? .accentColor : .secondary)
+            .accessibilityLabel(model.radarBehindChat ? "Hide radar" : "Show radar")
         }
         .padding(.horizontal)
         .padding(.top, 4)
@@ -147,7 +155,7 @@ struct TalkView: View {
         if let note = model.buzzNote { return note }
         if model.sosActive { return "Your SOS is on: everyone gets your position and hears your microphone. Tap OK three times or hold it to cancel." }
         if model.nodeSOSByOthers { return "SOS is on at your node. If everyone here is fine, tap OK three times or hold it to cancel." }
-        if model.headsetOnNode { return "A USB headset is plugged into the node: talk and listen there." }
+        if model.headsetOnNode { return "A USB headset is plugged into the node: talk there. You still hear everyone on this phone." }
         if model.micDenied { return "Microphone access is off (Settings). You can listen and send text." }
         if model.pttHeld { return "You are on air" }
         let talkers = model.link.talking.map { $0.name }

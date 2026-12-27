@@ -52,7 +52,7 @@ struct NodeView: View {
                         }
                     }
                     Section(header: Text("Talk screen"),
-                            footer: Text("Shows everyone around you, faded, behind the messages. Needs GPS on both phones.")) {
+                            footer: Text("Shows everyone around you behind the messages. The round button next to the status line on the Talk screen switches it too. Needs GPS on both phones.")) {
                         Toggle("Radar behind the chat", isOn: $model.radarBehindChat)
                     }
                     Section(header: Text("Quick messages"),
@@ -61,6 +61,7 @@ struct NodeView: View {
                     }
                     Section(header: Text("How it connects")) {
                         Text("Your phone talks to one node over Bluetooth. The node carries voice, messages, positions and SOS to the other nodes over long-range radio, and their phones do the same on the other side.")
+                        Text("The app remembers up to five nodes you have used. It links to one at a time, and when that one is off or out of reach it links to another known node by itself.")
                         Text("Up to three phones can share one node. Each is its own person in the group; one of them talks at a time.")
                         Text("The first phone pairs with a new node straight away. To pair more, click the node's BOOT button three times quickly, then connect within two minutes.")
                     }
@@ -89,7 +90,7 @@ struct NodeView: View {
             if node.voltageMV > 0 {
                 row("Supply", String(format: "%.2f V", Double(node.voltageMV) / 1000))
             }
-            row("Audio", model.headsetOnNode ? "USB headset on the node" : (model.micDenied ? "Phone (listen only)" : "This phone"))
+            row("Audio", model.headsetOnNode ? "Talk on the node's USB headset, hear here too" : (model.micDenied ? "Phone (listen only)" : "This phone"))
         }
         Section(header: Text("Rename node"), footer: Text(nameRefused ? "Use 1 to 11 plain letters, digits or symbols." : "The radio's name, shared by everyone linked to it.")) {
             HStack {
@@ -150,7 +151,7 @@ struct NodeView: View {
                 ProgressView()
                 Text("  " + text).foregroundColor(.secondary)
             }
-            Button("Cancel", role: .destructive) { model.ble.disconnect(forget: true) }
+            Button("Cancel", role: .destructive) { model.ble.disconnect(forget: false) }
         }
     }
 

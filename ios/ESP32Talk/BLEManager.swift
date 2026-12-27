@@ -41,7 +41,9 @@ final class BLEManager: NSObject, ObservableObject {
         if case .ready = status { return true }
         return false
     }
-    var hasSavedNode: Bool { savedID != nil }
+    var hasSavedNode: Bool { !savedIDs.isEmpty }
+    /// How many nodes this phone has used and will link to again by itself.
+    var knownNodes: Int { savedIDs.count }
 
     private static let savedKey = "nodePeripheralID"
     private static let restoreID = "esp32talk.central"
@@ -59,9 +61,26 @@ final class BLEManager: NSObject, ObservableObject {
     private var helloTimer: Timer?
     private var wantScan = false
 
-    private var savedID: UUID? {
-        get { UserDefaults.standard.string(forKey: Self.savedKey).flatMap { UUID(uuidString: $0) } }
-        set { UserDefaults.standard.set(newValue?.uuidString, forKey: Self.savedKey) }
+    /// Known nodes that connection attempts are pending for; the first one in range wins.
+    private var candidates: [CBPeripheral] = []
+    private static let savedListKey = "nodePeripheralIDs"
+    private static let maxSaved = 5
+
+    /// The nodes this phone has linked to, newest first. The phone is linked to ONE at a time
+    /// (two at once would put every word on air twice and play it twice); when that one is out
+    /// of range or off, it links to whichever other known node it finds.
+    private var savedIDs: [UUID] {
+        get {
+            let d = UserDefaults.standard
+            if let list = d.stringArray(forKey: Self.savedListKey) { return list.compactMap { UUID(uuidString: $0) } }
+            return d.string(forKey: Self.savedKey).flatMap { UUID(uuidString: $0) }.map { [$0] } ?? []  // before lists
+        }
+        set { UserDefaults.standard.set(newValue.map { $0.uuidString }, forKey: Self.savedListKey) }
+    }
+
+    private func dropCandidates() {
+        for p in candidates where p !== peripheral { central.cancelPeripheralConnection(p) }
+        candidates = []
     }
 
     override init() {
@@ -96,7 +115,10 @@ final class BLEManager: NSObject, ObservableObject {
 
     /// Drops the link. With `forget` the node is not reconnected to until chosen again.
     func disconnect(forget: Bool) {
-        if forget { savedID = nil }
+        if forget {  // the node in use, or every known node when none is linked
+            if let p = peripheral { savedIDs.removeAll { $0 == p.identifier } } else { savedIDs = [] }
+        }
+        if central.state == .poweredOn { dropCandidates() } else { candidates = [] }
         helloTimer?.invalidate()
         if let p = peripheral {
             peripheral = nil
@@ -139,9 +161,19 @@ final class BLEManager: NSObject, ObservableObject {
     }
 
     private func reconnectSaved() {
-        guard peripheral == nil, let id = savedID,
-              let p = central.retrievePeripherals(withIdentifiers: [id]).first else { return }
-        begin(p, name: p.name ?? "node")
+        guard peripheral == nil, candidates.isEmpty else { return }
+        let known = central.retrievePeripherals(withIdentifiers: savedIDs)
+        if known.count == 1 {
+            begin(known[0], name: name(of: known[0]))
+        } else if known.count > 1 {
+            // Ask for all of them; iOS completes whichever comes into range first.
+            candidates = known
+            for p in known {
+                p.delegate = self
+                central.connect(p, options: nil)
+            }
+            status = .connecting("\(known.count) known nodes")
+        }
     }
 
     private func sendHello() {
@@ -178,6 +210,7 @@ extension BLEManager: CBCentralManagerDelegate {
         case .unauthorized:
             status = .unauthorized
         case .poweredOff, .resetting, .unsupported, .unknown:
+            candidates = []
             if peripheral != nil {
                 peripheral = nil
                 control = nil
@@ -193,7 +226,8 @@ extension BLEManager: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
         // Relaunched in the background for a connection we had: take it over again.
         guard let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
-              let p = restored.first else { return }
+              let p = restored.first(where: { $0.state == .connected }) ?? (restored.count == 1 ? restored.first : nil)
+        else { return }  // several still pending: reconnectSaved() asks for them again
         peripheral = p
         p.delegate = self
         status = p.state == .connected ? .securing(name(of: p)) : .connecting(name(of: p))
@@ -214,12 +248,24 @@ extension BLEManager: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
-        guard p === peripheral else { return }
+        if peripheral == nil, candidates.contains(where: { $0 === p }) {
+            peripheral = p          // first known node in range: use it, stop asking for the others
+            dropCandidates()
+        }
+        guard p === peripheral else {
+            central.cancelPeripheralConnection(p)  // a second known node answered: one link only
+            return
+        }
         status = .securing(name(of: p))
         p.discoverServices([serviceUUID])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        if let i = candidates.firstIndex(where: { $0 === p }) {
+            candidates.remove(at: i)
+            if candidates.isEmpty && peripheral == nil { status = .idle }
+            return
+        }
         guard p === peripheral else { return }
         problem = explain(error) ?? "Could not connect."
         peripheral = nil
@@ -237,7 +283,10 @@ extension BLEManager: CBCentralManagerDelegate {
             // Dropped before the link came up: almost always a pairing the node refused.
             problem = explain(error, duringPairing: true)
         }
-        if savedID == p.identifier || wasReady {
+        if savedIDs.count > 1 {
+            peripheral = nil
+            reconnectSaved()             // this node or any other known one, whichever is in range
+        } else if savedIDs.contains(p.identifier) || wasReady {
             begin(p, name: name(of: p))  // out of range or node rebooted: wait for it
         } else {
             peripheral = nil
@@ -289,7 +338,7 @@ extension BLEManager: CBPeripheralDelegate {
         guard c.uuid == eventsUUID, let event = Event(data: data) else { return }
         if case .state(let s) = event, !isReady {
             helloTimer?.invalidate()
-            savedID = p.identifier
+            savedIDs = Array(([p.identifier] + savedIDs.filter { $0 != p.identifier }).prefix(Self.maxSaved))
             problem = nil
             status = .ready(s.name.isEmpty ? name(of: p) : s.name)
         } else if case .state(let s) = event, case .ready(let shown) = status, shown != s.name, !s.name.isEmpty {

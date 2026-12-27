@@ -222,6 +222,8 @@ void mic_task(void*) {
             s_sending = true;
             if (!flushing) tail_frames_left = kTailFrames;
 
+            // Phones linked to this node hear what its USB headset sends (they may be out of earshot).
+            if (usb_mic && !flushing && !s_loopback) ble_link::monitor(frame);
             wt::VoiceFrame vf = s_enc.encode(frame, voice_id, frame_no++);
             s_stats.enc_max_us = s_enc.max_us();
             s_stats.enc_slow_trips = s_enc.slow_trips();
@@ -359,6 +361,9 @@ void spk_task(void*) {
             ble_link::spk_frame(mix);
             continue;
         }
+        // A headset is playing: linked phones get the same frame as well, so someone with only
+        // a phone keeps hearing the group. The headset write below paces the loop.
+        if (ble_link::spk_ready()) ble_link::spk_frame(mix, false);
         size_t n = rs.process(mix, wt::kFrameSamples, up, kUpSamples);
         size_t bytes = wt::mono_to_pcm(up, n, f, raw, kRawBytes);
         // Feed USB speaker in 4 x ~10 ms frame-aligned slices instead of one 40 ms burst
