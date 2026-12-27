@@ -10,6 +10,14 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
     /// Direction the top of the phone points, degrees from true north.
     @Published private(set) var heading: Double?
     @Published private(set) var denied = false
+    /// "Precise Location" is switched off for this app: iOS then only gives a position that is
+    /// wrong by one to several kilometres, which is useless for finding anyone.
+    @Published private(set) var approximateOnly = false
+    /// Error radius of the latest position in metres, as iOS reports it.
+    @Published private(set) var accuracy: Double?
+    /// Positions worse than this are not shared: others then see the radio-signal range
+    /// instead of a dot in the wrong place.
+    static let worstSharedAccuracy = 150.0
 
     private let manager = CLLocationManager()
     private var location: CLLocation?
@@ -80,11 +88,19 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
         manager.allowsBackgroundLocationUpdates = true
         manager.showsBackgroundLocationIndicator = true
         running = true
+        approximateOnly = manager.accuracyAuthorization == .reducedAccuracy
         apply()
     }
 
     private func publish() {
         guard let l = location else {
+            fix = nil
+            accuracy = nil
+            return
+        }
+        accuracy = l.horizontalAccuracy
+        // A position from cell towers or with Precise Location off can be a kilometre out.
+        guard l.horizontalAccuracy <= Self.worstSharedAccuracy || urgent else {
             fix = nil
             return
         }
@@ -93,6 +109,7 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        approximateOnly = manager.accuracyAuthorization == .reducedAccuracy
         guard started else { return }
         switch manager.authorizationStatus {
         case .authorizedAlways, .authorizedWhenInUse: run()

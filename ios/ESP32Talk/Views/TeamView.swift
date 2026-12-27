@@ -66,10 +66,14 @@ struct TeamView: View {
             Image(systemName: model.location.fix == nil ? "location.slash" : "location.fill")
             if model.location.denied {
                 Text("Location is off for this app. Others cannot find you and arrows cannot be shown.")
+            } else if model.location.approximateOnly {
+                Text("Precise Location is off for this app, so your position is wrong by a kilometre or more and is not shared. Turn it on: Settings > Privacy & Security > Location Services > ESP32Talk > Precise Location.")
+            } else if model.location.fix == nil, let acc = model.location.accuracy {
+                Text("Your position is too rough to share (±\(Int(acc)) m). This is normal indoors; go outside or near a window. Others see how far you are from the radio signal instead.")
             } else if let fix = model.location.fix {
                 VStack(alignment: .leading) {
                     Text("Sharing your position as \(model.myName)").font(.subheadline)
-                    Text(Coordinates.text(fix) + (model.location.heading == nil ? " · no compass" : ""))
+                    Text(Coordinates.text(fix) + " · ±\(Int(fix.accuracy ?? 0)) m" + (model.location.heading == nil ? " · no compass" : ""))
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .textSelection(.enabled)
