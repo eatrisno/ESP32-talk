@@ -20,6 +20,7 @@
 		A4E43ED5061FA0F0CEE41D1E /* AudioIO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A2D9E397995AD00595D85E9 /* AudioIO.swift */; };
 		AA73379CCF4014F443B39540 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4223C31F9000B739CC38EFBC /* AppModel.swift */; };
 		AB5076B3140F8CEA90DCDC28 /* TeamView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7472BA011841F883553CAF7 /* TeamView.swift */; };
+		CB9CC25A05341EA3F77DCDEC /* NetworkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BCB51B9AB7D1EAEA8CD423E /* NetworkView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -34,6 +35,7 @@
 		6E6D67A3886ED03683D3F008 /* NodeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodeView.swift; sourceTree = "<group>"; };
 		7A26C5F6875E226E078350E4 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		80D1DC3F1B0FD216BC9B578C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		9BCB51B9AB7D1EAEA8CD423E /* NetworkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkView.swift; sourceTree = "<group>"; };
 		BBB304C0162A74EF07354969 /* LocationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationService.swift; sourceTree = "<group>"; };
 		CC42CDB84F5451B619DD8D77 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		D7472BA011841F883553CAF7 /* TeamView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamView.swift; sourceTree = "<group>"; };
@@ -71,6 +73,7 @@
 		81C81C536E9D6990A52BD0D2 /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				9BCB51B9AB7D1EAEA8CD423E /* NetworkView.swift */,
 				6E6D67A3886ED03683D3F008 /* NodeView.swift */,
 				7A26C5F6875E226E078350E4 /* RootView.swift */,
 				383109718581FBC84F2331BC /* SOSView.swift */,
@@ -184,6 +187,7 @@
 				73B302DE769D2127A3A7C501 /* ESP32TalkApp.swift in Sources */,
 				35200612ED95867314B9E673 /* LocationService.swift in Sources */,
 				2E69E2FE583650CE64327739 /* MotionService.swift in Sources */,
+				CB9CC25A05341EA3F77DCDEC /* NetworkView.swift in Sources */,
 				42CF0EF57DE8905652DEF2A3 /* NodeView.swift in Sources */,
 				1D9B8CA9453C25EF68E52E68 /* RootView.swift in Sources */,
 				3257FBF8770216512888D92F /* SOSView.swift in Sources */,

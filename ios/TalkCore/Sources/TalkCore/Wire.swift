@@ -174,9 +174,12 @@ public struct PeerInfo: Equatable {
     public var ageS: UInt16        // seconds since anything was heard
     public var voltageMV: UInt16
     public var name: String
+    /// The node this one is heard through; nil when it is heard directly.
+    public var relayID: UInt32?
 
     public init(id: UInt32, flags: PeerFlags = [], rssi: Int8 = 0, hops: UInt8 = 0, ageS: UInt16 = 0,
-                voltageMV: UInt16 = 0, name: String = "") {
+                voltageMV: UInt16 = 0, name: String = "", relayID: UInt32? = nil) {
+        self.relayID = relayID
         self.id = id
         self.flags = flags
         self.rssi = rssi
@@ -236,10 +239,11 @@ public enum Event: Equatable {
             self = .state(NodeState(version: ver, selfID: id, channel: ch, flags: StateFlags(rawValue: fl),
                                     voltageMV: mv, sosPeer: sos, name: name))
         case 0x82:
-            guard r.remaining == 23, let id = r.u32(), let fl = r.u8(), let rssi = r.u8(),
-                  let hops = r.u8(), let age = r.u16(), let mv = r.u16(), let name = r.name() else { return nil }
+            guard r.remaining == 27, let id = r.u32(), let fl = r.u8(), let rssi = r.u8(),
+                  let hops = r.u8(), let age = r.u16(), let mv = r.u16(), let name = r.name(), let relay = r.u32()
+            else { return nil }
             self = .peer(PeerInfo(id: id, flags: PeerFlags(rawValue: fl), rssi: Int8(bitPattern: rssi), hops: hops,
-                                  ageS: age, voltageMV: mv, name: name))
+                                  ageS: age, voltageMV: mv, name: name, relayID: hops > 0 && relay != 0 ? relay : nil))
         case 0x83:
             guard r.remaining == 4, let id = r.u32() else { return nil }
             self = .peerGone(id)

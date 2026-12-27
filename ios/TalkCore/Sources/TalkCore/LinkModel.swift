@@ -40,6 +40,36 @@ public struct Teammate: Equatable, Identifiable {
     public func online(now: Date) -> Bool { silence(now: now) < 15 }
 }
 
+/// How this phone's node reaches another node by radio.
+public enum Reach: Equatable {
+    /// This phone's own node.
+    case mine
+    /// Heard directly, at this signal strength.
+    case direct(rssi: Int8)
+    /// Not heard directly: packets come through another node (nil: through one we cannot name).
+    case relayed(via: String?)
+    /// Nothing heard for this many seconds.
+    case lost(seconds: Int)
+}
+
+/// One line of the network tree: a node, or a person linked to the node above it.
+public struct NetworkRow: Equatable, Identifiable {
+    public let id: String
+    /// 0 = this phone's node; a node heard through another is one deeper than that node;
+    /// people are one deeper than their node.
+    public var depth: Int
+    public var name: String
+    /// Set on node rows.
+    public var reach: Reach?
+    /// Set on person rows, and on nodes nobody's phone is linked to: the entry to open in Find.
+    public var teammateID: UInt64?
+    public var isMe: Bool
+    public var fix: Fix?
+    public var talking: Bool
+    public var sos: Bool
+    public var isNode: Bool { reach != nil }
+}
+
 /// One line of the message thread.
 public struct ChatMessage: Equatable, Identifiable {
     public let id: Int
@@ -220,6 +250,61 @@ public struct LinkModel {
         }
         effects.sort { String(describing: $0) < String(describing: $1) }  // stable order for callers
         return effects
+    }
+
+    /// The radio network as a tree, seen from this phone's node: the nodes it hears directly,
+    /// under each of them the nodes that are only reached through it, then the nodes that have
+    /// gone silent. Under every node, the people linked to it and their last position.
+    /// `me` and `myFix`: this phone's own name and position, shown under its node.
+    public func network(now: Date, me: String, myFix: Fix?) -> [NetworkRow] {
+        guard let own = node else { return [] }
+        var rows: [NetworkRow] = []
+        let people = sorted.filter { $0.isPerson }
+
+        func addPeople(of nodeID: UInt32, depth: Int) {
+            for p in people where p.nodeID == nodeID {
+                rows.append(NetworkRow(id: "p\(p.id)", depth: depth, name: p.name, reach: nil, teammateID: p.id,
+                                       isMe: false, fix: p.fix, talking: p.talking, sos: isInDistress(p.id)))
+            }
+        }
+        let ownName = own.name.isEmpty ? String(format: "%08X", own.selfID) : own.name
+        rows.append(NetworkRow(id: "n\(own.selfID)", depth: 0, name: ownName, reach: .mine, teammateID: nil,
+                               isMe: false, fix: nil, talking: false, sos: own.flags.contains(.nodeSOS)))
+        rows.append(NetworkRow(id: "me", depth: 1, name: me, reach: nil, teammateID: nil, isMe: true, fix: myFix,
+                               talking: own.flags.contains(.micOpen), sos: own.flags.contains(.sos)))
+        addPeople(of: own.selfID, depth: 1)
+
+        let all = nodes.values.sorted { $0.info.displayName == $1.info.displayName ? $0.info.id < $1.info.id
+                                                                                   : $0.info.displayName < $1.info.displayName }
+        func silence(_ n: (info: PeerInfo, at: Date)) -> Double { Double(n.info.ageS) + max(0, now.timeIntervalSince(n.at)) }
+        let alive = all.filter { silence($0) < 15 }
+        var placed: Set<UInt32> = []
+
+        func add(_ n: (info: PeerInfo, at: Date), depth: Int, reach: Reach) {
+            placed.insert(n.info.id)
+            let hasPeople = people.contains { $0.nodeID == n.info.id }
+            let key = Teammate.key(node: n.info.id)
+            rows.append(NetworkRow(id: "n\(n.info.id)", depth: depth, name: n.info.displayName, reach: reach,
+                                   teammateID: hasPeople ? nil : key, isMe: false, fix: nil,
+                                   talking: n.info.flags.contains(.talking), sos: n.info.flags.contains(.sos)))
+            addPeople(of: n.info.id, depth: depth + 1)
+            // nodes that are only heard through this one
+            for child in alive where !placed.contains(child.info.id) && child.info.relayID == n.info.id {
+                add(child, depth: depth + 1, reach: .relayed(via: n.info.displayName))
+            }
+        }
+        for n in alive where n.info.relayID == nil && !placed.contains(n.info.id) {
+            add(n, depth: 1, reach: .direct(rssi: n.info.rssi))
+        }
+        // relayed through a node we do not list (or through each other): still shown, unattached
+        for n in alive where !placed.contains(n.info.id) {
+            let via = n.info.relayID.flatMap { nodes[$0]?.info.displayName }
+            add(n, depth: 1, reach: .relayed(via: via))
+        }
+        for n in all where !placed.contains(n.info.id) {
+            add(n, depth: 1, reach: .lost(seconds: Int(silence(n))))
+        }
+        return rows
     }
 
     /// A message typed here. Returns the command to send, nil if the text is empty or too long.

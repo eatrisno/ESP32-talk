@@ -24,7 +24,8 @@
 //   0x07 TEXT      msg_id(4) text(1..160 bytes UTF-8)   msg_id: any number new for each message
 // Events:
 //   0x81 STATE     version(1) self_id(4) channel(1) flags(1) voltage_mv(2) sos_peer(4) name(12)
-//   0x82 PEER      id(4) flags(1) rssi(1) hops(1) age_s(2) voltage_mv(2) name(12)        a node
+//   0x82 PEER      id(4) flags(1) rssi(1) hops(1) age_s(2) voltage_mv(2) name(12) relay(4)   a node
+//                  relay: the node this one is heard through, 0 = heard directly
 //   0x83 PEER_GONE id(4)
 //   0x84 PONG      id(4) rtt_ms(2) rssi(1) hops(1)
 //   0x85 TEXT      node(4) member(4) msg_id(4) age_s(2) text(1..160)   age: held by the node
@@ -88,7 +89,7 @@ constexpr uint8_t kMemberEvtFix = 0x04;
 constexpr uint8_t kMemberEvtLocal = 0x08;  // on the same node as the phone this is sent to
 
 constexpr size_t kStateLen = 26;
-constexpr size_t kPeerLen = 24;
+constexpr size_t kPeerLen = 28;
 constexpr size_t kMemberLen = 24;
 constexpr size_t kMemberFixLen = kMemberLen + 16;
 constexpr size_t kTextEvtHdr = 15;
@@ -136,6 +137,7 @@ struct PeerInfo {
     uint16_t age_s = 0;       // since anything was heard from this node
     uint16_t voltage_mv = 0;
     char     name[12] = {};
+    uint32_t relay = 0;       // id of the node it is heard through (hops > 0), 0 = directly
 };
 struct MemberInfo {
     uint32_t node = 0;

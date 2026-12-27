@@ -162,6 +162,7 @@ size_t write_peer(const PeerInfo& p, uint8_t* out, size_t max) {
     put16(out + 8, p.age_s);
     put16(out + 10, p.voltage_mv);
     put_name(out + 12, p.name);
+    put32(out + 24, p.hops ? p.relay : 0);
     return kPeerLen;
 }
 

@@ -740,6 +740,7 @@ void build_refresh(uint32_t now) {
         if (p->id == sos_peer) i.flags |= phone::kPeerSos;
         i.rssi = p->rssi;
         i.hops = p->hops;
+        i.relay = p->relay_id;
         uint32_t age = age_ms(now, p->last_ms) / 1000;
         i.age_s = static_cast<uint16_t>(age > 65535 ? 65535 : age);
         i.voltage_mv = p->voltage_mv;

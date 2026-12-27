@@ -2359,10 +2359,15 @@ void test_phone_events_have_the_documented_layout() {
     p.age_s = 300;
     p.voltage_mv = 4100;
     strcpy(p.name, "Bravo");
-    TEST_ASSERT_EQUAL(24, phone::write_peer(p, out, sizeof out));
-    const uint8_t want_peer[24] = {0x82, 0x44, 0x33, 0x22, 0x11, 0x01, 0xA9, 0x01, 0x2C, 0x01, 0x04, 0x10, 0x42, 0x72, 0x61, 0x76, 0x6F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_peer, out, 24);
-    TEST_ASSERT_EQUAL(0, phone::write_peer(p, out, 23));
+    p.relay = 0x55667788;   // heard through that node
+    TEST_ASSERT_EQUAL(28, phone::write_peer(p, out, sizeof out));
+    const uint8_t want_peer[28] = {0x82, 0x44, 0x33, 0x22, 0x11, 0x01, 0xA9, 0x01, 0x2C, 0x01, 0x04, 0x10, 0x42, 0x72, 0x61, 0x76, 0x6F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x88, 0x77, 0x66, 0x55};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_peer, out, 28);
+    TEST_ASSERT_EQUAL(0, phone::write_peer(p, out, 27));
+    p.hops = 0;             // heard directly: a stale relay id is not passed on
+    phone::write_peer(p, out, sizeof out);
+    const uint8_t no_relay[4] = {0, 0, 0, 0};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(no_relay, out + 24, 4);
 
     // A person on node 11223344, talking and in distress, no GPS yet
     phone::MemberInfo m;

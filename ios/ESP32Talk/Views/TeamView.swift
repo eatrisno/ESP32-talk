@@ -5,11 +5,35 @@ import TalkCore
 /// An arrow and a distance for those who share a position.
 struct TeamView: View {
     @EnvironmentObject var model: AppModel
+    @State private var mode = 0
 
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
                 LinkBanner()
+                Picker("View", selection: $mode) {
+                    Text("People").tag(0)
+                    Text("Network").tag(1)
+                    Text("Map").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                if mode == 1 {
+                    NetworkTreeView()
+                } else if mode == 2 {
+                    TeamMapView()
+                } else {
+                    people
+                }
+            }
+            .navigationTitle("Find")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private var people: some View {
                 List {
                     Section {
                         ownPosition
@@ -27,11 +51,6 @@ struct TeamView: View {
                     }
                 }
                 .listStyle(.insetGrouped)
-            }
-            .navigationTitle("Find")
-            .navigationBarTitleDisplayMode(.inline)
-        }
-        .navigationViewStyle(.stack)
     }
 
     private var ownPosition: some View {
@@ -42,11 +61,10 @@ struct TeamView: View {
             } else if let fix = model.location.fix {
                 VStack(alignment: .leading) {
                     Text("Sharing your position as \(model.myName)").font(.subheadline)
-                    Text(String(format: "%.5f, %.5f", fix.latitude, fix.longitude)
-                         + (fix.accuracy.map { " · ±\(Int($0)) m" } ?? "")
-                         + (model.location.heading == nil ? " · no compass" : ""))
+                    Text(Coordinates.text(fix) + (model.location.heading == nil ? " · no compass" : ""))
                         .font(.caption)
                         .foregroundColor(.secondary)
+                        .textSelection(.enabled)
                 }
             } else {
                 Text("Waiting for GPS…")
@@ -152,6 +170,15 @@ struct FinderView: View {
                     Text(noDirection(mate))
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
+                }
+                if let fix = mate.fix {
+                    VStack(spacing: 6) {
+                        Text(Coordinates.text(fix))
+                            .font(.callout.monospacedDigit())
+                            .textSelection(.enabled)
+                        Button("Open in Maps") { Coordinates.openInMaps(fix, name: mate.name) }
+                            .font(.footnote)
+                    }
                 }
                 Spacer()
                 signal(mate)

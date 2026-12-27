@@ -90,9 +90,13 @@ final class WireTests: XCTestCase {
         let state = Event(data: hex("81 02 D4 C3 B2 A1 0D 23 48 0F 04 03 02 01 4E 6F 64 65 2D 41 00 00 00 00 00 00"))
         XCTAssertEqual(state, .state(NodeState(version: 2, selfID: 0xA1B2_C3D4, channel: 13, flags: [.micOpen, .sos, .busy],
                                                voltageMV: 3912, sosPeer: 0x0102_0304, name: "Node-A")))
-        let peer = Event(data: hex("82 44 33 22 11 01 A9 01 2C 01 04 10 42 72 61 76 6F 00 00 00 00 00 00 00"))
+        let peer = Event(data: hex("82 44 33 22 11 01 A9 01 2C 01 04 10 42 72 61 76 6F 00 00 00 00 00 00 00 88 77 66 55"))
         XCTAssertEqual(peer, .peer(PeerInfo(id: 0x1122_3344, flags: [.talking], rssi: -87, hops: 1, ageS: 300,
-                                            voltageMV: 4100, name: "Bravo")))
+                                            voltageMV: 4100, name: "Bravo", relayID: 0x5566_7788)))
+        // heard directly: no relay, whatever the bytes say
+        guard case .peer(let directPeer)? = Event(data: hex("82 44 33 22 11 00 A9 00 00 00 00 00 42 00 00 00 00 00 00 00 00 00 00 00 88 77 66 55"))
+        else { return XCTFail("direct peer did not parse") }
+        XCTAssertNil(directPeer.relayID)
         // a person on that node, talking and in distress, no GPS yet
         XCTAssertEqual(Event(data: hex("86 44 33 22 11 02 EE FF C0 03 04 00 42 75 64 69 00 00 00 00 00 00 00 00")),
                        .member(MemberInfo(node: 0x1122_3344, member: 0xC0FF_EE02, flags: [.talking, .sos], ageS: 4, name: "Budi")))
@@ -386,6 +390,57 @@ final class LinkModelTests: XCTestCase {
         // the "gone" event was missed; any later event sweeps out who has been silent for minutes
         _ = m.apply(.peer(PeerInfo(id: nodeA, name: "Hut")), now: t0 + 200)
         XCTAssertEqual(m.sorted.map { $0.name }, ["Hut"])
+    }
+
+    func testNetworkTreeShowsWhoIsReachedThroughWhom() {
+        var m = LinkModel()
+        XCTAssertTrue(m.network(now: t0, me: "Liko", myFix: nil).isEmpty)     // no node linked
+        _ = m.apply(.state(NodeState(version: 2, selfID: nodeA, channel: 13, flags: [], voltageMV: 0, sosPeer: 0, name: "Alpha")), now: t0)
+        let tokyo = Fix(latitude: 35.0, longitude: 139.0)!
+        // A hears B directly; C only through B; D through a node A does not list; E went silent
+        _ = m.apply(.peer(PeerInfo(id: nodeB, rssi: -70, name: "Bravo")), now: t0)
+        _ = m.apply(.peer(PeerInfo(id: 0xC, rssi: -95, hops: 1, name: "Charlie", relayID: nodeB)), now: t0)
+        _ = m.apply(.peer(PeerInfo(id: 0xD, hops: 1, name: "Delta", relayID: 0x99)), now: t0)
+        _ = m.apply(.peer(PeerInfo(id: 0xE, rssi: -100, ageS: 40, name: "Echo")), now: t0)
+        _ = m.apply(.member(MemberInfo(node: nodeA, member: 5, flags: [.local], name: "Dewi")), now: t0)
+        _ = m.apply(.member(MemberInfo(node: nodeB, member: 1, name: "Ani")), now: t0)
+        _ = m.apply(.member(MemberInfo(node: 0xC, member: 2, flags: [.hasFix, .sos], name: "Budi", fix: tokyo)), now: t0)
+
+        let rows = m.network(now: t0, me: "Liko", myFix: tokyo)
+        let shape = rows.map { String(repeating: " ", count: $0.depth) + ($0.isNode ? "[" + $0.name + "]" : $0.name) }
+        XCTAssertEqual(shape, [
+            "[Alpha]",
+            " Liko",
+            " Dewi",
+            " [Bravo]",
+            "  Ani",
+            "  [Charlie]",
+            "   Budi",
+            " [Delta]",
+            " [Echo]",
+        ])
+        XCTAssertEqual(rows.compactMap { $0.reach }, [.mine, .direct(rssi: -70), .relayed(via: "Bravo"), .relayed(via: nil),
+                                                       .lost(seconds: 40)])
+        XCTAssertTrue(rows[1].isMe)
+        XCTAssertEqual(rows[1].fix, tokyo)
+        XCTAssertEqual(rows[6].fix, tokyo)
+        XCTAssertTrue(rows[6].sos)
+        XCTAssertEqual(rows[6].teammateID, Teammate.key(member: 2))         // opens Budi in Find
+        XCTAssertNil(rows[3].teammateID)                                    // Bravo has people: open them instead
+        XCTAssertEqual(rows[7].teammateID, Teammate.key(node: 0xD))         // Delta has no phone: the node itself
+        XCTAssertEqual(Set(rows.map { $0.id }).count, rows.count)
+
+        // Bravo goes silent: Charlie can no longer be heard "through Bravo" either
+        let later = m.network(now: t0 + 20, me: "Liko", myFix: nil)
+        XCTAssertEqual(later.compactMap { $0.reach }.filter { if case .lost = $0 { return true } else { return false } }.count, 4)
+
+        // two nodes each claiming to be heard through the other must not loop or vanish
+        var loop = LinkModel()
+        _ = loop.apply(.state(NodeState(version: 2, selfID: nodeA, channel: 13, flags: [], voltageMV: 0, sosPeer: 0, name: "")), now: t0)
+        _ = loop.apply(.peer(PeerInfo(id: 1, hops: 1, name: "X", relayID: 2)), now: t0)
+        _ = loop.apply(.peer(PeerInfo(id: 2, hops: 1, name: "Y", relayID: 1)), now: t0)
+        let lr = loop.network(now: t0, me: "Me", myFix: nil)
+        XCTAssertEqual(lr.filter { $0.isNode }.map { $0.name }, ["0000000A", "X", "Y"])
     }
 
     func testPongAndReset() {

@@ -11,12 +11,37 @@ phone --Bluetooth LE--> node --ESP-NOW long range--> node --Bluetooth LE--> phon
 | Tab | What it does |
 |---|---|
 | Talk | The main screen. Message thread and a line to type on top; under it three controls: **Speaker** (loudspeaker or earpiece, lights up green while someone is heard), **Hold to talk**, and the red **SOS** button. |
-| Find | Every node the radio hears. For teammates whose phone shares a position: an arrow that points at them, the distance, and how old the position is. For the others: radio signal strength. Tap a teammate for a full-screen arrow. |
+| Find | Three views. **People**: everyone, with an arrow and distance. **Network**: the radio tree (below). **Map**: everyone with a position as pins. Details: every node the radio hears. For teammates whose phone shares a position: an arrow that points at them, the distance, and how old the position is. For the others: radio signal strength. Tap a teammate for a full-screen arrow. |
 | Node | Find and pair a node, rename it, ping the group. |
 
 The SOS button opens the emergency screen. Hold the big button there for 2 seconds: every node
 sounds an alert, gets your position every 2 seconds, and hears your open microphone. Teammates
 calling for help are listed there with their arrow. Fall detection is switched on there too.
+
+## Network tree and exact positions
+
+The Network view draws the radio network as your node sees it:
+
+```
+[Alpha]                      your node
+  Liko (you)   35.658581, 139.745433 ±5 m
+  [Bravo]                    reached directly, 62 % (-81 dBm)
+    Ani        35.660112, 139.747020 ±8 m
+    [Charlie]                not reached directly, through Bravo
+      Budi     35.671904, 139.752377 ±12 m
+  [Echo]                     not reached, silent for 40 s
+```
+
+So you can see at a glance whether your node reaches another one by radio, directly or through a
+relay, or not at all, and where each person on those nodes is. Coordinates are latitude and
+longitude in decimal degrees (WGS84) with the phone's own accuracy estimate; press and hold to copy
+them. A person's page also has **Open in Maps**.
+
+What it is not: a full map of every radio link. Each node only knows whom it hears and through
+which relay; whether Bravo also hears Echo is not shown. A position is exactly as good as that
+phone's GPS (a few metres under open sky, tens of metres indoors), and a node without a phone has
+none. The Map view needs an internet connection for the map picture; without one the pins are still
+placed correctly relative to each other.
 
 ## Sharing a node
 
@@ -117,7 +142,7 @@ cd ios/TalkCore && swift test
 ```
 
 `TalkCore` holds everything that is not UI or hardware: the Bluetooth wire format, the codec, the
-compass maths, SOS bookkeeping, the message thread and the fall detector. It is Foundation-only and its 29 tests also run on Linux. The byte
+compass maths, SOS bookkeeping, the message thread and the fall detector. It is Foundation-only and its 30 tests also run on Linux. The byte
 vectors are the same ones the firmware's host tests check, and the codec test compares against
 hashes produced by the firmware's C++ codec, so the two sides cannot drift apart unnoticed.
 
