@@ -71,14 +71,16 @@ CONFIG_OPUS_PSEUDOSTACK_PSRAM_ONLY=y
 
 # Bluetooth LE link to the phone app (src/ble_link.cpp): NimBLE, peripheral only, up to 3 phones.
 # The S3 has one 2.4 GHz radio: BLE and ESP-NOW take turns (software coexistence).
-# Host memory in PSRAM; internal RAM stays for Wi-Fi/USB. Remove this block to build without
-# the phone link (ble_link.cpp then compiles to empty stubs).
+# Host memory comes from malloc: PSRAM for the larger blocks when the board has it
+# (CONFIG_SPIRAM_USE_MALLOC), internal RAM otherwise. Not "external only": on a board without
+# PSRAM that makes every allocation fail and Bluetooth never starts.
+# Remove this block to build without the phone link (ble_link.cpp then compiles to empty stubs).
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
 CONFIG_BT_NIMBLE_MAX_CONNECTIONS=3
 CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
 CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
-CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_DEFAULT=y
 CONFIG_BT_NIMBLE_NVS_PERSIST=y
 CONFIG_BT_NIMBLE_MAX_BONDS=5
 CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247

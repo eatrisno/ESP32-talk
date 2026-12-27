@@ -666,6 +666,9 @@ void on_sync() {
     }
     s_synced = true;
     advertise();
+    char name[12];
+    board_io::copy_node_name(name, sizeof name);
+    ESP_LOGI(TAG, "advertising as WT-%s: %s", name, ble_gap_adv_active() ? "yes" : "NO (see errors above)");
 }
 
 void on_reset(int reason) {
@@ -966,8 +969,8 @@ void reconcile_sos() {
 void start() {
     s_mic_mtx = xSemaphoreCreateMutex();
     s_mtx = xSemaphoreCreateMutex();
-    if (nimble_port_init() != ESP_OK) {
-        ESP_LOGE(TAG, "Bluetooth did not start: no phone link (the radio still works)");
+    if (esp_err_t err = nimble_port_init(); err != ESP_OK) {
+        ESP_LOGE(TAG, "Bluetooth did not start (%s): no phone link (the radio still works)", esp_err_to_name(err));
         return;
     }
     ble_hs_cfg.reset_cb = on_reset;
