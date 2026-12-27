@@ -1,0 +1,6 @@
+# Xcode and SwiftPM
+xcuserdata/
+DerivedData/
+.build/
+.swiftpm/
+Package.resolved

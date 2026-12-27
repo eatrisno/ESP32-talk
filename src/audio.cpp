@@ -5,8 +5,10 @@
 #include <cstring>
 
 #include "adpcm.hpp"
+#include "ble_link.hpp"
 #include "config.hpp"
 #include "dsp.hpp"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -107,6 +109,7 @@ void mic_task(void*) {
     int peak_blocks = 0;
     wt::AdpcmState enc;  // voicemail recording (stored as ADPCM)
     uint32_t cur_rate = 0;
+    bool cur_usb = true;
     uint8_t voice_id = static_cast<uint8_t>(esp_random());
     uint16_t frame_no = 0;
     bool was_sending = false;
@@ -115,7 +118,10 @@ void mic_task(void*) {
     bool was_ptt_active = false;
     int ptt_lead_mute_frames = 0;
     for (;;) {
-        if (!usb_headset::mic_ready()) {
+        // Microphone: the phone that pressed talk; otherwise the USB headset when one is
+        // streaming; otherwise the linked phone.
+        const bool usb_mic = usb_headset::mic_ready() && !ble_link::phone_talking();
+        if (!usb_mic && !ble_link::mic_ready()) {
             cur_rate = 0;
             if (was_sending) {
                 was_sending = false;
@@ -128,10 +134,11 @@ void mic_task(void*) {
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
-        wt::StreamFormat f = usb_headset::mic_format();
-        if (f.rate != cur_rate) {
+        wt::StreamFormat f = usb_mic ? usb_headset::mic_format() : ble_link::mic_format();
+        if (f.rate != cur_rate || usb_mic != cur_usb) {
             rs.init(f.rate, wt::kVoiceRate);
             cur_rate = f.rate;
+            cur_usb = usb_mic;
             fill = 0;
             pick = wt::StereoPick();
             gate = wt::VoiceGate();
@@ -140,7 +147,7 @@ void mic_task(void*) {
         }
         size_t want = f.frame_bytes() * (f.rate / 100);
         if (want > sizeof raw) want = sizeof raw - sizeof raw % f.frame_bytes();
-        size_t got = usb_headset::mic_read(raw, want, 50);
+        size_t got = usb_mic ? usb_headset::mic_read(raw, want, 50) : ble_link::mic_read(raw, want, 50);
         if (!got) {
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
@@ -216,6 +223,8 @@ void mic_task(void*) {
             s_sending = true;
             if (!flushing) tail_frames_left = kTailFrames;
 
+            // Phones linked to this node hear what its USB headset sends (they may be out of earshot).
+            if (usb_mic && !flushing && !s_loopback) ble_link::monitor(frame);
             wt::VoiceFrame vf = s_enc.encode(frame, voice_id, frame_no++);
             s_stats.enc_max_us = s_enc.max_us();
             s_stats.enc_slow_trips = s_enc.slow_trips();
@@ -252,8 +261,18 @@ void mic_task(void*) {
 void spk_task(void*) {
     static float bus[wt::kFrameSamples];
     static int16_t mix[wt::kFrameSamples], one[wt::kFrameSamples];
-    static int16_t up[wt::kFrameSamples * 13];
-    static uint8_t raw[wt::kFrameSamples * 13 * 8];
+    // Output buffers for the fastest headset format (96 kHz, 8 bytes per frame): 42 KB. From
+    // PSRAM when the board has it; internal RAM is needed by Wi-Fi, USB and Bluetooth.
+    constexpr size_t kUpSamples = wt::kFrameSamples * 13;
+    constexpr size_t kRawBytes = kUpSamples * 8;
+    int16_t* up = static_cast<int16_t*>(
+        heap_caps_malloc_prefer(kUpSamples * sizeof(int16_t), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT));
+    uint8_t* raw = static_cast<uint8_t*>(
+        heap_caps_malloc_prefer(kRawBytes, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT));
+    if (!up || !raw) {
+        ESP_LOGE("audio", "no memory for the speaker buffers: no sound output");
+        vTaskDelete(nullptr);
+    }
     static wt::CodedFrame coded[kMaxTalkers + 1];
     wt::JitterBuffer::Next what[kMaxTalkers + 1];
     uint32_t gen[kMaxTalkers + 1];
@@ -265,13 +284,17 @@ void spk_task(void*) {
         s_streams[0].opus.reset();
     }
     for (;;) {
-        if (!usb_headset::spk_ready()) {
+        // Speaker: the USB headset when one is streaming, otherwise the linked phone.
+        const bool usb_spk = usb_headset::spk_ready();
+        if (!usb_spk && !ble_link::spk_ready()) {
             cur_rate = 0;
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
-        wt::StreamFormat f = usb_headset::spk_format();
-        if (f.rate != cur_rate) {
+        wt::StreamFormat f = usb_spk ? usb_headset::spk_format() : wt::StreamFormat();
+        if (!usb_spk) {
+            cur_rate = 0;  // set the resampler up again when a headset takes over
+        } else if (f.rate != cur_rate) {
             rs.init(wt::kVoiceRate, f.rate);
             cur_rate = f.rate;
         }
@@ -335,8 +358,15 @@ void spk_task(void*) {
         xSemaphoreGive(s_mtx);
         s_receiving = talkers > 0;
         s_stats.talkers = talkers;
-        size_t n = rs.process(mix, wt::kFrameSamples, up, sizeof up / 2);
-        size_t bytes = wt::mono_to_pcm(up, n, f, raw, sizeof raw);
+        if (!usb_spk) {  // 8 kHz frame straight to the phone; the call paces this loop
+            ble_link::spk_frame(mix);
+            continue;
+        }
+        // A headset is playing: linked phones get the same frame as well, so someone with only
+        // a phone keeps hearing the group. The headset write below paces the loop.
+        if (ble_link::spk_ready()) ble_link::spk_frame(mix, false);
+        size_t n = rs.process(mix, wt::kFrameSamples, up, kUpSamples);
+        size_t bytes = wt::mono_to_pcm(up, n, f, raw, kRawBytes);
         // Feed USB speaker in 4 x ~10 ms frame-aligned slices instead of one 40 ms burst
         // to eliminate 25 Hz (40 ms) isochronous FIFO micro-starvation ("helicopter" flutter).
         int64_t t0 = esp_timer_get_time();

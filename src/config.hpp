@@ -24,10 +24,11 @@ constexpr int8_t  kTxPowerQdBm = 84;            // 21 dBm (clamped to 20 dBm / 1
 // Send at Espressif LR 250 kbit/s instead of 6 Mbit/s OFDM. Gives up to ~108 dBm sensitivity
 // (vs -90 dBm on OFDM) for dramatically improved range through obstacles and distance.
 constexpr bool    kLongRange = true;
-// Live voice codec: Opus 12 kbit/s (60 B per 40 ms frame, so frame + its 120 ms-delayed copy fit
-// one packet: ~20% of the air per talker instead of ~44% with ADPCM). false = ADPCM 32 kbit/s
-// (frame and copy then go in separate packets). Opus also falls back to ADPCM by itself if it cannot
-// start or runs too slow (voice_codec.hpp); every node decodes both.
+// Live voice codec: Opus 12 kbit/s (60 B per 40 ms frame). Each packet carries the frame and two
+// earlier frames again (80 and 160 ms old), so a frame survives unless three packets in a row
+// are lost: 204 B of ESP-NOW payload, about 9.6 ms on air at LR 250k, 25 times a second = ~24% of
+// the air per talker. false = ADPCM 32 kbit/s (two packets per frame, ~45%). Opus also falls back
+// to ADPCM by itself if it cannot start or runs too slow (voice_codec.hpp); every node decodes both.
 constexpr bool    kVoiceOpus = true;
 // Default for the adaptive PHY rate. Off = stay on robust LR 250k (voice is broadcast with no
 // ACK/retry, so the controller cannot see voice loss and promoted to faster, shorter-range rates).

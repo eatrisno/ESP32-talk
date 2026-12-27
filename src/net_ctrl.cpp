@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "audio.hpp"
+#include "ble_link.hpp"
 #include "board_io.hpp"
 #include "config.hpp"
 #include "distress.hpp"
@@ -149,6 +150,7 @@ void handle_beacon_or_state(const radio::Rx& rx) {
             else audio::over_ended(id);  // roger beep after the last words, not over them
             ESP_LOGI(TAG, "%s %s", pb.name, now_talk ? "joined" : "left");
         }
+        if (now_talk != was) ble_link::refresh();
     } else if (rx.len >= 1 + 12) {
         char name[12];
         memcpy(name, rx.plain + 1, sizeof(name));
@@ -202,6 +204,7 @@ void handle_pong(const radio::Rx& rx) {
     printf("pong %-11s %3lu ms  %-16s  rssi %d (%d%%)\n",
            name, (unsigned long)(board_io::now_ms() - sent_ms), relay_info,
            rx.rssi, wt::rssi_to_percent(rx.rssi));
+    ble_link::on_pong(rx.hdr.sender, board_io::now_ms() - sent_ms, rx.rssi, rx.hops);
     led::blink(led::Color::Green, 2, 120, 80);
     audio::tone(988, 25, 250);
 }
@@ -521,10 +524,20 @@ void on_rx(const radio::Rx& rx) {
         case wt::MSG_CONFIG:
             handle_config(rx);
             break;
+        case wt::MSG_MEMBER:
+            ble_link::on_member(rx);
+            break;
+        case wt::MSG_TEXT:
+            ble_link::on_text(rx);
+            break;
         default:
             break;
     }
 }
+
+// Set when a node has just come (back) into range: answer with our own beacon at once, so it
+// sees us in the same moment instead of at our next regular beacon.
+static bool s_beacon_now = false;
 
 // Peer presence: announce when a node comes online / drops offline.
 // Offline after kOfflineAfterMs of silence (beacons every 5 s, so ~3 missed); back online as soon
@@ -574,6 +587,7 @@ static void update_presence(uint32_t now) {
         snprintf(fallback, sizeof fallback, "node-%04lx", (unsigned long)(ev_id & 0xFFFF));
     }
     printf("[Presence] %s %s\n", name[0] ? name : fallback, ev == EV_ON ? "ONLINE" : "OFFLINE");
+    if (ev == EV_ON) s_beacon_now = true;
     if (ev == EV_ON) notify_connected(); else notify_disconnected();
 }
 
@@ -657,7 +671,12 @@ void tick(uint32_t now) {
     int pc = radio::peers().count();
     radio::peers_unlock();
 
-    if (pc == 0) beacon_interval = 8000;
+    // Someone from the group is missing (out of range, behind a ridge, switched off): call
+    // every 2 s so that the moment they can hear us again, they do. One beacon is a few
+    // milliseconds on air, so this costs well under 1 %.
+    const bool searching = pairing::count() > 0 && !pairing::all_paired_healthy(now);
+    if (searching) beacon_interval = 2000;
+    else if (pc == 0) beacon_interval = 8000;
     else if (pairing::all_paired_healthy(now)) beacon_interval = 10000;
     else if (s_last_peer_rx_ms != 0 && wt::age_ms(now, s_last_peer_rx_ms) < 10000) beacon_interval = 3000;
 
@@ -666,7 +685,8 @@ void tick(uint32_t now) {
     // already keep us present, so skip the beacon then.
     if (audio::receiving() && beacon_interval < 5000) beacon_interval = 5000;
     static uint32_t last_beacon = 0;
-    if (now - last_beacon >= beacon_interval) {
+    if (s_beacon_now || now - last_beacon >= beacon_interval) {
+        s_beacon_now = false;
         last_beacon = now;
         if (!audio::sending() || audio::loopback()) {  // loopback: nothing of ours is on air
             wt::PiggybackBeacon pb;

@@ -17,6 +17,7 @@
 #include "hid_buttons.hpp"
 #include "jitter.hpp"
 #include "menu_nav.hpp"
+#include "phone_link.hpp"
 #include "mesh.hpp"
 #include "protocol.hpp"
 #include "range_test.hpp"
@@ -313,6 +314,36 @@ void test_jitter_reorders_and_drops_duplicates() {
         TEST_ASSERT_EQUAL_INT16_ARRAY(want, out, kFrameSamples);
     }
     TEST_ASSERT_EQUAL_UINT32(0, jb.lost());
+}
+
+// At the edge of range the signal drops out for a quarter of a second and comes back. What
+// arrives then must be played, not thrown away as if a new over had begun.
+void test_jitter_keeps_what_arrives_after_a_fade() {
+    JitterBuffer jb;
+    uint8_t b[kAdpcmBytes];
+    int16_t out[kFrameSamples];
+    for (uint16_t no = 0; no < 10; no++) {
+        jb.put(frame_payload(1, no, b));
+        jb.pop(out);
+    }
+    while (jb.depth() > 0) TEST_ASSERT_TRUE(jb.pop(out));       // everything received so far is played
+    const uint32_t stream = jb.stream_gen();
+    for (int i = 0; i < 6; i++) TEST_ASSERT_TRUE(jb.pop(out));  // six frames (240 ms) of fade: concealed
+    // the link is back: one packet brings frame 16 and its copies 14 and 12
+    jb.put(frame_payload(1, 16, b));
+    jb.put(frame_payload(1, 14, b));
+    jb.put(frame_payload(1, 12, b));
+    int played = 0, ticks = 0;
+    uint16_t next_no = 17;
+    while (ticks < 12) {                                        // the talker keeps talking
+        TEST_ASSERT_TRUE(jb.pop(out));                          // never falls silent ("over ended")
+        jb.put(frame_payload(1, next_no++, b));
+        ticks++;
+    }
+    TEST_ASSERT_EQUAL_UINT32(stream, jb.stream_gen());          // same stream: nothing was thrown away
+    (void)played;
+    TEST_ASSERT_TRUE(jb.has_frame(static_cast<uint16_t>(next_no - 1)));
+    TEST_ASSERT_TRUE(jb.active());
 }
 
 void test_jitter_prebuffers_then_ends_after_silence() {
@@ -2279,6 +2310,422 @@ void test_menu_inbox_and_prompt_volume() {
     TEST_ASSERT_FALSE(n.active());
 }
 
+// --- phone link (Bluetooth LE to the phone app) ----------------------------------------
+
+// The byte layouts below are the contract with the iOS app (ios/TalkCore has the same vectors).
+void test_phone_commands_parse_and_reject_bad_input() {
+    phone::Command c;
+    const uint8_t hello[] = {0x01, 0x02, 0x01, 0xEE, 0xFF, 0xC0, 0x45, 0x6B, 0x6F};  // version 2, member C0FFEE01, "Eko"
+    TEST_ASSERT_TRUE(phone::read_command(hello, sizeof hello, c));
+    TEST_ASSERT_EQUAL(phone::CMD_HELLO, c.type);
+    TEST_ASSERT_EQUAL(2, c.version);
+    TEST_ASSERT_EQUAL_HEX32(0xC0FFEE01, c.member);
+    TEST_ASSERT_EQUAL_STRING("Eko", c.name);
+    TEST_ASSERT_FALSE(phone::read_command(hello, 6, c));             // no name
+    uint8_t anon[sizeof hello];
+    memcpy(anon, hello, sizeof hello);
+    memset(anon + 2, 0, 4);                                           // member id 0 is "nobody"
+    TEST_ASSERT_FALSE(phone::read_command(anon, sizeof anon, c));
+    const uint8_t hello_long[] = {0x01, 0x02, 1, 0, 0, 0, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '1', '2'};
+    TEST_ASSERT_FALSE(phone::read_command(hello_long, sizeof hello_long, c));
+    TEST_ASSERT_TRUE(phone::read_command(hello_long, sizeof hello_long - 1, c));
+    const uint8_t ptt[] = {0x02, 0x01};
+    TEST_ASSERT_TRUE(phone::read_command(ptt, sizeof ptt, c));
+    TEST_ASSERT_TRUE(c.on);
+    const uint8_t ptt_bad[] = {0x02, 0x02};
+    TEST_ASSERT_FALSE(phone::read_command(ptt_bad, sizeof ptt_bad, c));
+    TEST_ASSERT_FALSE(phone::read_command(ptt, 1, c));
+    // Tokyo Tower: 35.6585805 N, 139.7454329 E, 150 m, accuracy 5 m, heading 123.45 deg
+    const uint8_t pos[] = {0x03, 0x4D, 0x11, 0x41, 0x15, 0xF9, 0x75, 0x4B, 0x53, 0x96, 0x00, 0x05, 0x00, 0x39, 0x30};
+    TEST_ASSERT_TRUE(phone::read_command(pos, sizeof pos, c));
+    TEST_ASSERT_EQUAL_INT32(356585805, c.fix.lat_e7);
+    TEST_ASSERT_EQUAL_INT32(1397454329, c.fix.lon_e7);
+    TEST_ASSERT_EQUAL_INT16(150, c.fix.alt_m);
+    TEST_ASSERT_EQUAL_UINT16(5, c.fix.acc_m);
+    TEST_ASSERT_EQUAL_UINT16(12345, c.fix.heading_cdeg);
+    uint8_t bad[sizeof pos];
+    memcpy(bad, pos, sizeof pos);
+    bad[1] = 0x01; bad[2] = 0xE9; bad[3] = 0xA4; bad[4] = 0x35;  // latitude 90.0000001 deg
+    TEST_ASSERT_FALSE(phone::read_command(bad, sizeof bad, c));
+    memcpy(bad, pos, sizeof pos);
+    bad[13] = 0xA0; bad[14] = 0x8C;  // heading 360.00
+    TEST_ASSERT_FALSE(phone::read_command(bad, sizeof bad, c));
+    bad[13] = 0xFF; bad[14] = 0xFF;  // heading unknown is fine
+    TEST_ASSERT_TRUE(phone::read_command(bad, sizeof bad, c));
+    uint8_t zero[15] = {0x03};       // 0,0 = "no fix" from a phone, never a real position here
+    TEST_ASSERT_FALSE(phone::read_command(zero, sizeof zero, c));
+    const uint8_t name[] = {0x06, 'H', 'u', 't'};
+    TEST_ASSERT_TRUE(phone::read_command(name, sizeof name, c));
+    TEST_ASSERT_EQUAL_STRING("Hut", c.name);
+    const uint8_t name_long[] = {0x06, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '1', '2'};
+    TEST_ASSERT_FALSE(phone::read_command(name_long, sizeof name_long, c));
+    const uint8_t name_ctl[] = {0x06, 'a', 0x0A};
+    TEST_ASSERT_FALSE(phone::read_command(name_ctl, sizeof name_ctl, c));
+    TEST_ASSERT_FALSE(phone::read_command(name, 1, c));
+    const uint8_t unknown[] = {0x7F, 0x00};
+    TEST_ASSERT_FALSE(phone::read_command(unknown, sizeof unknown, c));
+    TEST_ASSERT_FALSE(phone::read_command(nullptr, 0, c));
+}
+
+void test_phone_events_have_the_documented_layout() {
+    uint8_t out[64];
+    phone::NodeState s;
+    s.self_id = 0xA1B2C3D4;
+    s.channel = 13;
+    s.flags = phone::kStateMicOpen | phone::kStateSos | phone::kStateBusy;
+    s.voltage_mv = 3912;
+    s.sos_peer = 0x01020304;
+    strcpy(s.name, "Node-A");
+    TEST_ASSERT_EQUAL(26, phone::write_state(s, out, sizeof out));
+    const uint8_t want_state[26] = {0x81, 0x02, 0xD4, 0xC3, 0xB2, 0xA1, 0x0D, 0x23, 0x48, 0x0F, 0x04, 0x03, 0x02, 0x01, 0x4E, 0x6F, 0x64, 0x65, 0x2D, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_state, out, 26);
+    TEST_ASSERT_EQUAL(0, phone::write_state(s, out, 25));
+
+    phone::PeerInfo p;
+    p.id = 0x11223344;
+    p.flags = phone::kPeerTalking;
+    p.rssi = -87;
+    p.hops = 1;
+    p.age_s = 300;
+    p.voltage_mv = 4100;
+    strcpy(p.name, "Bravo");
+    p.relay = 0x55667788;   // heard through that node
+    TEST_ASSERT_EQUAL(28, phone::write_peer(p, out, sizeof out));
+    const uint8_t want_peer[28] = {0x82, 0x44, 0x33, 0x22, 0x11, 0x01, 0xA9, 0x01, 0x2C, 0x01, 0x04, 0x10, 0x42, 0x72, 0x61, 0x76, 0x6F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x88, 0x77, 0x66, 0x55};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_peer, out, 28);
+    TEST_ASSERT_EQUAL(0, phone::write_peer(p, out, 27));
+    p.hops = 0;             // heard directly: a stale relay id is not passed on
+    phone::write_peer(p, out, sizeof out);
+    const uint8_t no_relay[4] = {0, 0, 0, 0};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(no_relay, out + 24, 4);
+
+    // A person on node 11223344, talking and in distress, no GPS yet
+    phone::MemberInfo m;
+    m.node = 0x11223344;
+    m.member = 0xC0FFEE02;
+    m.flags = phone::kMemberEvtTalking | phone::kMemberEvtSos;
+    m.age_s = 4;
+    strcpy(m.name, "Budi");
+    TEST_ASSERT_EQUAL(24, phone::write_member(m, out, sizeof out));
+    const uint8_t want_member[24] = {0x86, 0x44, 0x33, 0x22, 0x11, 0x02, 0xEE, 0xFF, 0xC0, 0x03, 0x04, 0x00, 0x42, 0x75, 0x64, 0x69, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_member, out, 24);
+    // with a fix (Sydney Opera House: southern and eastern hemisphere), on the phone's own node
+    m.flags = phone::kMemberEvtSos | phone::kMemberEvtFix | phone::kMemberEvtLocal;
+    m.fix.lat_e7 = -338567844;
+    m.fix.lon_e7 = 1512152967;
+    m.fix.alt_m = -3;
+    m.fix.acc_m = 12;
+    m.fix.heading_cdeg = kHeadingUnknown;
+    m.pos_age_s = 7;
+    TEST_ASSERT_EQUAL(40, phone::write_member(m, out, sizeof out));
+    const uint8_t want_fix[40] = {0x86, 0x44, 0x33, 0x22, 0x11, 0x02, 0xEE, 0xFF, 0xC0, 0x0E, 0x04, 0x00, 0x42, 0x75, 0x64, 0x69, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5C, 0xDD, 0xD1, 0xEB, 0x87, 0x9F, 0x21, 0x5A, 0xFD, 0xFF, 0x0C, 0x00, 0xFF, 0xFF, 0x07, 0x00};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_fix, out, 40);
+    TEST_ASSERT_EQUAL(0, phone::write_member(m, out, 39));
+    TEST_ASSERT_EQUAL(5, phone::write_member_gone(0xC0FFEE02, out, sizeof out));
+    const uint8_t want_mgone[5] = {0x87, 0x02, 0xEE, 0xFF, 0xC0};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_mgone, out, 5);
+
+    TEST_ASSERT_EQUAL(5, phone::write_peer_gone(0x11223344, out, sizeof out));
+    const uint8_t want_gone[5] = {0x83, 0x44, 0x33, 0x22, 0x11};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_gone, out, 5);
+    TEST_ASSERT_EQUAL(9, phone::write_pong(0x11223344, 420, -91, 2, out, sizeof out));
+    const uint8_t want_pong[9] = {0x84, 0x44, 0x33, 0x22, 0x11, 0xA4, 0x01, 0xA5, 0x02};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_pong, out, 9);
+}
+
+void test_phone_text_messages_layout_repeats_and_cursors() {
+    // phone -> node
+    const uint8_t cmd[] = {0x07, 0x78, 0x56, 0x34, 0x12, 'O', 'K', ' ', 0xF0, 0x9F, 0x91, 0x8D};  // "OK " + thumbs-up
+    phone::Command c;
+    TEST_ASSERT_TRUE(phone::read_command(cmd, sizeof cmd, c));
+    TEST_ASSERT_EQUAL_HEX32(0x12345678, c.msg_id);
+    TEST_ASSERT_EQUAL(7, c.text_len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(cmd + 5, c.text, 7);
+    TEST_ASSERT_FALSE(phone::read_command(cmd, 5, c));          // no text
+    uint8_t big[5 + kMaxTextBytes + 1] = {0x07};
+    memset(big + 5, 'a', kMaxTextBytes + 1);
+    TEST_ASSERT_TRUE(phone::read_command(big, 5 + kMaxTextBytes, c));
+    TEST_ASSERT_EQUAL(kMaxTextBytes, c.text_len);
+    TEST_ASSERT_FALSE(phone::read_command(big, sizeof big, c));  // one byte too long
+
+    // on air: node A1B2C3D4, member C0FFEE01
+    uint8_t air[kMaxPlainV1];
+    size_t n = phone::write_text_payload(0xA1B2C3D4, 0xC0FFEE01, 0x12345678, cmd + 5, 7, air, sizeof air);
+    const uint8_t want_air[] = {0xD4, 0xC3, 0xB2, 0xA1, 0x01, 0xEE, 0xFF, 0xC0, 0x78, 0x56, 0x34, 0x12, 0x4F, 0x4B, 0x20, 0xF0, 0x9F, 0x91, 0x8D};
+    TEST_ASSERT_EQUAL(sizeof want_air, n);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_air, air, n);
+    TEST_ASSERT_EQUAL(0, phone::write_text_payload(1, 1, 1, cmd + 5, 0, air, sizeof air));
+    TEST_ASSERT_EQUAL(0, phone::write_text_payload(1, 1, 1, big + 5, kMaxTextBytes + 1, air, sizeof air));
+    TEST_ASSERT_EQUAL(kTextHdr + kMaxTextBytes, phone::write_text_payload(1, 1, 1, big + 5, kMaxTextBytes, air, sizeof air));
+    uint32_t sender, member, id;
+    const uint8_t* text;
+    size_t len;
+    TEST_ASSERT_TRUE(phone::read_text_payload(want_air, sizeof want_air, sender, member, id, text, len));
+    TEST_ASSERT_EQUAL_HEX32(0xA1B2C3D4, sender);
+    TEST_ASSERT_EQUAL_HEX32(0xC0FFEE01, member);
+    TEST_ASSERT_EQUAL(7, len);
+    TEST_ASSERT_FALSE(phone::read_text_payload(want_air, kTextHdr, sender, member, id, text, len));
+    TEST_ASSERT_FALSE(phone::read_text_payload(air, kTextHdr + kMaxTextBytes + 1, sender, member, id, text, len));
+
+    // node -> phone
+    uint8_t evt[phone::kMaxEventLen];
+    n = phone::write_text(0xA1B2C3D4, 0xC0FFEE01, 0x12345678, 75, cmd + 5, 7, evt, sizeof evt);
+    const uint8_t want_evt[] = {0x85, 0xD4, 0xC3, 0xB2, 0xA1, 0x01, 0xEE, 0xFF, 0xC0, 0x78, 0x56, 0x34, 0x12, 0x4B, 0x00, 0x4F, 0x4B, 0x20, 0xF0, 0x9F, 0x91, 0x8D};
+    TEST_ASSERT_EQUAL(sizeof want_evt, n);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_evt, evt, n);
+    TEST_ASSERT_EQUAL(phone::kMaxEventLen, phone::write_text(1, 1, 1, 0, big + 5, kMaxTextBytes, evt, sizeof evt));
+    TEST_ASSERT_TRUE(phone::kMinAttMtu <= 185);  // the longest event fits one notification on any iPhone
+
+    // The sender repeats every message three times: it is kept once, also when another message
+    // arrives between the repeats. The same id from another member is another message.
+    phone::TextLog log;
+    TEST_ASSERT_NULL(log.next_after(0));
+    TEST_ASSERT_TRUE(log.add(7, 70, 100, cmd + 5, 7, 1000));
+    TEST_ASSERT_FALSE(log.add(7, 70, 100, cmd + 5, 7, 1400));
+    TEST_ASSERT_TRUE(log.add(7, 71, 100, cmd + 5, 2, 1500));   // second person on the same node
+    TEST_ASSERT_FALSE(log.add(7, 70, 100, cmd + 5, 7, 2200));
+    TEST_ASSERT_FALSE(log.add(0, 70, 5, cmd + 5, 7, 2200));
+    TEST_ASSERT_FALSE(log.add(7, 0, 5, cmd + 5, 7, 2200));
+    TEST_ASSERT_FALSE(log.add(7, 70, 101, cmd + 5, 0, 2200));
+    // Two phones read the same log, each with its own cursor: both get both messages once.
+    uint32_t cur_a = 0, cur_b = 0;
+    const phone::TextLog::Msg* m = log.next_after(cur_a);
+    TEST_ASSERT_EQUAL(70, m->member);
+    TEST_ASSERT_EQUAL(1000, m->rx_ms);
+    cur_a = m->serial;
+    m = log.next_after(cur_a);
+    TEST_ASSERT_EQUAL(71, m->member);
+    TEST_ASSERT_EQUAL(2, m->len);
+    cur_a = m->serial;
+    TEST_ASSERT_NULL(log.next_after(cur_a));
+    TEST_ASSERT_EQUAL(70, log.next_after(cur_b)->member);     // phone B has not moved
+    TEST_ASSERT_EQUAL(cur_a, log.newest());
+    // A phone away for a while gets the newest kKeep messages, in order; older ones are gone.
+    for (uint32_t i = 0; i < 11; i++) TEST_ASSERT_TRUE(log.add(9, 90, 200 + i, cmd + 5, 3, 5000 + i));
+    int got = 0;
+    for (m = log.next_after(cur_b); m; m = log.next_after(cur_b)) {
+        TEST_ASSERT_EQUAL(200 + 3 + got, m->id);
+        cur_b = m->serial;
+        got++;
+    }
+    TEST_ASSERT_EQUAL(phone::TextLog::kKeep, got);
+    TEST_ASSERT_EQUAL(3, static_cast<int>(log.next_after(cur_a)->id) - 200);  // phone A missed 3: its cursor skips ahead
+}
+
+// Data must stay out of the way of voice: announcements slow down when nobody moves, wait
+// while someone is talking, and an SOS overrides both.
+void test_member_announcements_yield_to_voice_and_slow_down_when_still() {
+    phone::BeaconPolicy p;
+    // walking, quiet channel: every 5 s
+    TEST_ASSERT_FALSE(p.due(4900, false, false, true, false));
+    TEST_ASSERT_TRUE(p.due(5000, false, false, true, false));
+    // standing still: every 15 s (a third of the packets)
+    TEST_ASSERT_FALSE(p.due(14000, false, false, false, false));
+    TEST_ASSERT_TRUE(p.due(15000, false, false, false, false));
+    // somebody is talking: wait, even when due and even when "urgent" ...
+    TEST_ASSERT_FALSE(p.due(6000, false, false, true, true));
+    TEST_ASSERT_FALSE(p.due(6000, true, false, true, true));
+    // ... but not for ever: a long conversation must not make people disappear
+    TEST_ASSERT_TRUE(p.due(20000, false, false, false, true));
+    // started talking / just arrived on a quiet channel: at once
+    TEST_ASSERT_TRUE(p.due(100, true, false, false, false));
+    // SOS: every 2 s whatever else is on the air, and at once when it starts
+    TEST_ASSERT_TRUE(p.due(2000, false, true, false, true));
+    TEST_ASSERT_FALSE(p.due(1500, false, true, false, true));
+    TEST_ASSERT_TRUE(p.due(10, true, true, false, true));
+
+    phone::Fix a, b;
+    a.lat_e7 = 356585805; a.lon_e7 = 1397454329;
+    b = a;
+    TEST_ASSERT_FALSE(p.moved(a, b, true, true));
+    b.lat_e7 += 500;                                  // ~5.5 m: GPS noise
+    TEST_ASSERT_FALSE(p.moved(a, b, true, true));
+    b.lat_e7 += 500;                                  // ~11 m
+    TEST_ASSERT_TRUE(p.moved(a, b, true, true));
+    b = a;
+    b.lon_e7 -= 1000;
+    TEST_ASSERT_TRUE(p.moved(a, b, true, true));
+    TEST_ASSERT_TRUE(p.moved(a, a, false, true));     // got a first fix
+    TEST_ASSERT_TRUE(p.moved(a, a, true, false));     // lost it
+    TEST_ASSERT_FALSE(p.moved(a, b, false, false));
+    b.lat_e7 = -900000000; a.lat_e7 = 900000000;      // pole to pole: no overflow
+    TEST_ASSERT_TRUE(p.moved(a, b, true, true));
+
+    // pings: 5 bytes, 0x01 ask / 0x02 answer, then the member they are for
+    const uint8_t ask[] = {0x01, 0x02, 0xEE, 0xFF, 0xC0};
+    uint32_t target = 0;
+    TEST_ASSERT_TRUE(phone::is_ping(ask, sizeof ask, target));
+    TEST_ASSERT_EQUAL_HEX32(0xC0FFEE02, target);
+    const uint8_t answer[] = {0x02, 0x01, 0xEE, 0xFF, 0xC0};
+    TEST_ASSERT_TRUE(phone::is_ping(answer, sizeof answer, target));
+    const uint8_t words[] = {'h', 'e', 'l', 'l', 'o'};   // five letters are words, not a ping
+    TEST_ASSERT_FALSE(phone::is_ping(words, sizeof words, target));
+    TEST_ASSERT_FALSE(phone::is_ping(ask, 4, target));
+    const uint8_t longer[] = {0x01, 1, 2, 3, 4, 5};
+    TEST_ASSERT_FALSE(phone::is_ping(longer, sizeof longer, target));
+    TEST_ASSERT_FALSE(phone::is_ping(nullptr, 5, target));
+}
+
+// A frame written on one side decodes on the other to what the encoder itself reconstructed,
+// and each frame stands alone (the frame before it may be lost).
+void test_phone_audio_frame_round_trip_and_independence() {
+    auto x = tone(8000, 700, 9000, kFrameSamples * 3);
+    AdpcmState enc;
+    uint8_t msg[3][phone::kAudioMsgLen];
+    for (int f = 0; f < 3; f++) {
+        AdpcmState before = enc;
+        uint8_t data[kAdpcmBytes];
+        TEST_ASSERT_EQUAL(kAdpcmBytes, adpcm_encode(&x[f * kFrameSamples], kFrameSamples, data, enc));
+        TEST_ASSERT_EQUAL(164, phone::write_audio(static_cast<uint8_t>(250 + f), before, data, msg[f], sizeof msg[f]));
+    }
+    // only the third frame arrives
+    uint8_t seq;
+    AdpcmState st;
+    const uint8_t* data;
+    TEST_ASSERT_TRUE(phone::read_audio(msg[2], sizeof msg[2], seq, st, data));
+    TEST_ASSERT_EQUAL(252, seq);
+    std::vector<int16_t> y(kFrameSamples);
+    adpcm_decode(data, kAdpcmBytes, y.data(), st);
+    double err = 0, sig = 0;
+    for (size_t i = 0; i < kFrameSamples; i++) {
+        double d = y[i] - x[2 * kFrameSamples + i];
+        err += d * d;
+        sig += static_cast<double>(x[2 * kFrameSamples + i]) * x[2 * kFrameSamples + i];
+    }
+    TEST_ASSERT_TRUE(10 * log10(sig / err) > 20.0);
+    TEST_ASSERT_FALSE(phone::read_audio(msg[2], sizeof msg[2] - 1, seq, st, data));
+    msg[2][3] = 89;  // step index out of the table
+    TEST_ASSERT_FALSE(phone::read_audio(msg[2], sizeof msg[2], seq, st, data));
+}
+
+// Two people on one node are two entries; each keeps its own name, position and SOS.
+void test_member_table_tracks_each_person_separately() {
+    phone::Fix f;
+    f.lat_e7 = 356585805;
+    f.lon_e7 = 1397454329;
+    f.alt_m = 150;
+    f.acc_m = 5;
+    f.heading_cdeg = 12345;
+    MemberPayload eko = phone::to_payload(0xA1B2C3D4, 0xC0FFEE01, "Eko", &f, kMemberSos, 3500);
+    const uint8_t want_air[36] = {0xD4, 0xC3, 0xB2, 0xA1, 0x01, 0xEE, 0xFF, 0xC0, 0x4D, 0x11, 0x41, 0x15, 0xF9, 0x75, 0x4B, 0x53, 0x96, 0x00, 0x05, 0x00, 0x39, 0x30, 0x03, 0x03, 0x45, 0x6B, 0x6F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_air, reinterpret_cast<const uint8_t*>(&eko), 36);
+    TEST_ASSERT_EQUAL(255, phone::to_payload(1, 1, "x", &f, 0, 400000).age_s);
+    MemberPayload budi = phone::to_payload(0xA1B2C3D4, 0xC0FFEE02, "Budi", nullptr, kMemberTalking, 9999);
+    TEST_ASSERT_EQUAL(kMemberTalking, budi.flags);   // no fix: no fix flag, no age
+    TEST_ASSERT_EQUAL(0, budi.age_s);
+    TEST_ASSERT_EQUAL(0, phone::to_payload(1, 1, "x", nullptr, 0xFF, 0).flags & kMemberFix);
+    TEST_ASSERT_EQUAL_STRING("12345678901", phone::to_payload(1, 1, "123456789012345", nullptr, 0, 0).name);
+
+    phone::MemberTable t;
+    TEST_ASSERT_TRUE(t.put(eko, 1000));
+    TEST_ASSERT_TRUE(t.put(budi, 1200));
+    const auto* e = t.find(0xC0FFEE01);
+    TEST_ASSERT_NOT_NULL(e);
+    TEST_ASSERT_EQUAL_STRING("Eko", e->m.name);
+    TEST_ASSERT_EQUAL(3, phone::MemberTable::fix_age_s(*e, 1000));
+    TEST_ASSERT_EQUAL(13, phone::MemberTable::fix_age_s(*e, 11000));
+    TEST_ASSERT_EQUAL(3, phone::MemberTable::fix_age_s(*e, 900));  // clock read a moment earlier
+    TEST_ASSERT_EQUAL(0, t.find(0xC0FFEE02)->m.flags & kMemberFix);
+    TEST_ASSERT_EQUAL_HEX32(0xA1B2C3D4, t.find(0xC0FFEE02)->m.sender);
+    // Eko cancels the SOS and moves; Budi is untouched
+    eko.flags = kMemberFix;
+    eko.lat_e7 += 100;
+    eko.age_s = 0;
+    TEST_ASSERT_TRUE(t.put(eko, 5000));
+    TEST_ASSERT_EQUAL_INT32(356585905, t.find(0xC0FFEE01)->m.lat_e7);
+    TEST_ASSERT_EQUAL(0, t.find(0xC0FFEE01)->m.flags & kMemberSos);
+    TEST_ASSERT_EQUAL(kMemberTalking, t.find(0xC0FFEE02)->m.flags);
+    // invalid announcements are not stored
+    MemberPayload bad = eko;
+    bad.lat_e7 = 900000001;
+    TEST_ASSERT_FALSE(t.put(bad, 5000));
+    bad = eko;
+    bad.lat_e7 = 0; bad.lon_e7 = 0;
+    TEST_ASSERT_FALSE(t.put(bad, 5000));
+    bad.flags = 0;                       // 0,0 without the fix flag is simply "no GPS": fine
+    bad.member = 0x77;
+    TEST_ASSERT_TRUE(t.put(bad, 5000));
+    bad = eko;
+    bad.member = 0;
+    TEST_ASSERT_FALSE(t.put(bad, 5000));
+    bad = eko;
+    bad.sender = 0;
+    TEST_ASSERT_FALSE(t.put(bad, 5000));
+    // a name that fills all 12 bytes is cut, not read past its end
+    bad = eko;
+    bad.member = 0x78;
+    memset(bad.name, 'Z', sizeof bad.name);
+    TEST_ASSERT_TRUE(t.put(bad, 5000));
+    TEST_ASSERT_EQUAL(11, strlen(t.find(0x78)->m.name));
+    // Budi's phone goes quiet: after the limit only Budi is dropped and reported
+    uint32_t gone[4];
+    TEST_ASSERT_EQUAL(0, t.prune(60000, 120000, gone, 4));
+    eko.member = 0xC0FFEE01;
+    t.put(eko, 100000);
+    t.forget(0x77);
+    t.forget(0x78);
+    TEST_ASSERT_EQUAL(1, t.prune(125000, 120000, gone, 4));
+    TEST_ASSERT_EQUAL_HEX32(0xC0FFEE02, gone[0]);
+    TEST_ASSERT_NULL(t.find(0xC0FFEE02));
+    TEST_ASSERT_NOT_NULL(t.find(0xC0FFEE01));
+    // a full table drops whoever was heard longest ago
+    for (uint32_t id = 100; id < 100 + phone::MemberTable::kCap - 1; id++) {
+        eko.member = id;
+        TEST_ASSERT_TRUE(t.put(eko, 130000 + id));
+    }
+    TEST_ASSERT_NOT_NULL(t.find(0xC0FFEE01));
+    eko.member = 999;
+    TEST_ASSERT_TRUE(t.put(eko, 140000));
+    TEST_ASSERT_NULL(t.find(0xC0FFEE01));
+    TEST_ASSERT_NOT_NULL(t.find(999));
+    TEST_ASSERT_NOT_NULL(t.find(100));
+}
+
+// Bursty phone audio comes out as a steady stream: no gap inside an over, silence between
+// overs, and a stalled reader does not leave a growing delay behind.
+void test_phone_mic_buffer_smooths_bursts_and_bounds_delay() {
+    phone::MicBuffer mb;
+    int16_t out[phone::MicBuffer::kChunk];
+    TEST_ASSERT_FALSE(mb.pull(out));
+    TEST_ASSERT_EQUAL(0, out[0]);
+    std::vector<int16_t> frame(kFrameSamples);
+    int16_t next = 1;       // a ramp, so order and continuity can be checked
+    auto push_frame = [&] {
+        for (auto& s : frame) s = next++;
+        mb.push(frame.data(), frame.size());
+    };
+    // One frame is not enough to start (60 ms needed): still silence.
+    push_frame();
+    TEST_ASSERT_FALSE(mb.pull(out));
+    // Frames now arrive two at a time every 80 ms (a slow connection interval), read every 10 ms.
+    push_frame();
+    int16_t expect = 1;
+    int gaps = 0, voiced = 0;
+    for (int tick = 0; tick < 400; tick++) {
+        if (tick % 8 == 0 && tick < 320) { push_frame(); push_frame(); }
+        if (mb.pull(out)) {
+            voiced++;
+            for (int16_t s : out) TEST_ASSERT_EQUAL_INT16(expect++, s);
+        } else if (voiced && tick < 320) {
+            gaps++;
+        }
+    }
+    TEST_ASSERT_EQUAL(0, gaps);
+    TEST_ASSERT_EQUAL(next - 1, expect - 1);     // everything pushed was played, in order
+    TEST_ASSERT_FALSE(mb.pull(out));             // over ended: silence again
+    TEST_ASSERT_EQUAL(0, mb.buffered());
+    TEST_ASSERT_EQUAL(0, mb.dropped());
+    // Reader stalls for a second while the phone keeps sending: the backlog is cut to the
+    // start level, and what plays next is the newest audio.
+    for (int i = 0; i < 25; i++) push_frame();
+    TEST_ASSERT_TRUE(mb.buffered() <= phone::MicBuffer::kMaxSamples);
+    TEST_ASSERT_TRUE(mb.dropped() > 0);
+    TEST_ASSERT_TRUE(mb.pull(out));
+    TEST_ASSERT_TRUE(next - out[0] <= static_cast<int>(phone::MicBuffer::kMaxSamples));
+    mb.reset();
+    TEST_ASSERT_FALSE(mb.pull(out));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_menu_back_goes_up_one_level_and_exits_at_top);
@@ -2299,6 +2746,7 @@ int main() {
     RUN_TEST(test_stereo_mic_one_side_silent_keeps_level);
     RUN_TEST(test_stereo_mic_different_channels_no_switching);
     RUN_TEST(test_jitter_reorders_and_drops_duplicates);
+    RUN_TEST(test_jitter_keeps_what_arrives_after_a_fade);
     RUN_TEST(test_jitter_prebuffers_then_ends_after_silence);
     RUN_TEST(test_jitter_frame_number_wraps);
     RUN_TEST(test_jitter_resync_after_long_gap_prebuffers_again);
@@ -2371,5 +2819,12 @@ int main() {
     RUN_TEST(test_frame_decoder_opus_adpcm_and_concealment);
     RUN_TEST(test_jitter_hands_out_coded_frames_in_order);
     RUN_TEST(test_jitter_adaptive_delay_recovers_losses_with_copies);
+    RUN_TEST(test_phone_commands_parse_and_reject_bad_input);
+    RUN_TEST(test_phone_events_have_the_documented_layout);
+    RUN_TEST(test_phone_text_messages_layout_repeats_and_cursors);
+    RUN_TEST(test_member_announcements_yield_to_voice_and_slow_down_when_still);
+    RUN_TEST(test_phone_audio_frame_round_trip_and_independence);
+    RUN_TEST(test_member_table_tracks_each_person_separately);
+    RUN_TEST(test_phone_mic_buffer_smooths_bursts_and_bounds_delay);
     return UNITY_END();
 }

@@ -3,6 +3,7 @@
 #include <initializer_list>
 
 #include "audio.hpp"
+#include "ble_link.hpp"
 #include "board_io.hpp"
 #include "button.hpp"
 #include "config.hpp"
@@ -66,6 +67,7 @@ void handle_press(wt::Press p, int which) {
                 if (menu::active()) menu::exit(false);
                 ESP_LOGI(TAG, "3 rapid BOOT clicks -> Pairing Mode activated!");
                 pairing::start(0, false);
+                ble_link::open_pairing();  // the same gesture lets a new phone bond
                 return;
             }
         }

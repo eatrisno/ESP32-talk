@@ -1,0 +1,529 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 54;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		1D9B8CA9453C25EF68E52E68 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A26C5F6875E226E078350E4 /* RootView.swift */; };
+		29645F380383E2F7EE2F7244 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = CC42CDB84F5451B619DD8D77 /* Assets.xcassets */; };
+		2E69E2FE583650CE64327739 /* MotionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE42A4D0BE59F8586E5F6E52 /* MotionService.swift */; };
+		35200612ED95867314B9E673 /* LocationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBB304C0162A74EF07354969 /* LocationService.swift */; };
+		36EAE50D78172B761E093981 /* BLEManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65E905763C98227698DA8AC6 /* BLEManager.swift */; };
+		404D61DE7D42106AFB832022 /* LocationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBB304C0162A74EF07354969 /* LocationService.swift */; };
+		42CF0EF57DE8905652DEF2A3 /* NodeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E6D67A3886ED03683D3F008 /* NodeView.swift */; };
+		4D788EEA31F18BF9F66FA464 /* WatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9EC1F87E7EE7A4FF987DF15D /* WatchApp.swift */; };
+		630506D924CB05CE7409B253 /* AudioIO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A2D9E397995AD00595D85E9 /* AudioIO.swift */; };
+		731DA0608016CA8A548AACE6 /* WatchModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8510EE84B2B0F580C3F4412D /* WatchModel.swift */; };
+		73B302DE769D2127A3A7C501 /* ESP32TalkApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CD4EBDC6185836C47BDA579 /* ESP32TalkApp.swift */; };
+		77F98EFC95855497B39A8DE9 /* WatchViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A71BFD0477357762B20701A /* WatchViews.swift */; };
+		797046A89C0604D4174D0B4A /* BLEManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65E905763C98227698DA8AC6 /* BLEManager.swift */; };
+		7CAC73CF2CC20EF98A7F7234 /* TalkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BB0AA45273F6C87D013C549 /* TalkView.swift */; };
+		7CEADF330328D7807C3AC0BC /* TalkCore in Frameworks */ = {isa = PBXBuildFile; productRef = 8A575865CD7DADADCB45260B /* TalkCore */; };
+		A4E43ED5061FA0F0CEE41D1E /* AudioIO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A2D9E397995AD00595D85E9 /* AudioIO.swift */; };
+		AA73379CCF4014F443B39540 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4223C31F9000B739CC38EFBC /* AppModel.swift */; };
+		AB5076B3140F8CEA90DCDC28 /* TeamView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7472BA011841F883553CAF7 /* TeamView.swift */; };
+		AF5093C1B51B48B68486BB5F /* TalkCore in Frameworks */ = {isa = PBXBuildFile; productRef = 818F5410B9AC3EB5DAE8CD7F /* TalkCore */; };
+		BC12421FAC3486B764F214F1 /* RadarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74774867785817132FF8840A /* RadarView.swift */; };
+		CB9CC25A05341EA3F77DCDEC /* NetworkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BCB51B9AB7D1EAEA8CD423E /* NetworkView.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		03824D787E696C9AE1754130 /* ESP32Talk.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ESP32Talk.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		0A2D9E397995AD00595D85E9 /* AudioIO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioIO.swift; sourceTree = "<group>"; };
+		1845A1CD21C1DACC66C0A7E3 /* TalkCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = TalkCore; path = TalkCore; sourceTree = SOURCE_ROOT; };
+		1BB0AA45273F6C87D013C549 /* TalkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkView.swift; sourceTree = "<group>"; };
+		2A2CF9C6C48574785E5CC7ED /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		2CD4EBDC6185836C47BDA579 /* ESP32TalkApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESP32TalkApp.swift; sourceTree = "<group>"; };
+		4223C31F9000B739CC38EFBC /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		649B8D3CA519E787EC8BCAA4 /* ESP32TalkWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ESP32TalkWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		65E905763C98227698DA8AC6 /* BLEManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BLEManager.swift; sourceTree = "<group>"; };
+		6E6D67A3886ED03683D3F008 /* NodeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodeView.swift; sourceTree = "<group>"; };
+		74774867785817132FF8840A /* RadarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RadarView.swift; sourceTree = "<group>"; };
+		7A26C5F6875E226E078350E4 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
+		80D1DC3F1B0FD216BC9B578C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		8510EE84B2B0F580C3F4412D /* WatchModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchModel.swift; sourceTree = "<group>"; };
+		9A71BFD0477357762B20701A /* WatchViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchViews.swift; sourceTree = "<group>"; };
+		9BCB51B9AB7D1EAEA8CD423E /* NetworkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkView.swift; sourceTree = "<group>"; };
+		9EC1F87E7EE7A4FF987DF15D /* WatchApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchApp.swift; sourceTree = "<group>"; };
+		BBB304C0162A74EF07354969 /* LocationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationService.swift; sourceTree = "<group>"; };
+		CC42CDB84F5451B619DD8D77 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		D7472BA011841F883553CAF7 /* TeamView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamView.swift; sourceTree = "<group>"; };
+		DE42A4D0BE59F8586E5F6E52 /* MotionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotionService.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		AD75A0571D78B89BAC3DE6A8 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AF5093C1B51B48B68486BB5F /* TalkCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B8E6C3E9ADEFE7766D5756DC /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7CEADF330328D7807C3AC0BC /* TalkCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		1568C643071912B2CF1FA8A3 /* ESP32TalkWatch */ = {
+			isa = PBXGroup;
+			children = (
+				2A2CF9C6C48574785E5CC7ED /* Info.plist */,
+				9EC1F87E7EE7A4FF987DF15D /* WatchApp.swift */,
+				8510EE84B2B0F580C3F4412D /* WatchModel.swift */,
+				9A71BFD0477357762B20701A /* WatchViews.swift */,
+			);
+			path = ESP32TalkWatch;
+			sourceTree = "<group>";
+		};
+		2C35AF4E64440D8342CD7049 /* ESP32Talk */ = {
+			isa = PBXGroup;
+			children = (
+				4223C31F9000B739CC38EFBC /* AppModel.swift */,
+				CC42CDB84F5451B619DD8D77 /* Assets.xcassets */,
+				0A2D9E397995AD00595D85E9 /* AudioIO.swift */,
+				65E905763C98227698DA8AC6 /* BLEManager.swift */,
+				2CD4EBDC6185836C47BDA579 /* ESP32TalkApp.swift */,
+				80D1DC3F1B0FD216BC9B578C /* Info.plist */,
+				BBB304C0162A74EF07354969 /* LocationService.swift */,
+				DE42A4D0BE59F8586E5F6E52 /* MotionService.swift */,
+				81C81C536E9D6990A52BD0D2 /* Views */,
+			);
+			path = ESP32Talk;
+			sourceTree = "<group>";
+		};
+		81C81C536E9D6990A52BD0D2 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				9BCB51B9AB7D1EAEA8CD423E /* NetworkView.swift */,
+				6E6D67A3886ED03683D3F008 /* NodeView.swift */,
+				74774867785817132FF8840A /* RadarView.swift */,
+				7A26C5F6875E226E078350E4 /* RootView.swift */,
+				1BB0AA45273F6C87D013C549 /* TalkView.swift */,
+				D7472BA011841F883553CAF7 /* TeamView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		CF28DDDBD43B93A43E122511 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				03824D787E696C9AE1754130 /* ESP32Talk.app */,
+				649B8D3CA519E787EC8BCAA4 /* ESP32TalkWatch.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		D2FBC2E5EC38CA46D1701603 = {
+			isa = PBXGroup;
+			children = (
+				2C35AF4E64440D8342CD7049 /* ESP32Talk */,
+				1568C643071912B2CF1FA8A3 /* ESP32TalkWatch */,
+				F9C5E2C46F940FF469C85EE2 /* Packages */,
+				CF28DDDBD43B93A43E122511 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		F9C5E2C46F940FF469C85EE2 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				1845A1CD21C1DACC66C0A7E3 /* TalkCore */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		15CCFD9A299D7A465DE8B665 /* ESP32TalkWatch */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AE1F6ADD8016FB504AAC4B00 /* Build configuration list for PBXNativeTarget "ESP32TalkWatch" */;
+			buildPhases = (
+				D31FE08F6AD649BC748CA9F2 /* Sources */,
+				AD75A0571D78B89BAC3DE6A8 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ESP32TalkWatch;
+			packageProductDependencies = (
+				818F5410B9AC3EB5DAE8CD7F /* TalkCore */,
+			);
+			productName = ESP32TalkWatch;
+			productReference = 649B8D3CA519E787EC8BCAA4 /* ESP32TalkWatch.app */;
+			productType = "com.apple.product-type.application";
+		};
+		1A94DED4F2166E8269F1CA98 /* ESP32Talk */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C5A19C45C3586ECD08D6BD69 /* Build configuration list for PBXNativeTarget "ESP32Talk" */;
+			buildPhases = (
+				1866FC8A587CA614EC001DE1 /* Sources */,
+				79BC743DA0CDA98C0AE64274 /* Resources */,
+				B8E6C3E9ADEFE7766D5756DC /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ESP32Talk;
+			packageProductDependencies = (
+				8A575865CD7DADADCB45260B /* TalkCore */,
+			);
+			productName = ESP32Talk;
+			productReference = 03824D787E696C9AE1754130 /* ESP32Talk.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		B3DD6EEE264F780B473ED8F2 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					15CCFD9A299D7A465DE8B665 = {
+						DevelopmentTeam = 66V696UQ88;
+						ProvisioningStyle = Automatic;
+					};
+					1A94DED4F2166E8269F1CA98 = {
+						DevelopmentTeam = 66V696UQ88;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 649561F316CD27C4BEECA3AD /* Build configuration list for PBXProject "ESP32Talk" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = D2FBC2E5EC38CA46D1701603;
+			packageReferences = (
+				5A7E82BEA0CA3B21852C0C73 /* XCLocalSwiftPackageReference "TalkCore" */,
+			);
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				1A94DED4F2166E8269F1CA98 /* ESP32Talk */,
+				15CCFD9A299D7A465DE8B665 /* ESP32TalkWatch */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		79BC743DA0CDA98C0AE64274 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				29645F380383E2F7EE2F7244 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		1866FC8A587CA614EC001DE1 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA73379CCF4014F443B39540 /* AppModel.swift in Sources */,
+				A4E43ED5061FA0F0CEE41D1E /* AudioIO.swift in Sources */,
+				797046A89C0604D4174D0B4A /* BLEManager.swift in Sources */,
+				73B302DE769D2127A3A7C501 /* ESP32TalkApp.swift in Sources */,
+				35200612ED95867314B9E673 /* LocationService.swift in Sources */,
+				2E69E2FE583650CE64327739 /* MotionService.swift in Sources */,
+				CB9CC25A05341EA3F77DCDEC /* NetworkView.swift in Sources */,
+				42CF0EF57DE8905652DEF2A3 /* NodeView.swift in Sources */,
+				BC12421FAC3486B764F214F1 /* RadarView.swift in Sources */,
+				1D9B8CA9453C25EF68E52E68 /* RootView.swift in Sources */,
+				7CAC73CF2CC20EF98A7F7234 /* TalkView.swift in Sources */,
+				AB5076B3140F8CEA90DCDC28 /* TeamView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D31FE08F6AD649BC748CA9F2 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				630506D924CB05CE7409B253 /* AudioIO.swift in Sources */,
+				36EAE50D78172B761E093981 /* BLEManager.swift in Sources */,
+				404D61DE7D42106AFB832022 /* LocationService.swift in Sources */,
+				4D788EEA31F18BF9F66FA464 /* WatchApp.swift in Sources */,
+				731DA0608016CA8A548AACE6 /* WatchModel.swift in Sources */,
+				77F98EFC95855497B39A8DE9 /* WatchViews.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		0F50FA32952DA829858C344D /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 66V696UQ88;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ESP32TalkWatch/Info.plist;
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.eatrisno.esp32talk.watchapp;
+				PRODUCT_NAME = ESP32TalkWatch;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 4;
+			};
+			name = Release;
+		};
+		3AA2DBC3F644EF8EC952CAD0 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 66V696UQ88;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ESP32Talk/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.eatrisno.esp32talk;
+				PRODUCT_NAME = ESP32Talk;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		45D93DCC913C9B3659F91F5A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 66V696UQ88;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ESP32TalkWatch/Info.plist;
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.eatrisno.esp32talk.watchapp;
+				PRODUCT_NAME = ESP32TalkWatch;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 4;
+			};
+			name = Debug;
+		};
+		6BE344C3560CBD9601E254FC /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 66V696UQ88;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ESP32Talk/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.eatrisno.esp32talk;
+				PRODUCT_NAME = ESP32Talk;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		714D3486D3EA6FA299D940C5 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Debug;
+		};
+		E171BC9C05D5992349698D59 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		649561F316CD27C4BEECA3AD /* Build configuration list for PBXProject "ESP32Talk" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				714D3486D3EA6FA299D940C5 /* Debug */,
+				E171BC9C05D5992349698D59 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AE1F6ADD8016FB504AAC4B00 /* Build configuration list for PBXNativeTarget "ESP32TalkWatch" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				45D93DCC913C9B3659F91F5A /* Debug */,
+				0F50FA32952DA829858C344D /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C5A19C45C3586ECD08D6BD69 /* Build configuration list for PBXNativeTarget "ESP32Talk" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				6BE344C3560CBD9601E254FC /* Debug */,
+				3AA2DBC3F644EF8EC952CAD0 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		5A7E82BEA0CA3B21852C0C73 /* XCLocalSwiftPackageReference "TalkCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = TalkCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		818F5410B9AC3EB5DAE8CD7F /* TalkCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = TalkCore;
+		};
+		8A575865CD7DADADCB45260B /* TalkCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = TalkCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = B3DD6EEE264F780B473ED8F2 /* Project object */;
+}

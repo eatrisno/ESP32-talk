@@ -68,3 +68,41 @@ CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
 CONFIG_OPUS_THREADSAFE_PSEUDOSTACK=y
 CONFIG_OPUS_STATE_PSRAM_ONLY=y
 CONFIG_OPUS_PSEUDOSTACK_PSRAM_ONLY=y
+
+# Bluetooth LE link to the phone app (src/ble_link.cpp): NimBLE, peripheral only, up to 3 phones.
+# The S3 has one 2.4 GHz radio: BLE and ESP-NOW take turns (software coexistence).
+# Host memory comes from malloc: PSRAM for the larger blocks when the board has it
+# (CONFIG_SPIRAM_USE_MALLOC), internal RAM otherwise. Not "external only": on a board without
+# PSRAM that makes every allocation fail and Bluetooth never starts.
+# Remove this block to build without the phone link (ble_link.cpp then compiles to empty stubs).
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=3
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_DEFAULT=y
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+CONFIG_BT_NIMBLE_MAX_BONDS=5
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
+CONFIG_BT_NIMBLE_PINNED_TO_CORE_0=y
+# Handlers run commands (SOS, name change -> NVS), so more than the 4 KB default.
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=6144
+# Buffers for peer/member events and a voice frame to each of three phones (default 12).
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=48
+CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
+CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+# Controller: only what a peripheral for three phones needs (advertising + 3 connections, no
+# scanning, no test mode, no BLE 5 extras). Each of these costs internal RAM.
+CONFIG_BT_CTRL_BLE_MAX_ACT=4
+CONFIG_BT_CTRL_BLE_SCAN=n
+CONFIG_BT_CTRL_DTM_ENABLE=n
+CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n
+# With Bluetooth in, internal RAM is short. Blocks of 4 KB and more go to PSRAM when the board
+# has it (default: only 16 KB and more).
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+
+# Let the Bluetooth controller sleep between its events, so it hands the shared radio back to
+# ESP-NOW instead of holding it while it has nothing to do.
+CONFIG_BT_CTRL_MODEM_SLEEP=y
+CONFIG_BT_CTRL_MODEM_SLEEP_MODE_1=y
+CONFIG_BT_CTRL_LPCLK_SEL_MAIN_XTAL=y

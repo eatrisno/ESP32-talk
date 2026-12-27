@@ -83,6 +83,8 @@ enum MsgType : uint8_t {
     MSG_CONFIG     = 18,  // group-wide PHY rate settings set from any node
     MSG_PAIR_SYNC  = 19,  // authenticated group-roster sync from an already-paired teammate
     MSG_VOICE      = 20,  // live voice: one coded frame + copy of an earlier one (see top)
+    MSG_MEMBER     = 21,  // a person (phone) on a node: name, GPS fix, SOS, talking (MemberPayload)
+    MSG_TEXT       = 22,  // text typed on a phone: sender(4) member(4) msg_id(4) text(1..160, UTF-8)
 };
 
 #pragma pack(push, 1)
@@ -129,6 +131,38 @@ struct DistressPayload {
     uint8_t  active; // 1 = SOS active, 0 = all-clear / cancelled
     char     name[12];
 };
+
+// Text messages are broadcast without ACK, so the sender repeats each one (same msg_id) and
+// receivers drop the repeats (phone::TextLog).
+constexpr size_t kMaxTextBytes = 160;
+constexpr size_t kTextHdr = 12;  // sender(4) member(4) msg_id(4)
+static_assert(kTextHdr + kMaxTextBytes <= kMaxPlainV1, "a text message fits one v1 packet");
+
+// A member is one person: a phone linked to a node. Several phones can share a node, so the
+// person is named by `member` (a number the phone picked once), not by the node. The node
+// broadcasts this for each of its members every few seconds (2 s during that member's SOS),
+// and at once when the member starts or stops talking. Nodes on older firmware ignore the type.
+constexpr uint16_t kHeadingUnknown = 0xFFFF;
+constexpr uint8_t  kMemberSos = 0x01;       // this member's SOS is on
+constexpr uint8_t  kMemberFix = 0x02;       // lat/lon/alt/acc/heading/age_s hold a GPS fix
+constexpr uint8_t  kMemberTalking = 0x04;   // this member holds the node's microphone
+struct MemberPayload {
+    uint32_t sender;        // the node
+    uint32_t member;
+    int32_t  lat_e7;        // degrees * 1e7, WGS84
+    int32_t  lon_e7;
+    int16_t  alt_m;         // metres above sea level
+    uint16_t acc_m;         // horizontal accuracy (radius), metres; 0xFFFF = unknown
+    uint16_t heading_cdeg;  // direction the phone points, 0.01 deg from true north; kHeadingUnknown
+    uint8_t  flags;         // kMember*
+    uint8_t  age_s;         // age of the fix when sent (255 = that or older)
+    char     name[12];
+};
+inline bool position_valid(int32_t lat_e7, int32_t lon_e7) {
+    return lat_e7 >= -900000000 && lat_e7 <= 900000000 &&
+           lon_e7 >= -1800000000 && lon_e7 <= 1800000000 &&
+           !(lat_e7 == 0 && lon_e7 == 0);
+}
 
 struct VoicemailPayload {
     uint32_t vm_id;        // unique token for this voice message
@@ -186,6 +220,7 @@ struct PiggybackBeacon {
 static_assert(sizeof(VoicemailPayload) + 10 <= kMaxPlainV1, "VoicemailPayload within 10 B of v1 frame limit");
 static_assert(sizeof(VoicemailContPayload) + 10 <= kMaxPlainV1, "VoicemailContPayload within 10 B of v1 frame limit");
 static_assert(sizeof(PiggybackBeacon) <= kMaxPlainV1, "PiggybackBeacon exceeds v1 plain size");
+static_assert(sizeof(MemberPayload) == 36, "MemberPayload is 36 bytes on the wire");
 static_assert(sizeof(PairPayload) <= kMaxPlainV1, "PairPayload exceeds v1 plain size");
 static_assert(sizeof(PairSyncPayload) <= kMaxPlainV1, "PairSyncPayload exceeds v1 plain size");
 static_assert(sizeof(VoicemailBatchHeader) != sizeof(VoicemailPayload), "batch header size distinct");

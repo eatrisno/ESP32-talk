@@ -102,6 +102,12 @@ bool has_weak_or_remote_peer();
 
 struct Stats {
     uint32_t tx, rx, relayed, auth_fail, dup, rx_drop, tx_fail, tx_retries, log_drop;
+    // Broadcast frames timed from "handed to the radio" to "sent": how many, their bytes and
+    // their total time. Time per frame shows the real on-air rate (LR 250k is ~4x slower per
+    // byte than 1 Mbit/s).
+    uint32_t tx_timed, tx_timed_bytes, tx_timed_us;
+    uint32_t heard;        // frames of this protocol received at all, before any check
+    uint32_t not_allowed;  // of those, from a node outside the paired group (ignored)
 };
 Stats stats();
 

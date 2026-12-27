@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "audio.hpp"
+#include "ble_link.hpp"
 #include "config.hpp"
 #include "distress.hpp"
 #include "driver/gpio.h"
@@ -244,7 +245,7 @@ void update_led(uint32_t now) {
 
     if (audio::loopback()) led::set(Color::White);
     else if (audio::talking()) led::set(Color::Red);   // solid red = mic open
-    else if (!usb_headset::spk_ready()) led::set(Color::Blue);
+    else if (!usb_headset::spk_ready() && !ble_link::spk_ready()) led::set(Color::Blue);
     else led::set(Color::Off);
 }
 
