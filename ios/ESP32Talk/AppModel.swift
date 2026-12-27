@@ -38,6 +38,10 @@ final class AppModel: ObservableObject {
     @Published var quickTexts: [String] = UserDefaults.standard.stringArray(forKey: "quickTexts") ?? AppModel.defaultQuickTexts {
         didSet { UserDefaults.standard.set(quickTexts, forKey: "quickTexts") }
     }
+    /// Draw the radar, faded, behind the messages on the Talk screen.
+    @Published var radarBehindChat: Bool = UserDefaults.standard.bool(forKey: "radarBehindChat") {
+        didSet { UserDefaults.standard.set(radarBehindChat, forKey: "radarBehindChat") }
+    }
     static let defaultQuickTexts = ["OK", "On my way", "Where are you?", "Come to me", "Wait for me", "Need help"]
     /// Who was buzzed last and what came of it ("Buzzed Budi…", "Budi got your buzz").
     @Published private(set) var buzzNote: String?

@@ -51,6 +51,10 @@ struct NodeView: View {
                             Toggle("Fall detection", isOn: $model.fallDetection)
                         }
                     }
+                    Section(header: Text("Talk screen"),
+                            footer: Text("Shows everyone around you, faded, behind the messages. Needs GPS on both phones.")) {
+                        Toggle("Radar behind the chat", isOn: $model.radarBehindChat)
+                    }
                     Section(header: Text("Quick messages"),
                             footer: Text("Shown above the keyboard on the Talk screen; one tap sends. Keep them short: every letter is radio time.")) {
                         NavigationLink("Edit quick messages (\(model.quickTexts.count))") { QuickTextEditor() }

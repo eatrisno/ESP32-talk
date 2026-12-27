@@ -36,7 +36,7 @@ struct TalkView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 8) {
-                    if model.link.messages.isEmpty {
+                    if model.link.messages.isEmpty && !model.radarBehindChat {
                         Text("No messages yet. Text goes to everyone in range, like your voice.")
                             .font(.footnote)
                             .foregroundColor(.secondary)
@@ -51,6 +51,16 @@ struct TalkView: View {
                 .padding(.horizontal)
                 .padding(.vertical, 8)
             }
+            .background(
+                Group {
+                    if model.radarBehindChat {
+                        RadarDisc(interactive: false)
+                            .opacity(0.45)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+            )
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: model.link.messages.count) { _ in
                 if let last = model.link.messages.last {
