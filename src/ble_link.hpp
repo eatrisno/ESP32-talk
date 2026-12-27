@@ -26,6 +26,8 @@ void start();               // early in app_main, after board_io::init()
 void open();                // once everything else is up: start advertising, accept phones
 void tick(uint32_t now);    // main loop: events to the phone, position broadcasts
 
+// Radio probe only: stop advertising (true) or allow it again (false).
+void probe_hold_adv(bool hold);
 bool connected();           // at least one bonded phone is connected and its link is encrypted
 void open_pairing();        // let a new phone bond for the next two minutes
 void forget_phones();       // delete all bonds and drop the connection

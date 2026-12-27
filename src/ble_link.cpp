@@ -501,6 +501,14 @@ int free_slot() {
     return found;
 }
 
+void advertise();
+}  // namespace
+void probe_hold_adv(bool hold) {
+    s_open = !hold;
+    if (hold) ble_gap_adv_stop();
+    else advertise();
+}
+namespace {
 void advertise() {
     if (!s_synced || !s_open || ble_gap_adv_active() || free_slot() < 0) return;
     struct ble_hs_adv_fields f = {};
@@ -1278,6 +1286,7 @@ void open_pairing() {}
 void forget_phones() {}
 void print_status() { printf("phone link: not built in (CONFIG_BT_NIMBLE_ENABLED)\n"); }
 void on_member(const radio::Rx&) {}
+void probe_hold_adv(bool) {}
 void refresh() {}
 void on_text(const radio::Rx&) {}
 void on_pong(uint32_t, uint32_t, int8_t, uint8_t) {}
