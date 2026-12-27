@@ -8,6 +8,7 @@
 #include "ble_link.hpp"
 #include "config.hpp"
 #include "dsp.hpp"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -257,8 +258,18 @@ void mic_task(void*) {
 void spk_task(void*) {
     static float bus[wt::kFrameSamples];
     static int16_t mix[wt::kFrameSamples], one[wt::kFrameSamples];
-    static int16_t up[wt::kFrameSamples * 13];
-    static uint8_t raw[wt::kFrameSamples * 13 * 8];
+    // Output buffers for the fastest headset format (96 kHz, 8 bytes per frame): 42 KB. From
+    // PSRAM when the board has it; internal RAM is needed by Wi-Fi, USB and Bluetooth.
+    constexpr size_t kUpSamples = wt::kFrameSamples * 13;
+    constexpr size_t kRawBytes = kUpSamples * 8;
+    int16_t* up = static_cast<int16_t*>(
+        heap_caps_malloc_prefer(kUpSamples * sizeof(int16_t), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT));
+    uint8_t* raw = static_cast<uint8_t*>(
+        heap_caps_malloc_prefer(kRawBytes, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT));
+    if (!up || !raw) {
+        ESP_LOGE("audio", "no memory for the speaker buffers: no sound output");
+        vTaskDelete(nullptr);
+    }
     static wt::CodedFrame coded[kMaxTalkers + 1];
     wt::JitterBuffer::Next what[kMaxTalkers + 1];
     uint32_t gen[kMaxTalkers + 1];
@@ -348,8 +359,8 @@ void spk_task(void*) {
             ble_link::spk_frame(mix);
             continue;
         }
-        size_t n = rs.process(mix, wt::kFrameSamples, up, sizeof up / 2);
-        size_t bytes = wt::mono_to_pcm(up, n, f, raw, sizeof raw);
+        size_t n = rs.process(mix, wt::kFrameSamples, up, kUpSamples);
+        size_t bytes = wt::mono_to_pcm(up, n, f, raw, kRawBytes);
         // Feed USB speaker in 4 x ~10 ms frame-aligned slices instead of one 40 ms burst
         // to eliminate 25 Hz (40 ms) isochronous FIFO micro-starvation ("helicopter" flutter).
         int64_t t0 = esp_timer_get_time();

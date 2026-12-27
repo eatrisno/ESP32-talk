@@ -20,7 +20,10 @@
 
 namespace ble_link {
 
-void start();               // after radio::start() and audio::start()
+// Bluetooth is started FIRST, before Wi-Fi, audio and USB: its controller needs one 30 KB block
+// of internal RAM, which is no longer free once the others have taken theirs.
+void start();               // early in app_main, after board_io::init()
+void open();                // once everything else is up: start advertising, accept phones
 void tick(uint32_t now);    // main loop: events to the phone, position broadcasts
 
 bool connected();           // at least one bonded phone is connected and its link is encrypted

@@ -91,3 +91,12 @@ CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=6144
 CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=48
 CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+# Controller: only what a peripheral for three phones needs (advertising + 3 connections, no
+# scanning, no test mode, no BLE 5 extras). Each of these costs internal RAM.
+CONFIG_BT_CTRL_BLE_MAX_ACT=4
+CONFIG_BT_CTRL_BLE_SCAN=n
+CONFIG_BT_CTRL_DTM_ENABLE=n
+CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n
+# With Bluetooth in, internal RAM is short. Blocks of 4 KB and more go to PSRAM when the board
+# has it (default: only 16 KB and more).
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096

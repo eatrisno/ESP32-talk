@@ -43,6 +43,7 @@ extern "C" void app_main() {
     led::set(led::Color::Blue);
     input::init();
     pairing::load();
+    ble_link::start();  // before the radio: see ble_link.hpp
 
     uint8_t ch = cfg::kDefaultChannel;
     uint8_t backup_ch = cfg::kDefaultBackupChannel;
@@ -69,7 +70,7 @@ extern "C" void app_main() {
     audio::start();
     range_walk::init(board_io::nvs_u8("walk", 0) != 0);
     usb_headset::start(input::on_hid_buttons, on_headset_state);
-    ble_link::start();
+    ble_link::open();
     console::start();
 
     char name[12];

@@ -63,6 +63,7 @@ constexpr int      kTextOutbox = 4;
 uint8_t  s_own_addr_type = 0;
 uint16_t s_evt_handle = 0, s_spk_handle = 0;
 volatile bool s_synced = false;
+volatile bool s_open = false;   // the rest of the firmware is up: phones may connect
 volatile uint32_t s_pair_until_ms = 0;
 volatile bool s_pair_open = false;
 
@@ -494,7 +495,7 @@ int free_slot() {
 }
 
 void advertise() {
-    if (!s_synced || ble_gap_adv_active() || free_slot() < 0) return;
+    if (!s_synced || !s_open || ble_gap_adv_active() || free_slot() < 0) return;
     struct ble_hs_adv_fields f = {};
     f.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
     f.uuids128 = &kSvcUuid;
@@ -666,9 +667,6 @@ void on_sync() {
     }
     s_synced = true;
     advertise();
-    char name[12];
-    board_io::copy_node_name(name, sizeof name);
-    ESP_LOGI(TAG, "advertising as WT-%s: %s", name, ble_gap_adv_active() ? "yes" : "NO (see errors above)");
 }
 
 void on_reset(int reason) {
@@ -993,6 +991,17 @@ void start() {
     ESP_LOGI(TAG, "phone link ready (up to %d phones, %d bonded)", kMaxPhones, bond_count());
 }
 
+void open() {
+    if (!s_mtx || s_open) return;
+    s_open = true;
+    for (int i = 0; i < 50 && !s_synced; i++) vTaskDelay(pdMS_TO_TICKS(20));  // host still starting
+    advertise();
+    char name[12];
+    board_io::copy_node_name(name, sizeof name);
+    ESP_LOGI(TAG, "advertising as WT-%s: %s", name,
+             ble_gap_adv_active() ? "yes" : "NO (Bluetooth did not come up, see errors above)");
+}
+
 void tick(uint32_t now) {
     if (!s_mtx) return;
     if (s_pair_open && age_ms(now, s_pair_until_ms) > 0) s_pair_open = false;
@@ -1214,6 +1223,7 @@ void spk_frame(const int16_t* pcm) {
 
 namespace ble_link {
 void start() {}
+void open() {}
 void tick(uint32_t) {}
 bool connected() { return false; }
 void open_pairing() {}
