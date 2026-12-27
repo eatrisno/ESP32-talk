@@ -18,6 +18,7 @@ Host-testable C++17 (no ESP-IDF or FreeRTOS dependencies):
 - `range_test.hpp` — Range test statistics & link margin helpers
 - `voice_link.hpp/.cpp` — `VoiceSender` (one `MSG_VOICE` packet per frame: frame + copies of the frames 2 and 4 back) & `StreamStats` (voice delivery accounting)
 - `plc.hpp/.cpp` — `Plc`: pitch-synchronous loss concealment (ADPCM streams)
+- `phone_link.hpp/.cpp` — Bluetooth wire format to the phone app (commands, events, ADPCM audio frames), `PositionTable` (last GPS fix per peer), `MicBuffer` (bursty phone audio -> steady 10 ms stream)
 - `rate_ctrl.hpp/.cpp`, `airtime.hpp` — PHY rate controller (off by default, stale-link fallback) & measured airtime model
 
 ### Firmware Application (`src/`)
@@ -34,6 +35,7 @@ Host-testable C++17 (no ESP-IDF or FreeRTOS dependencies):
 - `pairing.hpp/.cpp` — 2–5 node static group pairing & Zero-Scan whitelist
 - `range_walk.hpp/.cpp` — 1 Hz Walk Mode acoustic probe + interactive `range` test
 - `voice_test.hpp/.cpp` — `vtest` synthetic voice stream + `vstat` receive statistics (field range test)
+- `ble_link.hpp/.cpp` — NimBLE peripheral for the phone app (`ios/`): GATT service, LE Secure Connections bonding with a pairing window, phone as mic/speaker for `audio.cpp` when no USB headset streams, `MSG_POSITION` broadcast and table, state/peer events to the phone. Stubs without `CONFIG_BT_NIMBLE_ENABLED`
 - `distress.hpp/.cpp` — Emergency SOS beacon & alert chimes
 - `voicemail.hpp/.cpp` — 10 s voice note recording, outbox auto-flush, 3-slot inbox playback
 - `menu.hpp/.cpp` — Voice-prompted settings menu (BOOT button)
@@ -51,6 +53,7 @@ Host-testable C++17 (no ESP-IDF or FreeRTOS dependencies):
 | `uac_host` | 0 | 9 | 4096 | UAC isochronous USB transfers |
 | `usb_ev` | 0 | 6 | 6144 | UAC/HID open, close, error recovery |
 | `hid_host` | 0 | 5 | 4096 | USB HID interrupt reports |
+| `nimble_host` | 0 | (IDF) | 6144 | BLE host: phone commands, phone mic frames (ADPCM decode into `MicBuffer`) |
 | `console` | 0 | 3 | 8192 | UART CLI input & status printing |
 | `vm_send` / `vm_play` | any | 4 | 4096 | Transient voicemail TX / inbox playback workers |
 | `vtest` | 1 | 8 | 8192 | Transient: `vtest` generator (own Opus encoder) |
@@ -62,6 +65,7 @@ need ~4 KB for it. Stack high-water marks are in `s`.
 1. `audio.cpp`: `s_mtx` is a leaf lock (tones, prompts, talkers, loopback).
 2. `radio.cpp`: `s_peers_mtx` is a leaf lock (never call `audio::` or `net_ctrl` locks inside `peers_lock()`).
 3. `board_io.cpp` / `net_ctrl.cpp`: leaf locks (`s_mtx`) around NVS/name/ping state only.
+4. `ble_link.cpp`: `s_mic_mtx` and `s_pos_mtx` are leaf locks; `radio::peers_lock()` is taken and released before `s_pos_mtx`, never inside it.
 
 ## Build & Test
 - **Host unit tests (no hardware needed)**:

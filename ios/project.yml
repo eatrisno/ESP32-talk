@@ -1,0 +1,32 @@
+# XcodeGen project description: `brew install xcodegen && xcodegen` in this folder writes
+# ESP32Talk.xcodeproj. See README.md.
+name: ESP32Talk
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+packages:
+  TalkCore:
+    path: TalkCore
+targets:
+  ESP32Talk:
+    type: application
+    platform: iOS
+    sources:
+      - path: ESP32Talk
+    dependencies:
+      - package: TalkCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.esp32talk
+        PRODUCT_NAME: ESP32Talk
+        INFOPLIST_FILE: ESP32Talk/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: "0.1"

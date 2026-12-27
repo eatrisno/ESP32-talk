@@ -1,0 +1,111 @@
+import SwiftUI
+import TalkCore
+
+struct RootView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var tab = 0
+
+    var body: some View {
+        TabView(selection: $tab) {
+            TalkView()
+                .tabItem { Label("Talk", systemImage: "dot.radiowaves.left.and.right") }
+                .tag(0)
+            TeamView()
+                .tabItem { Label("Find", systemImage: "location.north.circle") }
+                .tag(1)
+            SOSView()
+                .tabItem { Label("SOS", systemImage: "exclamationmark.triangle") }
+                .tag(2)
+            NodeView()
+                .tabItem { Label("Node", systemImage: "antenna.radiowaves.left.and.right") }
+                .tag(3)
+        }
+        .onAppear {
+            if !model.ble.hasSavedNode { tab = 3 }  // first launch: nothing to talk to yet
+        }
+        .alert(item: $model.sosAlert) { alert in
+            Alert(title: Text("SOS from \(alert.name)"),
+                  message: Text("They pressed the emergency button."),
+                  primaryButton: .destructive(Text("Show where")) { tab = 2 },
+                  secondaryButton: .cancel(Text("Later")))
+        }
+    }
+}
+
+/// One line saying whether there is a node to talk through.
+struct LinkBanner: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle().fill(color).frame(width: 10, height: 10)
+            Text(text).font(.subheadline)
+            Spacer()
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+        .background(Color(.secondarySystemBackground))
+    }
+
+    private var color: Color {
+        switch model.ble.status {
+        case .ready: return .green
+        case .connecting, .securing, .scanning: return .orange
+        default: return .red
+        }
+    }
+
+    private var text: String {
+        switch model.ble.status {
+        case .bluetoothOff: return "Bluetooth is off"
+        case .unauthorized: return "Bluetooth is not allowed for this app (Settings)"
+        case .idle: return "No node connected"
+        case .scanning: return "Looking for nodes…"
+        case .connecting(let n): return "Waiting for \(n)…"
+        case .securing(let n): return "Pairing with \(n)…"
+        case .ready(let n):
+            let count = model.link.sorted.filter { $0.online(now: model.now) }.count
+            return "\(n) · channel \(model.node?.channel ?? 0) · \(count) in range"
+        }
+    }
+}
+
+/// An arrow that points at a teammate, with the distance under it.
+struct DirectionArrow: View {
+    let direction: Direction?
+    var size: CGFloat = 44
+
+    var body: some View {
+        Group {
+            if let d = direction, let turn = d.turn, d.reliable {
+                Image(systemName: "location.north.fill")
+                    .resizable()
+                    .scaledToFit()
+                    .rotationEffect(.degrees(turn))
+                    .animation(.easeOut(duration: 0.2), value: turn)
+            } else if direction != nil {
+                // Too close for GPS to tell a direction, or no compass.
+                Image(systemName: "circle.dotted").resizable().scaledToFit()
+            } else {
+                Image(systemName: "location.slash").resizable().scaledToFit().foregroundColor(.secondary)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+struct SignalBars: View {
+    let rssi: Int8
+
+    var body: some View {
+        let bars = Signal.bars(rssi: rssi)
+        HStack(alignment: .bottom, spacing: 2) {
+            ForEach(0..<4, id: \.self) { i in
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(i < bars ? Color.primary : Color.secondary.opacity(0.3))
+                    .frame(width: 4, height: CGFloat(5 + i * 4))
+            }
+        }
+        .accessibilityLabel("Signal \(Signal.percent(rssi: rssi)) percent")
+    }
+}

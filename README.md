@@ -23,6 +23,28 @@ reached through the others (mesh relay, up to 2 hops).
 | Losses | A frame lost on air usually still arrives as the copy in a later packet. One that never arrives is concealed (Opus's own concealment, or pitch repetition for ADPCM). |
 | Security | AES-128-CCM on every frame (encryption and authentication). Replay protection per sender, kept for 10 minutes after the sender goes quiet. |
 
+## Phone app (new, untested on hardware)
+
+`ios/` holds an iPhone app. The phone links to its node over Bluetooth LE and becomes its screen,
+GPS and, when no USB headset is plugged in, its microphone and speaker:
+
+```
+phone --Bluetooth LE--> node --ESP-NOW long range--> node --Bluetooth LE--> phone
+```
+
+| | |
+|---|---|
+| Walkie-talkie | Hold-to-talk button in the app. Voice goes phone -> node as ADPCM, the node sends it on air as Opus like headset voice; the phone hears the node's mix of all talkers, beeps and prompts. |
+| Find | Each phone's GPS position and compass heading are broadcast by its node (`MSG_POSITION`, every 5 s). The app shows an arrow, distance and position age per teammate, and the radio signal strength for nodes without a phone. |
+| Emergency | The app's SOS button switches the node's SOS on (same as 5 clicks on the headset button): alert on every node, open microphone, position every 2 s. A teammate's SOS raises a notification on the phone and shows the arrow to them. |
+
+Build and use: [ios/README.md](ios/README.md). On the firmware side, after pulling this change run
+`pio run -t fullclean` and delete the generated `sdkconfig.esp32s3` once, so the new Bluetooth
+settings in `sdkconfig.defaults` and the new source files are picked up. The link is encrypted (LE Secure Connections,
+bonded). The first phone bonds straight away; later ones only for 2 minutes after three quick BOOT
+clicks or `ble pair`. Pairing is "Just Works" (the node has no screen), so someone next to you could
+pair during that window; outside it a new phone is refused.
+
 ## Hardware
 
 * ESP32-S3 board with native USB and at least 4 MB flash (built for ESP32-S3-DevKitC-1; the image is
@@ -106,6 +128,8 @@ vtest S   stream test voice for S seconds    vstat     voice frames received, de
 simloss N bench: drop N% of received packets  codecbench  time the codec on this chip
 walk      audible signal-zone tone each 1 s  rate X    PHY: 250k (default), 500k, 1m, auto
 log csv   per-packet log (airtime, RSSI)     repeater  forward everything (range extender)
+ble       phone link status          ble pair  let a new phone bond (2 min)
+ble forget  delete all phone bonds
 reboot    restart                    anything else prints this list (h)
 ```
 
@@ -114,7 +138,7 @@ Range design, measured airtime and the field test procedure: [RANGE.md](RANGE.md
 ## Testing
 
 ```bash
-pio test -e native     # 100 host tests (core + driver + voice-quality bench), no hardware
+pio test -e native     # 109 host tests (core + driver + voice-quality bench), no hardware
 pio test -e native -f test_quality -v   # prints the redundancy table (RANGE.md section 4)
 # codec comparison on real speech, ADPCM vs Opus (RANGE.md section 4b); needs one firmware build first
 cmake -S tools/codec_compare -B /tmp/cc && cmake --build /tmp/cc -j && /tmp/cc/codec_compare assets/audio
@@ -163,6 +187,7 @@ lib/wt_core/src/   hardware-free core, built for both the ESP32 and the host tes
   voice_gate    voice detection, pipeline self-test
   voice_link    voice sender (frame + copies 2 and 4 back, one packet), delivery statistics
   plc           pitch-synchronous packet-loss concealment
+  phone_link    Bluetooth wire format to the phone app, position table, phone mic buffer
   rate_ctrl     PHY rate controller (off by default), airtime model (airtime.hpp)
 components/usb_host_uac/  Espressif UAC host driver 1.5.0 + local patches (PATCHES.md)
 src/               ESP-IDF firmware
@@ -172,8 +197,10 @@ src/               ESP-IDF firmware
   codec_bench   codecbench command (Opus timing on the chip)
   radio         ESP-NOW, AES-CCM, priority TX queues, relay
   net_ctrl      packet router, beacons, group config, rate control
+  ble_link      Bluetooth LE (NimBLE) link to the phone app: GATT service, bonding, phone audio
   voice_test    vtest / vstat field test
   led, config, main (buttons, beacons, console)
+ios/               iPhone app (SwiftUI) and TalkCore, its hardware-free Swift package with tests
 test/test_core/    host tests for the core
 test/test_uac/     host tests for the driver patches (rate feedback, alt selection)
 test/test_quality/ voice-quality bench: loss channels x redundancy x concealment
@@ -192,9 +219,37 @@ Live voice is `MSG_VOICE` (type 20): `voice_id frame_no info frame [copy] [copy]
 the codec, the number of copies and their spacing in frames (see `protocol.hpp`). Nodes on the previous v3 firmware ignore it (they
 send `MSG_AUDIO`, which this firmware still plays), so update every node.
 
+`MSG_POSITION` (type 21): `sender(4) lat_e7(4) lon_e7(4) alt_m(2) acc_m(2) heading_cdeg(2) flags(1)
+age_s(1)`, the GPS fix of the phone linked to the sender. Older nodes ignore it (and still relay it).
+The Bluetooth format between phone and node is in `lib/wt_core/src/phone_link.hpp`.
+
+## Phone link: check first on hardware
+
+The phone link compiles (ESP-IDF 5.5, image 1.51 MB of the 2.2 MB slot) and its wire format, position
+table and mic buffer are host-tested, but it has not run on a board. In order of risk:
+
+1. **Range with a phone connected.** The S3 has one 2.4 GHz radio; Bluetooth and ESP-NOW take turns.
+   Espressif lists ESP-NOW reception next to BLE as stable in station mode, but every BLE connection
+   event (each 15-30 ms, longer while voice flows) is time the LR receiver is deaf. Compare `vstat`
+   delivery at the edge of range with and without a phone linked and talking.
+2. **Internal RAM.** The BLE controller takes internal RAM, the scarce resource (the NimBLE host is
+   in PSRAM). Watch `rx-drop` and the heap in `s`.
+3. **Voice quality and delay** phone -> air -> phone: ADPCM, then Opus, then ADPCM again, with a
+   60 ms buffer on each Bluetooth hop on top of the 80-200 ms playout delay.
+4. **Bonding**: first phone, second phone refused outside the window, reconnect after a reboot of
+   either side, `ble forget`.
+
+To build without Bluetooth, remove the "Bluetooth LE link" block at the end of `sdkconfig.defaults`
+(and delete the generated `sdkconfig`); `ble_link.cpp` then compiles to empty stubs.
+
 ## Limits
 
-* The ESP-IDF layer in `src/` is tested on two boards (see RANGE.md), not by host tests.
+* The ESP-IDF layer in `src/` is tested on two boards (see RANGE.md), not by host tests. The phone
+  link (`src/ble_link.cpp`) and the iPhone app have not run on hardware at all.
+* One phone per node at a time, iPhone only. A position is as good as the phone's GPS: indoors it can
+  be tens of metres off, and the app hides the arrow when the error is larger than half the distance.
+* Positions are sent to everyone who has the network key, relays included. There is no per-person
+  switch on the node; turn Location off for the app to stop sharing.
 * One shared key per group. A node that leaks the key lets anyone join. Use your own key and keep it out
   of the repo.
 * 4 simultaneous talkers. A fifth is dropped until one stops. Peer list holds 8 nodes; larger groups still
