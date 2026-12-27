@@ -951,7 +951,10 @@ void send_beacons(uint32_t now) {
             // (with its age) is still worth sending.
             const bool with_fix = p.fix_valid && (p.sos || fix_age <= kFixStaleMs);
             const bool moved = kBeacon.moved(p.beacon_fix, p.fix, p.beacon_had_fix, with_fix);
-            if (kBeacon.due(age_ms(now, p.beacon_ms), p.beacon_now, p.sos, moved, voice && talker != i)) {
+            // The talker's own announcement goes out once, when the over starts (that is how the
+            // others learn who is talking); after that it waits like everyone else's.
+            const bool starting = talker == i && p.beacon_now;
+            if (kBeacon.due(age_ms(now, p.beacon_ms), p.beacon_now, p.sos, moved, voice && !starting)) {
                 uint8_t flags = 0;
                 if (p.sos) flags |= kMemberSos;
                 if (talker == i) flags |= kMemberTalking;

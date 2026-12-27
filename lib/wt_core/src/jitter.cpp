@@ -147,8 +147,22 @@ JitterBuffer::Next JitterBuffer::take(Slot& s, CodedFrame& f) {
 }
 
 JitterBuffer::Next JitterBuffer::missing() {
-    if (++concealed_ > 6) {  // 7 frames (280 ms) with nothing: the over has ended
-        reset(true);
+    if (++concealed_ > 6) {
+        if (dist(newest_, next_) >= 0) {
+            // A fade has just ended: newer frames are already waiting. This used to be taken
+            // for "the over has ended", which threw those frames away and added the start-up
+            // delay again, so a 240 ms fade cost about 440 ms of speech. Jump to the oldest
+            // frame held instead and carry on.
+            while (dist(newest_, next_) >= 0) {
+                const Slot& s = slots_[next_ % kSlots];
+                if (s.full && s.frame_no == next_) break;
+                next_++;
+                lost_++;
+            }
+            concealed_ = 0;
+            return Next::Missing;
+        }
+        reset(true);  // 7 frames (280 ms) with nothing at all: the over has ended
         return Next::Idle;
     }
     return Next::Missing;

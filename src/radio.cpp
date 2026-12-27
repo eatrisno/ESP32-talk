@@ -348,6 +348,9 @@ bool transmit(const uint8_t* frame, size_t len, bool force_broadcast = false, ui
     bool is_audio = has_hdr && (h.type == wt::MSG_VOICE || h.type == wt::MSG_AUDIO);
     bool is_bcast_type = has_hdr &&
         (h.type == wt::MSG_BEACON || h.type == wt::MSG_DISTRESS ||
+         // Member announcements repeat every few seconds anyway. As unicasts they were retried
+         // at 250 kbit/s towards a weak peer in the middle of someone's voice, holding it up.
+         h.type == wt::MSG_MEMBER ||
          h.type == wt::MSG_PAIR_BEACON || h.type == wt::MSG_PAIR_ACK || h.type == wt::MSG_PAIR_SYNC);
     // Real-time audio always uses broadcast (zero hardware ACK stalls) so a missed packet
     // never triggers 7-15x 250kbps hardware retries and backs up live voice.

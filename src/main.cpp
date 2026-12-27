@@ -133,8 +133,8 @@ extern "C" void app_main() {
                 n0 = r.tx_timed; b0 = r.tx_timed_bytes; u0 = r.tx_timed_us;
                 if (n > 0) {
                     unsigned avg_b = b / n, avg_us = u / n;
-                    ESP_LOGW("diag", "air: %lu broadcasts, avg %u B in %u.%u ms (LR 250k ~%u.%u ms, 1 Mbit/s ~%u.%u ms)",
-                             (unsigned long)n, avg_b, avg_us / 1000, (avg_us % 1000) / 100,
+                    ESP_LOGW("diag", "air: rate setting %s; %lu broadcasts, avg %u B in %u.%u ms (LR 250k ~%u.%u ms, 1 Mbit/s ~%u.%u ms)",
+                             radio::rate_mode_str(radio::rate_mode()), (unsigned long)n, avg_b, avg_us / 1000, (avg_us % 1000) / 100,
                              (3100 + 32 * avg_b) / 1000, ((3100 + 32 * avg_b) % 1000) / 100,
                              (400 + 8 * avg_b) / 1000, ((400 + 8 * avg_b) % 1000) / 100);
                 }

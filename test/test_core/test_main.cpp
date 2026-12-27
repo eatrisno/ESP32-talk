@@ -316,6 +316,36 @@ void test_jitter_reorders_and_drops_duplicates() {
     TEST_ASSERT_EQUAL_UINT32(0, jb.lost());
 }
 
+// At the edge of range the signal drops out for a quarter of a second and comes back. What
+// arrives then must be played, not thrown away as if a new over had begun.
+void test_jitter_keeps_what_arrives_after_a_fade() {
+    JitterBuffer jb;
+    uint8_t b[kAdpcmBytes];
+    int16_t out[kFrameSamples];
+    for (uint16_t no = 0; no < 10; no++) {
+        jb.put(frame_payload(1, no, b));
+        jb.pop(out);
+    }
+    while (jb.depth() > 0) TEST_ASSERT_TRUE(jb.pop(out));       // everything received so far is played
+    const uint32_t stream = jb.stream_gen();
+    for (int i = 0; i < 6; i++) TEST_ASSERT_TRUE(jb.pop(out));  // six frames (240 ms) of fade: concealed
+    // the link is back: one packet brings frame 16 and its copies 14 and 12
+    jb.put(frame_payload(1, 16, b));
+    jb.put(frame_payload(1, 14, b));
+    jb.put(frame_payload(1, 12, b));
+    int played = 0, ticks = 0;
+    uint16_t next_no = 17;
+    while (ticks < 12) {                                        // the talker keeps talking
+        TEST_ASSERT_TRUE(jb.pop(out));                          // never falls silent ("over ended")
+        jb.put(frame_payload(1, next_no++, b));
+        ticks++;
+    }
+    TEST_ASSERT_EQUAL_UINT32(stream, jb.stream_gen());          // same stream: nothing was thrown away
+    (void)played;
+    TEST_ASSERT_TRUE(jb.has_frame(static_cast<uint16_t>(next_no - 1)));
+    TEST_ASSERT_TRUE(jb.active());
+}
+
 void test_jitter_prebuffers_then_ends_after_silence() {
     JitterBuffer jb;
     uint8_t b[kAdpcmBytes];
@@ -2716,6 +2746,7 @@ int main() {
     RUN_TEST(test_stereo_mic_one_side_silent_keeps_level);
     RUN_TEST(test_stereo_mic_different_channels_no_switching);
     RUN_TEST(test_jitter_reorders_and_drops_duplicates);
+    RUN_TEST(test_jitter_keeps_what_arrives_after_a_fade);
     RUN_TEST(test_jitter_prebuffers_then_ends_after_silence);
     RUN_TEST(test_jitter_frame_number_wraps);
     RUN_TEST(test_jitter_resync_after_long_gap_prebuffers_again);
