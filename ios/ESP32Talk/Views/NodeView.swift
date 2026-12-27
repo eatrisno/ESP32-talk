@@ -1,7 +1,7 @@
 import SwiftUI
 import TalkCore
 
-/// Choosing, pairing and naming the node this phone talks through.
+/// Settings: your name, the node this phone talks through, fall detection.
 struct NodeView: View {
     @EnvironmentObject var model: AppModel
     @State private var newName = ""
@@ -45,6 +45,12 @@ struct NodeView: View {
                     } else {
                         chooser
                     }
+                    if model.fallDetectionAvailable {
+                        Section(header: Text("Safety"),
+                                footer: Text("While a node is connected, a hard fall followed by about 10 seconds without movement starts a \(AppModel.fallCountdownSeconds)-second countdown with an I'm OK button, then sends your SOS. It can miss a fall (a slow slide has no impact) and a dropped phone looks the same, so treat it as a backup, not a guarantee.")) {
+                            Toggle("Fall detection", isOn: $model.fallDetection)
+                        }
+                    }
                     Section(header: Text("How it connects")) {
                         Text("Your phone talks to one node over Bluetooth. The node carries voice, messages, positions and SOS to the other nodes over long-range radio, and their phones do the same on the other side.")
                         Text("Up to three phones can share one node. Each is its own person in the group; one of them talks at a time.")
@@ -55,7 +61,7 @@ struct NodeView: View {
                 }
                 .listStyle(.insetGrouped)
             }
-            .navigationTitle("Node")
+            .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
         }
         .navigationViewStyle(.stack)

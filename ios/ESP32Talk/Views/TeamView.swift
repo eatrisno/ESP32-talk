@@ -47,6 +47,11 @@ struct TeamView: View {
                             NavigationLink(destination: FinderView(id: mate.id)) {
                                 TeammateRow(mate: mate)
                             }
+                            .swipeActions {
+                                if model.link.isInDistress(mate.id) {
+                                    Button("Dismiss SOS") { model.dismissSOS(mate.id) }
+                                }
+                            }
                         }
                     }
                 }

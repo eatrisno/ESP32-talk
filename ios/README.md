@@ -12,11 +12,12 @@ phone --Bluetooth LE--> node --ESP-NOW long range--> node --Bluetooth LE--> phon
 |---|---|
 | Talk | The main screen. Message thread and a line to type on top; under it three controls: **Speaker** (loudspeaker or earpiece, lights up green while someone is heard), **Hold to talk**, and the red **SOS** button. |
 | Find | Three views. **People**: everyone, with an arrow and distance. **Network**: the radio tree (below). **Map**: everyone with a position as pins. Details: every node the radio hears. For teammates whose phone shares a position: an arrow that points at them, the distance, and how old the position is. For the others: radio signal strength. Tap a teammate for a full-screen arrow. |
-| Node | Find and pair a node, rename it, ping the group. |
+| Settings | Your name, finding and pairing a node, renaming it, ping, fall detection. |
 
-The SOS button opens the emergency screen. Hold the big button there for 2 seconds: every node
-sounds an alert, gets your position every 2 seconds, and hears your open microphone. Teammates
-calling for help are listed there with their arrow. Fall detection is switched on there too.
+**SOS**: hold the red button for 3 seconds (a ring fills while you hold; lifting early does nothing).
+Every node sounds an alert, gets your position every 2 seconds, and hears your open microphone. The
+button then reads OK: hold it 3 seconds again to cancel. Teammates calling for help are listed
+first, in red, on the Find tab; swipe one to dismiss an alert you have seen.
 
 ## Network tree and exact positions
 
@@ -46,7 +47,7 @@ placed correctly relative to each other.
 ## Sharing a node
 
 Up to three phones can link to the same node, for people who stay near it (a car, a tent, a base).
-Each phone has its own name, set on the Node tab, and is listed separately on everyone's Find tab
+Each phone has its own name, set on the Settings tab, and is listed separately on everyone's Find tab
 with its own arrow; a message shows the name of the person who wrote it, and an SOS names the person
 who sent it.
 
@@ -56,7 +57,7 @@ who sent it.
 * If a phone disappears while its SOS is on (out of Bluetooth range, battery dead), the node keeps
   sending that person's alert and last position until they come back and cancel, or someone cancels
   on the node.
-* The first time, the app names you `P-` and four characters; change it on the Node tab.
+* The first time, the app names you `P-` and four characters; change it on the Settings tab.
 
 ## Text messages
 
@@ -70,7 +71,7 @@ kept while the app runs, not across a restart.
 
 ## Fall detection (off by default)
 
-Switch it on in the emergency screen. While a node is connected, the app watches the accelerometer
+Switch it on in the Settings tab. While a node is connected, the app watches the accelerometer
 for a moment of free fall, a hard hit within a second, and then about 10 seconds without movement.
 It then buzzes and counts down 30 seconds on a red full-screen "Did you fall?" with a large
 **I'm OK** button; at zero it switches the SOS on.
@@ -101,7 +102,7 @@ the result.
 ## First connection
 
 1. Flash this firmware on every node (the phone link is new, see the top-level README).
-2. Power the node. Open the app, Node tab, Look for nodes, tap yours (`WT-<name>` on air).
+2. Power the node. Open the app, Settings tab, Look for nodes, tap yours (`WT-<name>` on air).
 3. iOS asks to pair: tap Pair. The node plays a rising double beep when the phone is linked.
 4. Allow microphone, location and notifications when asked.
 

@@ -2,11 +2,12 @@ import SwiftUI
 import TalkCore
 
 /// The main screen: messages on top, a line to type, and the three controls under it:
-/// speaker, push-to-talk, emergency.
+/// speaker, push-to-talk, emergency (hold 3 seconds).
 struct TalkView: View {
     @EnvironmentObject var model: AppModel
-    @Binding var showSOS: Bool
     @State private var draft = ""
+    @State private var sosHolding = false
+    @State private var sosTimer: Timer?
     @FocusState private var typing: Bool
 
     var body: some View {
@@ -98,9 +99,9 @@ struct TalkView: View {
     }
 
     private var status: String {
-        guard model.ble.isReady else { return "Not connected. Choose your node on the Node tab." }
-        if model.sosActive { return "Your SOS is on: your microphone is open to everyone." }
-        if model.nodeSOSByOthers { return "SOS is on at your node. Open Emergency to see who, or to cancel it." }
+        guard model.ble.isReady else { return "Not connected. Choose your node on the Settings tab." }
+        if model.sosActive { return "Your SOS is on: everyone gets your position and hears your microphone. Hold OK 3 seconds to cancel." }
+        if model.nodeSOSByOthers { return "SOS is on at your node. If everyone here is fine, hold the OK button 3 seconds to cancel it." }
         if model.headsetOnNode { return "A USB headset is plugged into the node: talk and listen there." }
         if model.micDenied { return "Microphone access is off (Settings). You can listen and send text." }
         if model.pttHeld { return "You are on air" }
@@ -171,23 +172,70 @@ struct TalkView: View {
         .accessibilityAddTraits(.isButton)
     }
 
+    // Hold for 3 seconds to send the SOS, and again to cancel it. No tap does anything, so a
+    // touch next to the talk button cannot set it off.
+    private static let sosHoldSeconds = 3.0
+
     private var sosButton: some View {
-        let alarm = model.sosActive || model.nodeSOSByOthers || !model.link.inDistress.isEmpty
-        return Button(action: { showSOS = true }) {
-            VStack(spacing: 4) {
-                Text("SOS")
+        let on = model.sosActive || model.nodeSOSByOthers
+        let alarm = on || !model.link.inDistress.isEmpty
+        return VStack(spacing: 4) {
+            ZStack {
+                Circle()
+                    .fill(model.ble.isReady ? Color.red : Color.gray)
+                    .frame(width: 64, height: 64)
+                Circle()
+                    .stroke(Color.red.opacity(alarm ? 0.45 : 0), lineWidth: 5)
+                    .frame(width: 76, height: 76)
+                // fills while the finger is down
+                Circle()
+                    .trim(from: 0, to: sosHolding ? 1 : 0)
+                    .stroke(Color.white, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: 54, height: 54)
+                    .animation(sosHolding ? .linear(duration: Self.sosHoldSeconds) : .easeOut(duration: 0.15),
+                               value: sosHolding)
+                Text(on ? "OK" : "SOS")
                     .font(.system(size: 18, weight: .heavy, design: .rounded))
                     .foregroundColor(.white)
-                    .frame(width: 64, height: 64)
-                    .background(Circle().fill(Color.red))
-                    .overlay(Circle().stroke(Color.red.opacity(alarm ? 0.5 : 0), lineWidth: 6).scaleEffect(1.2))
-                Text(model.sosActive ? "SOS is on" : (model.link.inDistress.isEmpty ? "Emergency" : "Help needed"))
-                    .font(.caption)
-                    .foregroundColor(alarm ? .red : .primary)
             }
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { _ in startSOSHold() }
+                .onEnded { _ in cancelSOSHold() })
+            Text(sosCaption(on: on))
+                .font(.caption)
+                .foregroundColor(alarm ? .red : .primary)
+                .multilineTextAlignment(.center)
         }
-        .accessibilityLabel("Emergency")
-        .accessibilityHint("Opens the SOS screen")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(on ? "Cancel SOS" : "Send SOS")
+        .accessibilityHint("Hold for three seconds")
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private func sosCaption(on: Bool) -> String {
+        if sosHolding { return on ? "Keep holding to cancel" : "Keep holding…" }
+        if model.sosActive { return "SOS on · hold 3 s to cancel" }
+        if model.nodeSOSByOthers { return "Node SOS · hold 3 s to cancel" }
+        return model.link.inDistress.isEmpty ? "Hold 3 s" : "Help needed"
+    }
+
+    private func startSOSHold() {
+        guard !sosHolding, model.ble.isReady else { return }
+        typing = false
+        sosHolding = true
+        let turnOn = !(model.sosActive || model.nodeSOSByOthers)
+        sosTimer = Timer.scheduledTimer(withTimeInterval: Self.sosHoldSeconds, repeats: false) { _ in
+            sosHolding = false
+            sosTimer = nil
+            model.setSOS(turnOn)
+        }
+    }
+
+    private func cancelSOSHold() {
+        sosTimer?.invalidate()
+        sosTimer = nil
+        sosHolding = false
     }
 }
 

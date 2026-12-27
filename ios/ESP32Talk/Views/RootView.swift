@@ -4,28 +4,26 @@ import TalkCore
 struct RootView: View {
     @EnvironmentObject var model: AppModel
     @State private var tab = 0
-    @State private var showSOS = false
 
     var body: some View {
         TabView(selection: $tab) {
-            TalkView(showSOS: $showSOS)
+            TalkView()
                 .tabItem { Label("Talk", systemImage: "dot.radiowaves.left.and.right") }
                 .tag(0)
             TeamView()
                 .tabItem { Label("Find", systemImage: "location.north.circle") }
                 .tag(1)
             NodeView()
-                .tabItem { Label("Node", systemImage: "antenna.radiowaves.left.and.right") }
+                .tabItem { Label("Settings", systemImage: "gearshape") }
                 .tag(2)
         }
         .onAppear {
             if !model.ble.hasSavedNode { tab = 2 }  // first launch: nothing to talk to yet
         }
-        .sheet(isPresented: $showSOS) { SOSView().environmentObject(model) }
         .alert(item: $model.sosAlert) { alert in
             Alert(title: Text("SOS from \(alert.name)"),
                   message: Text("Their emergency alert is on."),
-                  primaryButton: .destructive(Text("Show where")) { showSOS = true },
+                  primaryButton: .destructive(Text("Show where")) { tab = 1 },
                   secondaryButton: .cancel(Text("Later")))
         }
         .fullScreenCover(isPresented: Binding(get: { model.fallCountdown != nil },
