@@ -210,9 +210,10 @@ void release_talk(int i) {
 }
 
 void request_talk(int i) {
-    // One talker per node: the others see "busy" in their STATE. A USB headset or an SOS
-    // (hot mic) also keeps the microphone.
-    if (s_talker != -1 || distress::active() || net_ctrl::ptt_active() || usb_headset::mic_ready()) return;
+    // One talker per node: the others see "busy" in their STATE. An SOS (hot mic) or the
+    // node's own talk button also keeps the microphone. With a USB headset plugged in, a phone
+    // can still talk: the node takes the phone's microphone for that over.
+    if (s_talker != -1 || distress::active() || net_ctrl::ptt_active()) return;
     clear_mic();
     s_talker = i;
     s_last_mic_ms = now_ms();
@@ -503,10 +504,12 @@ int free_slot() {
 
 void advertise();
 }  // namespace
-void probe_hold_adv(bool hold) {
-    s_open = !hold;
-    if (hold) ble_gap_adv_stop();
-    else advertise();
+bool phone_talking() { return s_talker != -1; }
+void audio_counts(uint32_t& mic, uint32_t& bad, uint32_t& spk, uint32_t& fail) {
+    mic = s_mic_frames;
+    bad = s_mic_bad;
+    spk = s_spk_frames;
+    fail = s_spk_fail;
 }
 namespace {
 void advertise() {
@@ -708,7 +711,7 @@ size_t build_state(int i, uint8_t out[phone::kStateLen]) {
     lock();
     const bool my_sos = s_ph[i].sos;
     unlock();
-    if (mic_open && talker == i && !headset) s.flags |= phone::kStateMicOpen;
+    if (mic_open && talker == i) s.flags |= phone::kStateMicOpen;
     if (my_sos) s.flags |= phone::kStateSos;
     if (audio::sending()) s.flags |= phone::kStateSending;
     if (audio::receiving()) s.flags |= phone::kStateReceiving;
@@ -1286,7 +1289,8 @@ void open_pairing() {}
 void forget_phones() {}
 void print_status() { printf("phone link: not built in (CONFIG_BT_NIMBLE_ENABLED)\n"); }
 void on_member(const radio::Rx&) {}
-void probe_hold_adv(bool) {}
+bool phone_talking() { return false; }
+void audio_counts(uint32_t&, uint32_t&, uint32_t&, uint32_t&) {}
 void refresh() {}
 void on_text(const radio::Rx&) {}
 void on_pong(uint32_t, uint32_t, int8_t, uint8_t) {}

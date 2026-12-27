@@ -118,8 +118,9 @@ void mic_task(void*) {
     bool was_ptt_active = false;
     int ptt_lead_mute_frames = 0;
     for (;;) {
-        // Microphone: the USB headset when one is streaming, otherwise the linked phone.
-        const bool usb_mic = usb_headset::mic_ready();
+        // Microphone: the phone that pressed talk; otherwise the USB headset when one is
+        // streaming; otherwise the linked phone.
+        const bool usb_mic = usb_headset::mic_ready() && !ble_link::phone_talking();
         if (!usb_mic && !ble_link::mic_ready()) {
             cur_rate = 0;
             if (was_sending) {

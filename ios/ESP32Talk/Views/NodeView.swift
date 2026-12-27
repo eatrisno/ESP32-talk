@@ -90,7 +90,7 @@ struct NodeView: View {
             if node.voltageMV > 0 {
                 row("Supply", String(format: "%.2f V", Double(node.voltageMV) / 1000))
             }
-            row("Audio", model.headsetOnNode ? "Talk on the node's USB headset, hear here too" : (model.micDenied ? "Phone (listen only)" : "This phone"))
+            row("Audio", model.headsetOnNode ? "This phone, and the node's USB headset" : (model.micDenied ? "Phone (listen only)" : "This phone"))
         }
         Section(header: Text("Rename node"), footer: Text(nameRefused ? "Use 1 to 11 plain letters, digits or symbols." : "The radio's name, shared by everyone linked to it.")) {
             HStack {

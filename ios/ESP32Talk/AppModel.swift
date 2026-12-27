@@ -128,7 +128,7 @@ final class AppModel: ObservableObject {
     func ptt(_ down: Bool) {
         guard down != pttHeld else { return }
         if down {
-            guard ble.isReady, !sosActive, !nodeSOSByOthers, !micBusy, !headsetOnNode, !micDenied else { return }
+            guard ble.isReady, !sosActive, !nodeSOSByOthers, !micBusy, !micDenied else { return }
             pttHeld = true
             pttSince = Date()
             ble.send(.ptt(true))
@@ -269,7 +269,7 @@ final class AppModel: ObservableObject {
             // SOS: follow what it says.
             let open = s.flags.contains(.micOpen)
             if pttHeld && !open && Date().timeIntervalSince(pttSince) > 1 { pttHeld = false }
-            audio.capturing = !s.flags.contains(.headset) && (pttHeld || (open && s.flags.contains(.sos)))
+            audio.capturing = pttHeld || (open && s.flags.contains(.sos))
             updateFallWatch()  // no need to watch while the SOS is already on
             if let want = sosPending, s.flags.contains(.sos) == want || (!want && !s.flags.contains(.nodeSOS)) {
                 sosPending = nil

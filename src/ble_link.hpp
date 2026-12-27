@@ -26,8 +26,11 @@ void start();               // early in app_main, after board_io::init()
 void open();                // once everything else is up: start advertising, accept phones
 void tick(uint32_t now);    // main loop: events to the phone, position broadcasts
 
-// Radio probe only: stop advertising (true) or allow it again (false).
-void probe_hold_adv(bool hold);
+// A phone holds this node's microphone (its talk button, or its SOS).
+bool phone_talking();
+// Voice frames from phones (and how many were malformed) and to phones (and how many the
+// Bluetooth stack refused), since boot.
+void audio_counts(uint32_t& mic, uint32_t& bad, uint32_t& spk, uint32_t& fail);
 bool connected();           // at least one bonded phone is connected and its link is encrypted
 void open_pairing();        // let a new phone bond for the next two minutes
 void forget_phones();       // delete all bonds and drop the connection

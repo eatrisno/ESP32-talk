@@ -155,7 +155,6 @@ struct TalkView: View {
         if let note = model.buzzNote { return note }
         if model.sosActive { return "Your SOS is on: everyone gets your position and hears your microphone. Tap OK three times or hold it to cancel." }
         if model.nodeSOSByOthers { return "SOS is on at your node. If everyone here is fine, tap OK three times or hold it to cancel." }
-        if model.headsetOnNode { return "A USB headset is plugged into the node: talk there. You still hear everyone on this phone." }
         if model.micDenied { return "Microphone access is off (Settings). You can listen and send text." }
         if model.pttHeld { return "You are on air" }
         let talkers = model.link.talking.map { $0.name }
@@ -163,7 +162,8 @@ struct TalkView: View {
         if model.micBusy { return "Someone on your node is talking. Wait for them to finish." }
         if model.node?.flags.contains(.receiving) == true { return "Receiving" }
         let online = model.link.sorted.filter { $0.online(now: model.now) }.map { $0.name }
-        return online.isEmpty ? "Nobody else is in range" : "In range: " + online.joined(separator: ", ")
+        let range = online.isEmpty ? "Nobody else is in range" : "In range: " + online.joined(separator: ", ")
+        return model.headsetOnNode ? range + ". The node also has a USB headset." : range
     }
 
     // MARK: speaker, talk, emergency
@@ -196,8 +196,7 @@ struct TalkView: View {
     }
 
     private var canTalk: Bool {
-        model.ble.isReady && !model.sosActive && !model.nodeSOSByOthers && !model.micBusy && !model.headsetOnNode
-            && !model.micDenied
+        model.ble.isReady && !model.sosActive && !model.nodeSOSByOthers && !model.micBusy && !model.micDenied
     }
 
     // Three ways to talk, as in a meeting app:
