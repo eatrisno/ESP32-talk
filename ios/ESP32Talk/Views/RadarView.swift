@@ -45,10 +45,10 @@ struct RadarView: View {
     }
 
     private func caption(blips: Int) -> String {
-        if model.location.fix == nil { return "Waiting for your GPS position. The radar needs it." }
-        if blips == 0 { return "Nobody has shared a position yet." }
+        if model.location.fix == nil { return "Waiting for your GPS position. Until then only signal-based guesses (dashed squares) can be shown." }
+        if blips == 0 { return "Nobody has shared a position yet. Dashed squares: distance guessed from the radio signal, direction unknown." }
         let up = model.location.heading == nil ? "North is up (no compass)." : "Up is the way your phone points."
-        return up + " Tap someone to buzz them."
+        return up + " Tap someone to buzz them. Dashed squares have no GPS: distance guessed from the signal, direction unknown."
     }
 }
 
@@ -65,11 +65,40 @@ struct RadarDisc: View {
         let direction: Direction
     }
 
+    struct Guess: Identifiable {
+        let id: UInt64
+        let mate: Teammate
+        let distance: Double
+        let angle: Double
+    }
+
+    private func guessView(_ g: Guess) -> some View {
+        VStack(spacing: 1) {
+            RoundedRectangle(cornerRadius: 3)
+                .stroke(style: StrokeStyle(lineWidth: 2, dash: [3, 2]))
+                .frame(width: 14, height: 14)
+            Text(g.mate.name).font(.caption2.weight(.semibold))
+            Text(TeamStrip.distanceText(g.mate, direction: nil)).font(.caption2.monospacedDigit())
+        }
+        .foregroundColor(model.link.isInDistress(g.id) ? .red : .secondary)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(g.mate.name), about \(TeamStrip.distanceText(g.mate, direction: nil)), direction unknown")
+    }
+
     var body: some View {
         let blips: [Blip] = model.link.sorted.filter { $0.online(now: model.now) }.compactMap { mate in
             model.direction(to: mate).map { Blip(id: mate.id, mate: mate, direction: $0) }
         }
-        let scale = Geo.ringScale(for: blips.map { $0.direction.distance }.max() ?? 0)
+        // Nodes (and people) without a position: only the radio signal says roughly how far.
+        // Drawn as hollow squares at that distance; the direction is NOT known, so each keeps a
+        // fixed place on the circle that means nothing.
+        let guesses: [Guess] = model.link.sorted.filter { $0.online(now: model.now) }.compactMap { mate in
+            guard model.direction(to: mate) == nil, let rssi = mate.rssi,
+                  let band = Signal.distanceBand(rssi: rssi) else { return nil }
+            return Guess(id: mate.id, mate: mate, distance: (band.near * band.far).squareRoot(),
+                         angle: Double((mate.id &* 2654435761) % 360))
+        }
+        let scale = Geo.ringScale(for: (blips.map { $0.direction.distance } + guesses.map { $0.distance }).max() ?? 0)
         let heading = model.location.heading ?? 0
         return
 GeometryReader { geo in
@@ -96,6 +125,11 @@ GeometryReader { geo in
                     .foregroundColor(.accentColor)
                     .position(centre)
                     .accessibilityLabel("You")
+                ForEach(guesses) { g in
+                    let p = Geo.radarPoint(distance: g.distance, bearing: g.angle, heading: 0, scale: scale)
+                    guessView(g)
+                        .position(x: centre.x + CGFloat(p.x) * radius, y: centre.y + CGFloat(p.y) * radius)
+                }
                 ForEach(blips) { blip in
                     let p = Geo.radarPoint(distance: blip.direction.distance, bearing: blip.direction.bearing,
                                            heading: heading, scale: scale)
