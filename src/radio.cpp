@@ -364,12 +364,16 @@ void handle_raw(Raw& r) {
     if (!wt::read_header(r.data, r.len, h)) return;
     if (h.ttl == 0) return;          // drop frames with exhausted TTL
     if (h.sender == s_self) return;  // our own frame, relayed back
+    stat_inc(&Stats::heard);
 
     if (h.type != wt::MSG_PAIR_BEACON && h.type != wt::MSG_PAIR_ACK) {
         xSemaphoreTake(s_peers_mtx, portMAX_DELAY);
         bool allowed = s_peers.is_allowed(h.sender);
         xSemaphoreGive(s_peers_mtx);
-        if (!allowed) return;
+        if (!allowed) {
+            stat_inc(&Stats::not_allowed);
+            return;
+        }
     }
     if (h.ttl > wt::kDefaultTtl) {
         h.ttl = wt::kDefaultTtl;
@@ -580,7 +584,11 @@ bool start(uint8_t ch, uint32_t session, RxHandler on_rx) {
     uint8_t proto = cfg::kLongRange ? (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_LR)
                                     : (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
     ESP_ERROR_CHECK(esp_wifi_set_protocol(WIFI_IF_STA, proto));
-    esp_wifi_set_ps(WIFI_PS_NONE);
+    // With Bluetooth already running the driver may refuse "no power save"; say what we got.
+    esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
+    wifi_ps_type_t ps = WIFI_PS_NONE;
+    esp_wifi_get_ps(&ps);
+    ESP_LOGW(TAG, "wifi power save: asked none, got %d (err %d)", static_cast<int>(ps), static_cast<int>(ps_err));
 
     ESP_ERROR_CHECK(esp_now_init());
     uint32_t ver = 1;

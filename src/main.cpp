@@ -96,6 +96,18 @@ extern "C" void app_main() {
         range_walk::tick(now, audio::talking() || audio::sending() || audio::receiving());
         distress::tick(now);
         ble_link::tick(now);
+        // One line every 10 s that says whether the radio hears anything and why not. Printed
+        // as a warning so it shows at the default log level; flash.command keeps it in flash.log.
+        static uint32_t diag_ms = 0;
+        if (now - diag_ms >= 10000) {
+            diag_ms = now;
+            radio::Stats r = radio::stats();
+            ESP_LOGW("diag", "up %lus ch %u paired %u | tx %lu fail %lu | heard %lu other-group %lu bad-key %lu ok %lu dup %lu | phones %d",
+                     (unsigned long)(now / 1000), (unsigned)radio::channel(), (unsigned)pairing::count(),
+                     (unsigned long)r.tx, (unsigned long)r.tx_fail, (unsigned long)r.heard,
+                     (unsigned long)r.not_allowed, (unsigned long)r.auth_fail, (unsigned long)r.rx,
+                     (unsigned long)r.dup, ble_link::connected() ? 1 : 0);
+        }
         pairing::tick(now);
         board_io::update_led(now);
 

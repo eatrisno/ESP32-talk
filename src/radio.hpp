@@ -102,6 +102,8 @@ bool has_weak_or_remote_peer();
 
 struct Stats {
     uint32_t tx, rx, relayed, auth_fail, dup, rx_drop, tx_fail, tx_retries, log_drop;
+    uint32_t heard;        // frames of this protocol received at all, before any check
+    uint32_t not_allowed;  // of those, from a node outside the paired group (ignored)
 };
 Stats stats();
 
