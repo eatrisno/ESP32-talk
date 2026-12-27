@@ -125,6 +125,20 @@ extern "C" void app_main() {
                          (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                          (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
             }
+            {
+                // On-air rate, measured: average time and size of the broadcasts of the last 10 s,
+                // next to what that size should take at LR 250k and at 1 Mbit/s.
+                static uint32_t n0 = 0, b0 = 0, u0 = 0;
+                uint32_t n = r.tx_timed - n0, b = r.tx_timed_bytes - b0, u = r.tx_timed_us - u0;
+                n0 = r.tx_timed; b0 = r.tx_timed_bytes; u0 = r.tx_timed_us;
+                if (n > 0) {
+                    unsigned avg_b = b / n, avg_us = u / n;
+                    ESP_LOGW("diag", "air: %lu broadcasts, avg %u B in %u.%u ms (LR 250k ~%u.%u ms, 1 Mbit/s ~%u.%u ms)",
+                             (unsigned long)n, avg_b, avg_us / 1000, (avg_us % 1000) / 100,
+                             (3100 + 32 * avg_b) / 1000, ((3100 + 32 * avg_b) % 1000) / 100,
+                             (400 + 8 * avg_b) / 1000, ((400 + 8 * avg_b) % 1000) / 100);
+                }
+            }
             ESP_LOGW("diag", "up %lus ch %u | radio tx %lu fail %lu heard %lu ok %lu badkey %lu | voice sent %lu played %lu lost %lu late %lu underrun %lu delay %lums opus %d/%d | phone %d mic %lu bad %lu gaps %lu spk %lu fail %lu",
                      (unsigned long)(now / 1000), (unsigned)radio::channel(), (unsigned long)r.tx,
                      (unsigned long)r.tx_fail, (unsigned long)r.heard, (unsigned long)r.rx, (unsigned long)r.auth_fail,

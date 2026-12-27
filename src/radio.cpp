@@ -107,6 +107,20 @@ inline void stat_inc(uint32_t Stats::*field) {
     portEXIT_CRITICAL(&s_stats_mux);
 }
 
+// The Wi-Fi protocol set that goes with a rate. Long-range rates run LR-only, so no frame can
+// go out at an 802.11b rate; the 1 Mbit/s fallback needs 802.11b back.
+void apply_protocol(RateMode mode) {
+    uint8_t proto = !cfg::kLongRange ? (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N)
+                  : (mode == RATE_1M_L ? (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_LR) : WIFI_PROTOCOL_LR);
+    esp_err_t sta = esp_wifi_set_protocol(WIFI_IF_STA, proto);
+    esp_err_t ap = esp_wifi_set_protocol(WIFI_IF_AP, proto);
+    uint8_t got_sta = 0, got_ap = 0;
+    esp_wifi_get_protocol(WIFI_IF_STA, &got_sta);
+    esp_wifi_get_protocol(WIFI_IF_AP, &got_ap);
+    ESP_LOGW(TAG, "wifi protocol: asked 0x%02x, station 0x%02x (err %d), access point 0x%02x (err %d); 0x08 = LR only",
+             proto, got_sta, static_cast<int>(sta), got_ap, static_cast<int>(ap));
+}
+
 // Voice or high-priority control is waiting: don't hold the radio for an app-level retry.
 bool urgent_tx_waiting() {
     return uxQueueMessagesWaiting(s_txq_high) > 0 || uxQueueMessagesWaiting(s_txq_rt) > 0;
@@ -269,9 +283,18 @@ bool send_espnow(const uint8_t* mac, const uint8_t* frame, size_t len, bool allo
         if (s_tx_done_sem) xSemaphoreTake(s_tx_done_sem, 0);
         s_last_send_status.store(0, std::memory_order_relaxed);
 
+        const int64_t sent_at = esp_timer_get_time();
         esp_err_t e = esp_now_send(mac, frame, len);
         if (e == ESP_OK) {
-            if (s_tx_done_sem) xSemaphoreTake(s_tx_done_sem, pdMS_TO_TICKS(pace_timeout_ms));
+            const bool done = s_tx_done_sem && xSemaphoreTake(s_tx_done_sem, pdMS_TO_TICKS(pace_timeout_ms)) == pdTRUE;
+            if (done && is_bcast) {  // no ACK, no retry: this is preamble + bytes on air (+ waiting for a free channel)
+                const uint32_t us = static_cast<uint32_t>(esp_timer_get_time() - sent_at);
+                portENTER_CRITICAL(&s_stats_mux);
+                s_stats.tx_timed += 1;
+                s_stats.tx_timed_bytes += static_cast<uint32_t>(len);
+                s_stats.tx_timed_us += us;
+                portEXIT_CRITICAL(&s_stats_mux);
+            }
             bool cb_ok = (s_last_send_status.load(std::memory_order_relaxed) == 0);
             if (cb_ok || is_bcast || !allow_retry || urgent_tx_waiting()) {
                 delivered = cb_ok;
@@ -601,10 +624,7 @@ bool start(uint8_t ch, uint32_t session, RxHandler on_rx) {
     ESP_ERROR_CHECK(esp_wifi_start());
     set_channel(ch);
 
-    uint8_t proto = cfg::kLongRange ? (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_LR)
-                                    : (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
-    ESP_ERROR_CHECK(esp_wifi_set_protocol(WIFI_IF_STA, proto));
-    esp_wifi_set_protocol(WIFI_IF_AP, proto);
+    apply_protocol(s_rate_mode);
     // With Bluetooth already running the driver may refuse "no power save"; say what we got.
     esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
     wifi_ps_type_t ps = WIFI_PS_NONE;
@@ -825,6 +845,7 @@ RateMode rate_mode() {
 }
 
 bool set_rate_mode(RateMode mode) {
+    apply_protocol(mode);
     esp_now_rate_config_t rc;
     fill_rate_config(mode, rc);
     esp_err_t err = esp_now_set_peer_rate_config(kBroadcast, &rc);
