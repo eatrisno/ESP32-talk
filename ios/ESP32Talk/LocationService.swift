@@ -14,6 +14,42 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
     private let manager = CLLocationManager()
     private var location: CLLocation?
     private var started = false
+    private var running = false
+
+    /// Standing still for a while (see StillnessDetector). Position reports slow down then.
+    @Published private(set) var still = false
+    private var stillness = StillnessDetector()
+
+    /// Battery saver: coarser GPS while standing still, no compass while the app is not on
+    /// screen, no GPS at all while there is neither a node nor a screen to show it on.
+    var saver = true { didSet { apply() } }
+    /// The app is on screen.
+    var foreground = true { didSet { apply() } }
+    /// A node is linked, so positions are going somewhere.
+    var linked = false { didSet { apply() } }
+    /// An SOS is on (ours or anyone's): everything at full accuracy.
+    var urgent = false { didSet { apply() } }
+
+    private func apply() {
+        guard running else { return }
+        let wanted = !saver || foreground || linked || urgent
+        if wanted {
+            let coarse = saver && still && !urgent
+            manager.desiredAccuracy = coarse ? kCLLocationAccuracyNearestTenMeters : kCLLocationAccuracyBest
+            manager.distanceFilter = coarse ? 10 : 2
+            manager.startUpdatingLocation()
+        } else {
+            manager.stopUpdatingLocation()
+            stillness.reset()
+            still = false
+        }
+        guard CLLocationManager.headingAvailable() else { return }
+        if foreground || !saver {
+            manager.startUpdatingHeading()
+        } else {
+            manager.stopUpdatingHeading()   // nobody is looking at the arrow
+        }
+    }
 
     override init() {
         super.init()
@@ -43,8 +79,8 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
         // in Info.plist, which this app declares).
         manager.allowsBackgroundLocationUpdates = true
         manager.showsBackgroundLocationIndicator = true
-        manager.startUpdatingLocation()
-        if CLLocationManager.headingAvailable() { manager.startUpdatingHeading() }
+        running = true
+        apply()
     }
 
     private func publish() {
@@ -69,6 +105,13 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
         // A negative accuracy means "invalid"; a cached fix from minutes ago is not where we are.
         guard let l = locations.last, l.horizontalAccuracy >= 0, l.timestamp.timeIntervalSinceNow > -15 else { return }
         location = l
+        if let f = Fix(latitude: l.coordinate.latitude, longitude: l.coordinate.longitude) {
+            let nowStill = stillness.update(f, speed: l.speed >= 0 ? l.speed : nil, now: Date())
+            if nowStill != still {
+                still = nowStill
+                apply()
+            }
+        }
         publish()
     }
 

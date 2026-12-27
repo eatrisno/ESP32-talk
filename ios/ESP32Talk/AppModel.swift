@@ -42,6 +42,13 @@ final class AppModel: ObservableObject {
     @Published var radarBehindChat: Bool = UserDefaults.standard.object(forKey: "radarBehindChat") as? Bool ?? true {
         didSet { UserDefaults.standard.set(radarBehindChat, forKey: "radarBehindChat") }
     }
+    /// Coarser GPS while standing still, no compass or GPS when nothing needs them.
+    @Published var batterySaver: Bool = UserDefaults.standard.object(forKey: "batterySaver") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(batterySaver, forKey: "batterySaver")
+            location.saver = batterySaver
+        }
+    }
     static let defaultQuickTexts = ["OK", "On my way", "Where are you?", "Come to me", "Wait for me", "Need help"]
     /// Who was buzzed last and what came of it ("Buzzed Budi…", "Budi got your buzz").
     @Published private(set) var buzzNote: String?
@@ -107,9 +114,21 @@ final class AppModel: ObservableObject {
         location.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
         location.$fix.sink { [weak self] fix in self?.positionChanged(fix) }.store(in: &bag)
 
+        location.saver = batterySaver
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.location.foreground = false
+        }
+        nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.location.foreground = true
+        }
+
         clock = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             self.now = Date()
+            // Standing still: the node hears from us every 10 s instead of every 3.
+            self.throttle.keepAlive = (self.batterySaver && self.location.still && !self.sosActive) ? 10 : 3
+            self.location.urgent = self.sosActive || !self.link.inDistress.isEmpty
             if let fix = self.location.fix { self.positionChanged(fix) }  // keep-alive
             self.tickFallCountdown()
             if self.buzzNote != nil && self.now > self.buzzNoteUntil { self.buzzNote = nil }
@@ -319,6 +338,7 @@ final class AppModel: ObservableObject {
     }
 
     private func linkUp() {
+        location.linked = true
         throttle.reset()
         audio.start { [weak self] granted in self?.micDenied = !granted }
         if let fix = location.fix { positionChanged(fix) }
@@ -326,6 +346,7 @@ final class AppModel: ObservableObject {
     }
 
     private func linkDown() {
+        location.linked = false
         pttHeld = false
         audio.stop()
         link.reset()

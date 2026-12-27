@@ -51,6 +51,10 @@ struct NodeView: View {
                             Toggle("Fall detection", isOn: $model.fallDetection)
                         }
                     }
+                    Section(header: Text("Battery"),
+                            footer: Text("Uses coarser GPS after two minutes without moving and full accuracy again as soon as you move, switches the compass off while the app is not on screen, and stops GPS when no node is connected and the app is closed. An SOS always uses full accuracy.")) {
+                        Toggle("Battery saver", isOn: $model.batterySaver)
+                    }
                     Section(header: Text("Talk screen"),
                             footer: Text("Shows everyone around you behind the messages. The round button next to the status line on the Talk screen switches it too. Needs GPS on both phones.")) {
                         Toggle("Radar behind the chat", isOn: $model.radarBehindChat)
@@ -88,7 +92,8 @@ struct NodeView: View {
             row("Node ID", String(format: "%08X", node.selfID))
             row("Radio channel", "\(node.channel)")
             if node.voltageMV > 0 {
-                row("Supply", String(format: "%.2f V", Double(node.voltageMV) / 1000))
+                row("Node supply", String(format: "%.2f V", Double(node.voltageMV) / 1000)
+                    + (node.voltageMV < 3500 ? "  (low)" : ""))
             }
             row("Audio", model.headsetOnNode ? "This phone, and the node's USB headset" : (model.micDenied ? "Phone (listen only)" : "This phone"))
         }

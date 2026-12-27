@@ -561,6 +561,21 @@ final class LinkModelTests: XCTestCase {
         XCTAssertNil(m.teammate(Teammate.key(member: 2)))
     }
 
+    func testStandingStillIsNoticedAndEndsWithTheFirstMove() {
+        var d = StillnessDetector()
+        let spot = Fix(latitude: 36.7, longitude: 137.8, accuracy: 5)!
+        let wobble = Fix(latitude: 36.70005, longitude: 137.8, accuracy: 5)!     // ~5.5 m: GPS noise
+        let away = Fix(latitude: 36.7003, longitude: 137.8, accuracy: 5)!        // ~33 m
+        XCTAssertFalse(d.update(spot, speed: 0, now: t0))
+        XCTAssertFalse(d.update(wobble, speed: 0.2, now: t0 + 60))
+        XCTAssertTrue(d.update(spot, speed: nil, now: t0 + 121))                 // two minutes on the spot
+        XCTAssertTrue(d.update(wobble, speed: 0, now: t0 + 300))
+        XCTAssertFalse(d.update(wobble, speed: 4, now: t0 + 301))                // riding off: speed says so at once
+        XCTAssertFalse(d.update(away, speed: nil, now: t0 + 310))                // or the distance does
+        XCTAssertFalse(d.update(away, speed: 0, now: t0 + 400))                  // counts again from the new place
+        XCTAssertTrue(d.update(away, speed: 0, now: t0 + 431))
+    }
+
     func testPongAndReset() {
         var m = LinkModel()
         _ = m.apply(.peer(PeerInfo(id: nodeB, name: "Car")), now: t0)

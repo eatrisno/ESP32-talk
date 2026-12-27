@@ -394,6 +394,35 @@ public struct LinkModel {
 
 /// Decides when the phone's position is worth sending to the node: at once when it moved or
 /// turned, and every few seconds anyway so the node knows the fix is still current.
+/// Decides when this phone is standing still (a lift queue, lunch, waiting for the others), so
+/// GPS and position reports can slow down and speed up again the moment it moves.
+public struct StillnessDetector {
+    public var afterSeconds: TimeInterval = 120
+    public var moveMetres: Double = 20       // beyond GPS wobble
+    public var movingSpeed: Double = 1.5     // m/s: a slow walk
+
+    private var anchor: Fix?
+    private var since: Date?
+
+    public init() {}
+
+    /// Feed every position; `speed` in m/s when the phone reports one. True while still.
+    public mutating func update(_ fix: Fix, speed: Double?, now: Date) -> Bool {
+        let moved = anchor.map { Geo.distance(from: $0, to: fix) >= moveMetres } ?? true
+        if moved || (speed ?? 0) >= movingSpeed {
+            anchor = fix
+            since = now
+            return false
+        }
+        return now.timeIntervalSince(since ?? now) >= afterSeconds
+    }
+
+    public mutating func reset() {
+        anchor = nil
+        since = nil
+    }
+}
+
 public struct PositionThrottle {
     public var minInterval: TimeInterval = 1
     public var keepAlive: TimeInterval = 3
