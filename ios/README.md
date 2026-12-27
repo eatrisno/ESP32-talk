@@ -62,19 +62,16 @@ You need a Mac with Xcode 15 or newer and an iPhone on iOS 16 or newer. Bluetoot
 the simulator, so run it on a real phone.
 
 ```bash
-brew install xcodegen
-cd ios
-xcodegen                    # writes ESP32Talk.xcodeproj from project.yml
-open ESP32Talk.xcodeproj
+open ios/ESP32Talk.xcodeproj
 ```
 
 In Xcode: select the ESP32Talk target, Signing & Capabilities, choose your team, and change the
 bundle identifier from `com.example.esp32talk` to one of your own. Then Run. A free Apple ID is
 enough for your own phone (the app then expires after 7 days and must be run again from Xcode).
 
-Without XcodeGen: create a new iOS App project (SwiftUI) named ESP32Talk, delete the generated
-Swift files, drag in the `ESP32Talk` folder, add `TalkCore` with File > Add Package Dependencies >
-Add Local, and set the target's Info.plist File to `ESP32Talk/Info.plist`.
+The project file is generated from `project.yml` with [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+After adding or removing source files, run `xcodegen` in `ios/` (`brew install xcodegen`) and commit
+the result.
 
 ## First connection
 
