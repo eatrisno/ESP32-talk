@@ -4,30 +4,33 @@ import TalkCore
 struct RootView: View {
     @EnvironmentObject var model: AppModel
     @State private var tab = 0
+    @State private var showSOS = false
 
     var body: some View {
         TabView(selection: $tab) {
-            TalkView()
+            TalkView(showSOS: $showSOS)
                 .tabItem { Label("Talk", systemImage: "dot.radiowaves.left.and.right") }
                 .tag(0)
             TeamView()
                 .tabItem { Label("Find", systemImage: "location.north.circle") }
                 .tag(1)
-            SOSView()
-                .tabItem { Label("SOS", systemImage: "exclamationmark.triangle") }
-                .tag(2)
             NodeView()
                 .tabItem { Label("Node", systemImage: "antenna.radiowaves.left.and.right") }
-                .tag(3)
+                .tag(2)
         }
         .onAppear {
-            if !model.ble.hasSavedNode { tab = 3 }  // first launch: nothing to talk to yet
+            if !model.ble.hasSavedNode { tab = 2 }  // first launch: nothing to talk to yet
         }
+        .sheet(isPresented: $showSOS) { SOSView().environmentObject(model) }
         .alert(item: $model.sosAlert) { alert in
             Alert(title: Text("SOS from \(alert.name)"),
-                  message: Text("They pressed the emergency button."),
-                  primaryButton: .destructive(Text("Show where")) { tab = 2 },
+                  message: Text("Their emergency alert is on."),
+                  primaryButton: .destructive(Text("Show where")) { showSOS = true },
                   secondaryButton: .cancel(Text("Later")))
+        }
+        .fullScreenCover(isPresented: Binding(get: { model.fallCountdown != nil },
+                                              set: { if !$0 { model.cancelFallCountdown() } })) {
+            FallCountdownView().environmentObject(model)
         }
     }
 }
@@ -107,5 +110,44 @@ struct SignalBars: View {
             }
         }
         .accessibilityLabel("Signal \(Signal.percent(rssi: rssi)) percent")
+    }
+}
+
+/// Shown when the phone thinks its owner fell: the SOS goes out unless they say they are fine.
+struct FallCountdownView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        ZStack {
+            Color.red.ignoresSafeArea()
+            VStack(spacing: 24) {
+                Spacer()
+                Text("Did you fall?")
+                    .font(.largeTitle.weight(.bold))
+                Text("\(model.fallCountdown ?? 0)")
+                    .font(.system(size: 120, weight: .heavy, design: .rounded))
+                    .monospacedDigit()
+                Text("SOS goes out to your group when this reaches zero.")
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+                Spacer()
+                Button(action: { model.cancelFallCountdown() }) {
+                    Text("I'm OK")
+                        .font(.title.weight(.bold))
+                        .foregroundColor(.red)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
+                        .background(Color.white)
+                        .cornerRadius(20)
+                }
+                .padding(.horizontal)
+                Button("Send SOS now") {
+                    model.cancelFallCountdown()
+                    model.setSOS(true)
+                }
+                .padding(.bottom, 24)
+            }
+            .foregroundColor(.white)
+        }
     }
 }

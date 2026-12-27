@@ -1,32 +1,142 @@
 import SwiftUI
 import TalkCore
 
+/// The main screen: messages on top, a line to type, and the three controls under it:
+/// speaker, push-to-talk, emergency.
 struct TalkView: View {
     @EnvironmentObject var model: AppModel
+    @Binding var showSOS: Bool
+    @State private var draft = ""
+    @FocusState private var typing: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             LinkBanner()
-            Spacer()
-            Text(headline)
-                .font(.title2.weight(.semibold))
-                .multilineTextAlignment(.center)
+            thread
+            statusLine
+            composer
+            Divider()
+            controls
+        }
+    }
+
+    // MARK: messages
+
+    private var thread: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    if model.link.messages.isEmpty {
+                        Text("No messages yet. Text goes to everyone in range, like your voice.")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.top, 40)
+                            .padding(.horizontal)
+                    }
+                    ForEach(model.link.messages) { message in
+                        MessageBubble(message: message).id(message.id)
+                    }
+                }
                 .padding(.horizontal)
-            Text(detail)
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal)
-                .padding(.top, 4)
-            Spacer()
-            talkButton
-            Text(hint)
-                .font(.footnote)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-                .padding()
+                .padding(.vertical, 8)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: model.link.messages.count) { _ in
+                if let last = model.link.messages.last {
+                    withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                }
+            }
+        }
+    }
+
+    private var composer: some View {
+        let bytes = Wire.textBytes(draft.trimmingCharacters(in: .whitespacesAndNewlines))
+        let tooLong = bytes > Wire.maxTextBytes
+        return HStack(alignment: .bottom, spacing: 8) {
+            TextField("Message", text: $draft, axis: .vertical)
+                .lineLimit(1...4)
+                .focused($typing)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(.secondarySystemBackground))
+                .cornerRadius(18)
+            if bytes > Wire.maxTextBytes - 30 {
+                Text("\(Wire.maxTextBytes - bytes)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(tooLong ? .red : .secondary)
+                    .padding(.bottom, 10)
+            }
+            Button(action: send) {
+                Image(systemName: "arrow.up.circle.fill").font(.system(size: 32))
+            }
+            .disabled(bytes == 0 || tooLong || !model.ble.isReady)
+            .accessibilityLabel("Send message")
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+    }
+
+    private func send() {
+        if model.sendText(draft) { draft = "" }
+    }
+
+    // MARK: who is on air
+
+    private var statusLine: some View {
+        HStack(spacing: 6) {
+            if model.pttHeld || model.node?.flags.contains(.sending) == true {
+                Image(systemName: "dot.radiowaves.left.and.right").foregroundColor(.red)
+            } else if model.node?.flags.contains(.receiving) == true {
+                Image(systemName: "waveform").foregroundColor(.green)
+            }
+            Text(status).font(.footnote).foregroundColor(.secondary).lineLimit(2)
             Spacer()
         }
+        .padding(.horizontal)
+        .padding(.top, 4)
+    }
+
+    private var status: String {
+        guard model.ble.isReady else { return "Not connected. Choose your node on the Node tab." }
+        if model.sosActive { return "Your SOS is on: your microphone is open to everyone." }
+        if model.headsetOnNode { return "A USB headset is plugged into the node: talk and listen there." }
+        if model.micDenied { return "Microphone access is off (Settings). You can listen and send text." }
+        if model.pttHeld { return "You are on air" }
+        let talkers = model.link.talking.map { $0.info.displayName }
+        if !talkers.isEmpty { return talkers.joined(separator: ", ") + (talkers.count == 1 ? " is talking" : " are talking") }
+        if model.node?.flags.contains(.receiving) == true { return "Receiving" }
+        let online = model.link.sorted.filter { $0.online(now: model.now) }.map { $0.info.displayName }
+        return online.isEmpty ? "Nobody else is in range" : "In range: " + online.joined(separator: ", ")
+    }
+
+    // MARK: speaker, talk, emergency
+
+    private var controls: some View {
+        HStack(alignment: .center) {
+            speakerButton.frame(maxWidth: .infinity)
+            talkButton
+            sosButton.frame(maxWidth: .infinity)
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 14)
+        .background(Color(.systemBackground))
+    }
+
+    private var speakerButton: some View {
+        let receiving = model.node?.flags.contains(.receiving) == true
+        return Button(action: { model.speakerOn.toggle() }) {
+            VStack(spacing: 4) {
+                Image(systemName: model.speakerOn ? "speaker.wave.3.fill" : "ear")
+                    .font(.system(size: 26))
+                    .frame(width: 64, height: 64)
+                    .background(Circle().fill(receiving ? Color.green.opacity(0.25) : Color(.secondarySystemBackground)))
+                Text(model.speakerOn ? "Speaker" : "Earpiece").font(.caption)
+            }
+        }
+        .foregroundColor(receiving ? .green : .primary)
+        .accessibilityLabel(model.speakerOn ? "Sound on loudspeaker" : "Sound on earpiece")
+        .accessibilityHint("Switches between loudspeaker and earpiece")
     }
 
     private var canTalk: Bool {
@@ -37,47 +147,66 @@ struct TalkView: View {
         ZStack {
             Circle()
                 .fill(model.pttHeld ? Color.red : (canTalk ? Color.accentColor : Color.gray))
-                .frame(width: 220, height: 220)
-                .shadow(radius: model.pttHeld ? 2 : 8)
-            VStack(spacing: 6) {
-                Image(systemName: model.pttHeld ? "mic.fill" : "mic")
-                    .font(.system(size: 56))
-                Text(model.pttHeld ? "Talking" : "Hold to talk")
-                    .font(.headline)
+                .frame(width: 132, height: 132)
+                .shadow(radius: model.pttHeld ? 1 : 6)
+            VStack(spacing: 4) {
+                Image(systemName: model.pttHeld ? "mic.fill" : "mic").font(.system(size: 40))
+                Text(model.pttHeld ? "Talking" : "Hold to talk").font(.subheadline.weight(.semibold))
             }
             .foregroundColor(.white)
         }
-        .scaleEffect(model.pttHeld ? 0.96 : 1)
+        .scaleEffect(model.pttHeld ? 0.95 : 1)
         .animation(.easeOut(duration: 0.1), value: model.pttHeld)
         // A drag of zero distance is "finger down"; it ends when the finger lifts anywhere.
         .gesture(DragGesture(minimumDistance: 0)
-            .onChanged { _ in model.ptt(true) }
+            .onChanged { _ in
+                typing = false
+                model.ptt(true)
+            }
             .onEnded { _ in model.ptt(false) })
         .accessibilityLabel("Push to talk")
         .accessibilityAddTraits(.isButton)
     }
 
-    private var headline: String {
-        let talkers = model.link.talking.map { $0.info.displayName }
-        if model.sosActive { return "Your SOS is on" }
-        if model.pttHeld { return "You are on air" }
-        if !talkers.isEmpty { return talkers.joined(separator: ", ") + (talkers.count == 1 ? " is talking" : " are talking") }
-        if model.node?.flags.contains(.receiving) == true { return "Receiving" }
-        return model.ble.isReady ? "Channel is quiet" : "Not connected"
+    private var sosButton: some View {
+        let alarm = model.sosActive || !model.link.inDistress.isEmpty
+        return Button(action: { showSOS = true }) {
+            VStack(spacing: 4) {
+                Text("SOS")
+                    .font(.system(size: 18, weight: .heavy, design: .rounded))
+                    .foregroundColor(.white)
+                    .frame(width: 64, height: 64)
+                    .background(Circle().fill(Color.red))
+                    .overlay(Circle().stroke(Color.red.opacity(alarm ? 0.5 : 0), lineWidth: 6).scaleEffect(1.2))
+                Text(model.sosActive ? "SOS is on" : (model.link.inDistress.isEmpty ? "Emergency" : "Help needed"))
+                    .font(.caption)
+                    .foregroundColor(alarm ? .red : .primary)
+            }
+        }
+        .accessibilityLabel("Emergency")
+        .accessibilityHint("Opens the SOS screen")
     }
+}
 
-    private var detail: String {
-        guard model.ble.isReady else { return "Connect to your node on the Node tab." }
-        if model.sosActive { return "Your microphone is open to everyone until you cancel on the SOS tab." }
-        let online = model.link.sorted.filter { $0.online(now: model.now) }
-        if online.isEmpty { return "Nobody else is in range." }
-        return online.map { $0.info.displayName }.joined(separator: ", ")
-    }
+struct MessageBubble: View {
+    let message: ChatMessage
 
-    private var hint: String {
-        if model.headsetOnNode { return "A USB headset is plugged into the node: talk and listen there." }
-        if model.micDenied { return "Microphone access is off for this app. You can listen; turn it on in Settings to talk." }
-        if model.node?.flags.contains(.sending) == true { return "Voice is going out." }
-        return "The node stops a transmission after 60 seconds without a pause."
+    var body: some View {
+        HStack {
+            if message.mine { Spacer(minLength: 40) }
+            VStack(alignment: message.mine ? .trailing : .leading, spacing: 2) {
+                if !message.mine {
+                    Text(message.name).font(.caption.weight(.semibold)).foregroundColor(.secondary)
+                }
+                Text(message.text)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(message.mine ? Color.accentColor : Color(.secondarySystemBackground))
+                    .foregroundColor(message.mine ? .white : .primary)
+                    .cornerRadius(16)
+                Text(message.date, style: .time).font(.caption2).foregroundColor(.secondary)
+            }
+            if !message.mine { Spacer(minLength: 40) }
+        }
     }
 }

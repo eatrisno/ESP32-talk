@@ -17,7 +17,19 @@ public struct Teammate: Equatable, Identifiable {
     public func online(now: Date) -> Bool { silence(now: now) < 15 }
 }
 
+/// One line of the message thread.
+public struct ChatMessage: Equatable, Identifiable {
+    public let id: Int
+    /// nil = written on this phone.
+    public var from: UInt32?
+    public var name: String
+    public var text: String
+    public var date: Date
+    public var mine: Bool { from == nil }
+}
+
 public enum LinkEffect: Equatable {
+    case text(from: UInt32, name: String, text: String)
     case sosStarted(id: UInt32, name: String)
     case sosCleared(id: UInt32, name: String)
     case pong(id: UInt32, name: String, rttMs: UInt16, rssi: Int8, hops: UInt8)
@@ -27,6 +39,11 @@ public struct LinkModel {
     public private(set) var node: NodeState?
     public private(set) var teammates: [UInt32: Teammate] = [:]
     private var sosIDs: Set<UInt32> = []
+    /// The message thread, oldest first. Survives a Bluetooth drop; lost when the app quits.
+    public private(set) var messages: [ChatMessage] = []
+    private var seenTexts: [UInt64] = []
+    private var nextMessageID = 0
+    static let maxMessages = 200
     /// A report this recent means the node is hearing the teammate now (beacons come every 5 s).
     static let freshSeconds: UInt16 = 6
 
@@ -65,8 +82,34 @@ public struct LinkModel {
         case .pong(let id, let rtt, let rssi, let hops):
             let name = teammates[id]?.info.displayName ?? String(format: "%08X", id)
             effects.append(.pong(id: id, name: name, rttMs: rtt, rssi: rssi, hops: hops))
+        case .text(let from, let msgID, let ageS, let text):
+            // The node drops repeats already; this covers a message delivered twice around a
+            // reconnect.
+            let key = (UInt64(from) << 32) | UInt64(msgID)
+            guard !seenTexts.contains(key), !text.isEmpty else { break }
+            seenTexts.append(key)
+            if seenTexts.count > 64 { seenTexts.removeFirst() }
+            let name = teammates[from]?.info.displayName ?? String(format: "%08X", from)
+            append(ChatMessage(id: nextMessageID, from: from, name: name, text: text,
+                               date: now.addingTimeInterval(-Double(ageS))))
+            effects.append(.text(from: from, name: name, text: text))
         }
         return effects
+    }
+
+    /// A message typed here. Returns the command to send, nil if the text is empty or too long.
+    public mutating func compose(_ text: String, id: UInt32, now: Date) -> Command? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let command = Command.text(id: id, trimmed)
+        guard command.encoded() != nil else { return nil }
+        append(ChatMessage(id: nextMessageID, from: nil, name: "Me", text: trimmed, date: now))
+        return command
+    }
+
+    private mutating func append(_ m: ChatMessage) {
+        nextMessageID += 1
+        messages.append(m)
+        if messages.count > LinkModel.maxMessages { messages.removeFirst(messages.count - LinkModel.maxMessages) }
     }
 
     /// The user dismissed a teammate's SOS that will never be cleared (it went out of range).

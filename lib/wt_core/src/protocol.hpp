@@ -84,6 +84,7 @@ enum MsgType : uint8_t {
     MSG_PAIR_SYNC  = 19,  // authenticated group-roster sync from an already-paired teammate
     MSG_VOICE      = 20,  // live voice: one coded frame + copy of an earlier one (see top)
     MSG_POSITION   = 21,  // GPS position of the phone linked to a node (phone_link.hpp)
+    MSG_TEXT       = 22,  // text message typed on a phone: sender(4) msg_id(4) text(1..160, UTF-8)
 };
 
 #pragma pack(push, 1)
@@ -130,6 +131,12 @@ struct DistressPayload {
     uint8_t  active; // 1 = SOS active, 0 = all-clear / cancelled
     char     name[12];
 };
+
+// Text messages are broadcast without ACK, so the sender repeats each one (same msg_id) and
+// receivers drop the repeats (phone::TextLog).
+constexpr size_t kMaxTextBytes = 160;
+constexpr size_t kTextHdr = 8;
+static_assert(kTextHdr + kMaxTextBytes <= kMaxPlainV1, "a text message fits one v1 packet");
 
 // GPS fix of the phone linked to the sender, broadcast every few seconds (2 s during an SOS).
 // Nodes on older firmware ignore the type.

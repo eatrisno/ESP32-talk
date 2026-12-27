@@ -36,7 +36,8 @@ phone --Bluetooth LE--> node --ESP-NOW long range--> node --Bluetooth LE--> phon
 |---|---|
 | Walkie-talkie | Hold-to-talk button in the app. Voice goes phone -> node as ADPCM, the node sends it on air as Opus like headset voice; the phone hears the node's mix of all talkers, beeps and prompts. |
 | Find | Each phone's GPS position and compass heading are broadcast by its node (`MSG_POSITION`, every 5 s). The app shows an arrow, distance and position age per teammate, and the radio signal strength for nodes without a phone. |
-| Emergency | The app's SOS button switches the node's SOS on (same as 5 clicks on the headset button): alert on every node, open microphone, position every 2 s. A teammate's SOS raises a notification on the phone and shows the arrow to them. |
+| Text | Type a message in the app; it goes to every node in range (`MSG_TEXT`, up to 160 bytes, sent three times) and shows on their phones. A node whose phone is away beeps twice and keeps the last 8 messages for it. |
+| Emergency | The app's SOS button switches the node's SOS on (same as 5 clicks on the headset button): alert on every node, open microphone, position every 2 s. A teammate's SOS raises a notification on the phone and shows the arrow to them. Optional fall detection on the phone starts the same SOS after a 30 s countdown. |
 
 Build and use: [ios/README.md](ios/README.md). On the firmware side, after pulling this change run
 `pio run -t fullclean` and delete the generated `sdkconfig.esp32s3` once, so the new Bluetooth
@@ -138,7 +139,7 @@ Range design, measured airtime and the field test procedure: [RANGE.md](RANGE.md
 ## Testing
 
 ```bash
-pio test -e native     # 109 host tests (core + driver + voice-quality bench), no hardware
+pio test -e native     # 110 host tests (core + driver + voice-quality bench), no hardware
 pio test -e native -f test_quality -v   # prints the redundancy table (RANGE.md section 4)
 # codec comparison on real speech, ADPCM vs Opus (RANGE.md section 4b); needs one firmware build first
 cmake -S tools/codec_compare -B /tmp/cc && cmake --build /tmp/cc -j && /tmp/cc/codec_compare assets/audio
@@ -221,7 +222,8 @@ send `MSG_AUDIO`, which this firmware still plays), so update every node.
 
 `MSG_POSITION` (type 21): `sender(4) lat_e7(4) lon_e7(4) alt_m(2) acc_m(2) heading_cdeg(2) flags(1)
 age_s(1)`, the GPS fix of the phone linked to the sender. Older nodes ignore it (and still relay it).
-The Bluetooth format between phone and node is in `lib/wt_core/src/phone_link.hpp`.
+`MSG_TEXT` (type 22): `sender(4) msg_id(4) text(1..160 bytes UTF-8)`, broadcast three times with the
+same `msg_id`; receivers drop the repeats. The Bluetooth format between phone and node is in `lib/wt_core/src/phone_link.hpp`.
 
 ## Phone link: check first on hardware
 

@@ -2373,6 +2373,77 @@ void test_phone_events_have_the_documented_layout() {
     TEST_ASSERT_EQUAL_HEX8_ARRAY(want_pong, out, 9);
 }
 
+void test_phone_text_messages_layout_repeats_and_inbox() {
+    // phone -> node
+    const uint8_t cmd[] = {0x07, 0x78, 0x56, 0x34, 0x12, 'O', 'K', ' ', 0xF0, 0x9F, 0x91, 0x8D};  // "OK " + thumbs-up
+    phone::Command c;
+    TEST_ASSERT_TRUE(phone::read_command(cmd, sizeof cmd, c));
+    TEST_ASSERT_EQUAL_HEX32(0x12345678, c.msg_id);
+    TEST_ASSERT_EQUAL(7, c.text_len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(cmd + 5, c.text, 7);
+    TEST_ASSERT_FALSE(phone::read_command(cmd, 5, c));          // no text
+    uint8_t big[5 + kMaxTextBytes + 1] = {0x07};
+    memset(big + 5, 'a', kMaxTextBytes + 1);
+    TEST_ASSERT_TRUE(phone::read_command(big, 5 + kMaxTextBytes, c));
+    TEST_ASSERT_EQUAL(kMaxTextBytes, c.text_len);
+    TEST_ASSERT_FALSE(phone::read_command(big, sizeof big, c));  // one byte too long
+
+    // on air
+    uint8_t air[kMaxPlainV1];
+    size_t n = phone::write_text_payload(0xA1B2C3D4, 0x12345678, cmd + 5, 7, air, sizeof air);
+    const uint8_t want_air[] = {0xD4, 0xC3, 0xB2, 0xA1, 0x78, 0x56, 0x34, 0x12, 'O', 'K', ' ', 0xF0, 0x9F, 0x91, 0x8D};
+    TEST_ASSERT_EQUAL(sizeof want_air, n);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_air, air, n);
+    TEST_ASSERT_EQUAL(0, phone::write_text_payload(1, 1, cmd + 5, 0, air, sizeof air));
+    TEST_ASSERT_EQUAL(0, phone::write_text_payload(1, 1, big + 5, kMaxTextBytes + 1, air, sizeof air));
+    uint32_t sender, id;
+    const uint8_t* text;
+    size_t len;
+    TEST_ASSERT_TRUE(phone::read_text_payload(air, n, sender, id, text, len));
+    TEST_ASSERT_EQUAL_HEX32(0xA1B2C3D4, sender);
+    TEST_ASSERT_EQUAL(7, len);
+    TEST_ASSERT_FALSE(phone::read_text_payload(air, 8, sender, id, text, len));
+    TEST_ASSERT_FALSE(phone::read_text_payload(air, kTextHdr + kMaxTextBytes + 1, sender, id, text, len));
+
+    // node -> phone
+    uint8_t evt[phone::kMaxEventLen];
+    n = phone::write_text(0xA1B2C3D4, 0x12345678, 75, cmd + 5, 7, evt, sizeof evt);
+    const uint8_t want_evt[] = {0x85, 0xD4, 0xC3, 0xB2, 0xA1, 0x78, 0x56, 0x34, 0x12, 0x4B, 0x00,
+                                'O', 'K', ' ', 0xF0, 0x9F, 0x91, 0x8D};
+    TEST_ASSERT_EQUAL(sizeof want_evt, n);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want_evt, evt, n);
+    TEST_ASSERT_EQUAL(phone::kMaxEventLen, phone::write_text(1, 1, 0, big + 5, kMaxTextBytes, evt, sizeof evt));
+    TEST_ASSERT_TRUE(phone::kMaxEventLen + 3 <= 185);  // fits one notification on any iPhone
+
+    // The sender repeats every message three times: one copy reaches the phone, also when
+    // another message arrives between the repeats. Same id from another sender is another message.
+    phone::TextLog log;
+    TEST_ASSERT_TRUE(log.add(7, 100, cmd + 5, 7, 1000));
+    TEST_ASSERT_FALSE(log.add(7, 100, cmd + 5, 7, 1400));
+    TEST_ASSERT_TRUE(log.add(8, 100, cmd + 5, 2, 1500));
+    TEST_ASSERT_FALSE(log.add(7, 100, cmd + 5, 7, 2200));
+    TEST_ASSERT_FALSE(log.add(0, 5, cmd + 5, 7, 2200));
+    TEST_ASSERT_FALSE(log.add(7, 101, cmd + 5, 0, 2200));
+    TEST_ASSERT_EQUAL(2, log.waiting());
+    TEST_ASSERT_EQUAL(7, log.front()->sender);
+    TEST_ASSERT_EQUAL(1000, log.front()->rx_ms);
+    log.pop();
+    TEST_ASSERT_EQUAL(8, log.front()->sender);
+    TEST_ASSERT_EQUAL(2, log.front()->len);
+    log.pop();
+    TEST_ASSERT_NULL(log.front());
+    log.pop();  // nothing to pop: no effect
+    // No phone for a while: the newest kInbox messages wait, older ones are dropped, in order.
+    for (uint32_t i = 0; i < 11; i++) TEST_ASSERT_TRUE(log.add(9, 200 + i, cmd + 5, 3, 5000 + i));
+    TEST_ASSERT_EQUAL(phone::TextLog::kInbox, log.waiting());
+    TEST_ASSERT_EQUAL(3, log.dropped());
+    for (uint32_t i = 3; i < 11; i++) {
+        TEST_ASSERT_EQUAL(200 + i, log.front()->id);
+        log.pop();
+    }
+    TEST_ASSERT_EQUAL(0, log.waiting());
+}
+
 // A frame written on one side decodes on the other to what the encoder itself reconstructed,
 // and each frame stands alone (the frame before it may be lost).
 void test_phone_audio_frame_round_trip_and_independence() {
@@ -2589,6 +2660,7 @@ int main() {
     RUN_TEST(test_jitter_adaptive_delay_recovers_losses_with_copies);
     RUN_TEST(test_phone_commands_parse_and_reject_bad_input);
     RUN_TEST(test_phone_events_have_the_documented_layout);
+    RUN_TEST(test_phone_text_messages_layout_repeats_and_inbox);
     RUN_TEST(test_phone_audio_frame_round_trip_and_independence);
     RUN_TEST(test_position_table_keeps_newest_per_peer_and_ages);
     RUN_TEST(test_phone_mic_buffer_smooths_bursts_and_bounds_delay);

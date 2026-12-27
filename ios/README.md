@@ -9,10 +9,35 @@ phone --Bluetooth LE--> node --ESP-NOW long range--> node --Bluetooth LE--> phon
 
 | Tab | What it does |
 |---|---|
-| Talk | Hold the button to talk to everyone in range. Shows who is talking. |
+| Talk | The main screen. Message thread and a line to type on top; under it three controls: **Speaker** (loudspeaker or earpiece, lights up green while someone is heard), **Hold to talk**, and the red **SOS** button. |
 | Find | Every node the radio hears. For teammates whose phone shares a position: an arrow that points at them, the distance, and how old the position is. For the others: radio signal strength. Tap a teammate for a full-screen arrow. |
-| SOS | Hold 2 seconds: every node sounds an alert, gets your position every 2 seconds, and hears your open microphone. Teammates calling for help are listed here with their arrow. |
 | Node | Find and pair a node, rename it, ping the group. |
+
+The SOS button opens the emergency screen. Hold the big button there for 2 seconds: every node
+sounds an alert, gets your position every 2 seconds, and hears your open microphone. Teammates
+calling for help are listed there with their arrow. Fall detection is switched on there too.
+
+## Text messages
+
+A message goes to everyone in range, like voice (there are no private messages). It is at most 160
+bytes: 160 plain letters, about 53 Japanese characters, 40 emoji. The node sends each message three
+times within 1.2 seconds because a broadcast has no acknowledgement; receivers show it once. There
+is no "delivered" mark: like a spoken transmission, you do not know who received it. A node whose
+phone is away keeps the last 8 messages and hands them over when the phone connects. The thread is
+kept while the app runs, not across a restart.
+
+## Fall detection (off by default)
+
+Switch it on in the emergency screen. While a node is connected, the app watches the accelerometer
+for a moment of free fall, a hard hit within a second, and then about 10 seconds without movement.
+It then buzzes and counts down 30 seconds on a red full-screen "Did you fall?" with a large
+**I'm OK** button; at zero it switches the SOS on.
+
+Treat it as a backup, not a guarantee. It misses falls without an impact (sliding down a wall,
+fainting into a chair), and a phone dropped and left lying looks the same as a fall, which is what
+the countdown is for. The thresholds in `TalkCore/Sources/TalkCore/FallDetector.swift` were chosen
+from the usual free-fall-then-impact pattern and tested on synthetic movement only, not on recorded
+falls: try it (drop the phone onto a bed) before relying on it.
 
 ## Build
 
@@ -78,7 +103,7 @@ cd ios/TalkCore && swift test
 ```
 
 `TalkCore` holds everything that is not UI or hardware: the Bluetooth wire format, the codec, the
-compass maths, SOS bookkeeping. It is Foundation-only and its 20 tests also run on Linux. The byte
+compass maths, SOS bookkeeping, the message thread and the fall detector. It is Foundation-only and its 26 tests also run on Linux. The byte
 vectors are the same ones the firmware's host tests check, and the codec test compares against
 hashes produced by the firmware's C++ codec, so the two sides cannot drift apart unnoticed.
 

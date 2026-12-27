@@ -64,9 +64,73 @@ bool read_command(const uint8_t* in, size_t len, Command& c) {
             memcpy(c.name, in + 1, len - 1);
             return true;
         }
+        case CMD_TEXT: {
+            if (len < 6 || len > 5 + kMaxTextBytes) return false;
+            c.msg_id = get32(in + 1);
+            c.text_len = static_cast<uint8_t>(len - 5);
+            memcpy(c.text, in + 5, c.text_len);
+            return true;
+        }
         default:
             return false;
     }
+}
+
+size_t write_text(uint32_t sender, uint32_t msg_id, uint16_t age_s, const uint8_t* text, size_t len,
+                  uint8_t* out, size_t max) {
+    if (!text || len == 0 || len > kMaxTextBytes || max < kTextEvtHdr + len) return 0;
+    out[0] = EVT_TEXT;
+    put32(out + 1, sender);
+    put32(out + 5, msg_id);
+    put16(out + 9, age_s);
+    memcpy(out + kTextEvtHdr, text, len);
+    return kTextEvtHdr + len;
+}
+
+size_t write_text_payload(uint32_t sender, uint32_t msg_id, const uint8_t* text, size_t len,
+                          uint8_t* out, size_t max) {
+    if (!text || len == 0 || len > kMaxTextBytes || max < kTextHdr + len) return 0;
+    put32(out, sender);
+    put32(out + 4, msg_id);
+    memcpy(out + kTextHdr, text, len);
+    return kTextHdr + len;
+}
+
+bool read_text_payload(const uint8_t* in, size_t len, uint32_t& sender, uint32_t& msg_id,
+                       const uint8_t*& text, size_t& text_len) {
+    if (!in || len <= kTextHdr || len > kTextHdr + kMaxTextBytes) return false;
+    sender = get32(in);
+    msg_id = get32(in + 4);
+    text = in + kTextHdr;
+    text_len = len - kTextHdr;
+    return true;
+}
+
+bool TextLog::add(uint32_t sender, uint32_t id, const uint8_t* text, size_t len, uint32_t now_ms) {
+    if (!text || len == 0 || len > kMaxTextBytes || sender == 0) return false;
+    for (const auto& s : seen_)
+        if (s.used && s.sender == sender && s.id == id) return false;
+    seen_[seen_next_] = {sender, id, true};
+    seen_next_ = (seen_next_ + 1) % kSeen;
+    if (count_ == kInbox) {
+        head_ = (head_ + 1) % kInbox;
+        count_--;
+        dropped_++;
+    }
+    Msg& m = inbox_[(head_ + count_) % kInbox];
+    m.sender = sender;
+    m.id = id;
+    m.rx_ms = now_ms;
+    m.len = static_cast<uint8_t>(len);
+    memcpy(m.text, text, len);
+    count_++;
+    return true;
+}
+
+void TextLog::pop() {
+    if (!count_) return;
+    head_ = (head_ + 1) % kInbox;
+    count_--;
 }
 
 size_t write_state(const NodeState& s, uint8_t* out, size_t max) {

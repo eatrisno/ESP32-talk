@@ -1,4 +1,5 @@
 // Ties Bluetooth, audio and location together and holds what the screens show.
+import AudioToolbox
 import Combine
 import Foundation
 import TalkCore
@@ -9,6 +10,7 @@ final class AppModel: ObservableObject {
     let ble = BLEManager()
     let location = LocationService()
     private let audio = AudioIO()
+    private let motion = MotionService()
 
     @Published private(set) var link = LinkModel()
     /// Ticks once a second so ages on screen keep counting.
@@ -18,6 +20,24 @@ final class AppModel: ObservableObject {
     /// A teammate's SOS the user has not looked at yet.
     @Published var sosAlert: SOSAlert?
     @Published private(set) var lastPong: String?
+    /// Sound from the loudspeaker (true) or the earpiece (false).
+    @Published var speakerOn: Bool = UserDefaults.standard.object(forKey: "speakerOn") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(speakerOn, forKey: "speakerOn")
+            audio.loudspeaker = speakerOn
+        }
+    }
+    /// Watch the accelerometer for a fall while a node is linked.
+    @Published var fallDetection: Bool = UserDefaults.standard.bool(forKey: "fallDetection") {
+        didSet {
+            UserDefaults.standard.set(fallDetection, forKey: "fallDetection")
+            updateFallWatch()
+        }
+    }
+    /// Seconds left before a suspected fall sends the SOS; nil when no countdown runs.
+    @Published private(set) var fallCountdown: Int?
+    var fallDetectionAvailable: Bool { motion.available }
+    static let fallCountdownSeconds = 30
 
     struct SOSAlert: Identifiable, Equatable {
         let id: UInt32
@@ -39,6 +59,8 @@ final class AppModel: ObservableObject {
         ble.onSpeakerFrame = { [weak self] frame in self?.audio.play(frame) }
         ble.onLinkDown = { [weak self] in self?.linkDown() }
         audio.onMicFrame = { [weak self] data in self?.ble.sendMic(data) }
+        audio.loudspeaker = speakerOn
+        motion.onFallSuspected = { [weak self] in self?.fallSuspected() }
 
         // Views observe `ble` and `location` through this object.
         ble.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
@@ -49,6 +71,7 @@ final class AppModel: ObservableObject {
             guard let self = self else { return }
             self.now = Date()
             if let fix = self.location.fix { self.positionChanged(fix) }  // keep-alive
+            self.tickFallCountdown()
         }
     }
 
@@ -81,6 +104,47 @@ final class AppModel: ObservableObject {
         if pttHeld { ptt(false) }
         ble.send(.sos(on))
         UINotificationFeedbackGenerator().notificationOccurred(on ? .warning : .success)
+    }
+
+    /// Sends a text to everyone. False if it is empty, too long, or there is no node.
+    func sendText(_ text: String) -> Bool {
+        guard ble.isReady, let command = link.compose(text, id: UInt32.random(in: 1...UInt32.max), now: Date())
+        else { return false }
+        ble.send(command)
+        return true
+    }
+
+    // MARK: - fall detection
+
+    private func updateFallWatch() {
+        if fallDetection && ble.isReady && !sosActive {
+            motion.start()
+        } else {
+            motion.stop()
+        }
+    }
+
+    private func fallSuspected() {
+        guard fallCountdown == nil, ble.isReady, !sosActive else { return }
+        fallCountdown = Self.fallCountdownSeconds
+        notify(title: "Did you fall?", body: "SOS goes out in \(Self.fallCountdownSeconds) seconds. Open the app and tap I'm OK to stop it.")
+        AudioServicesPlayAlertSound(kSystemSoundID_Vibrate)
+    }
+
+    /// "I'm OK".
+    func cancelFallCountdown() {
+        fallCountdown = nil
+    }
+
+    private func tickFallCountdown() {
+        guard let left = fallCountdown else { return }
+        if left <= 1 {
+            fallCountdown = nil
+            setSOS(true)
+        } else {
+            fallCountdown = left - 1
+            AudioServicesPlayAlertSound(kSystemSoundID_Vibrate)  // buzz every second
+        }
     }
 
     func ping() {
@@ -117,6 +181,7 @@ final class AppModel: ObservableObject {
             let open = s.flags.contains(.micOpen)
             if pttHeld && !open && Date().timeIntervalSince(pttSince) > 1 { pttHeld = false }
             audio.capturing = !s.flags.contains(.headset) && (pttHeld || (open && s.flags.contains(.sos)))
+            updateFallWatch()  // no need to watch while the SOS is already on
         }
         for effect in effects {
             switch effect {
@@ -127,6 +192,8 @@ final class AppModel: ObservableObject {
             case .sosCleared(let id, let name):
                 if sosAlert?.id == id { sosAlert = nil }
                 notify(title: "\(name) cancelled the SOS", body: "Their node is still in range.")
+            case .text(_, let name, let text):
+                notify(title: name, body: text)
             case .pong(_, let name, let rtt, let rssi, let hops):
                 let via = hops == 0 ? "direct" : "via \(hops) relay\(hops == 1 ? "" : "s")"
                 lastPong = "\(name): \(rtt) ms, \(via), \(rssi) dBm"
@@ -138,6 +205,7 @@ final class AppModel: ObservableObject {
         throttle.reset()
         audio.start { [weak self] granted in self?.micDenied = !granted }
         if let fix = location.fix { positionChanged(fix) }
+        updateFallWatch()
     }
 
     private func linkDown() {
@@ -146,6 +214,8 @@ final class AppModel: ObservableObject {
         link.reset()
         sosAlert = nil
         lastPong = nil
+        fallCountdown = nil  // without a node the SOS could not go out anyway
+        motion.stop()
     }
 
     private func positionChanged(_ fix: Fix?) {

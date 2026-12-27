@@ -37,6 +37,25 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(Command.position(fix!).encoded(), hex("03 4D 11 41 15 F9 75 4B 53 96 00 05 00 39 30"))
     }
 
+    func testTextMessagesHaveTheFirmwareLayout() {
+        // "OK " + thumbs-up emoji: the same bytes as the firmware test
+        XCTAssertEqual(Command.text(id: 0x1234_5678, "OK \u{1F44D}").encoded(), hex("07 78 56 34 12 4F 4B 20 F0 9F 91 8D"))
+        XCTAssertEqual(Event(data: hex("85 D4 C3 B2 A1 78 56 34 12 4B 00 4F 4B 20 F0 9F 91 8D")),
+                       .text(from: 0xA1B2_C3D4, msgID: 0x1234_5678, ageS: 75, text: "OK \u{1F44D}"))
+        XCTAssertNil(Command.text(id: 1, "").encoded())
+        XCTAssertNotNil(Command.text(id: 1, String(repeating: "a", count: 160)).encoded())
+        XCTAssertNil(Command.text(id: 1, String(repeating: "a", count: 161)).encoded())
+        // the limit is bytes, not characters: 54 three-byte characters = 162 bytes
+        XCTAssertNil(Command.text(id: 1, String(repeating: "\u{3042}", count: 54)).encoded())
+        XCTAssertNotNil(Command.text(id: 1, String(repeating: "\u{3042}", count: 53)).encoded())
+        XCTAssertNil(Event(data: hex("85 D4 C3 B2 A1 78 56 34 12 4B 00")))   // no text
+        // cut in the middle of the emoji: shown with a replacement character, not dropped
+        guard case .text(_, _, _, let cut)? = Event(data: hex("85 D4 C3 B2 A1 78 56 34 12 00 00 4F 4B F0 9F")) else {
+            return XCTFail("cut text did not parse")
+        }
+        XCTAssertTrue(cut.hasPrefix("OK"))
+    }
+
     func testNamesTheNodeWouldRefuseAreNotSent() {
         XCTAssertNil(Command.setName("").encoded())
         XCTAssertNil(Command.setName("123456789012").encoded())
@@ -325,6 +344,32 @@ final class LinkModelTests: XCTestCase {
                        [.sosStarted(id: 1, name: "Mike")])
     }
 
+    func testMessageThreadKeepsOrderNamesAndDropsDuplicates() {
+        var m = LinkModel()
+        _ = m.apply(.peer(PeerInfo(id: 7, name: "Bravo")), now: t0)
+        XCTAssertNil(m.compose("   ", id: 1, now: t0))
+        XCTAssertNil(m.compose(String(repeating: "x", count: 161), id: 1, now: t0))
+        XCTAssertTrue(m.messages.isEmpty)
+        XCTAssertEqual(m.compose("  where are you?\n", id: 0xAA, now: t0), .text(id: 0xAA, "where are you?"))
+        // held 30 s by the node while the phone was away: shown at the time it was received
+        XCTAssertEqual(m.apply(.text(from: 7, msgID: 5, ageS: 30, text: "at the hut"), now: t0 + 60),
+                       [.text(from: 7, name: "Bravo", text: "at the hut")])
+        XCTAssertEqual(m.apply(.text(from: 7, msgID: 5, ageS: 31, text: "at the hut"), now: t0 + 61), [])
+        XCTAssertEqual(m.apply(.text(from: 0x99, msgID: 5, ageS: 0, text: "hello"), now: t0 + 62),
+                       [.text(from: 0x99, name: "00000099", text: "hello")])
+        XCTAssertEqual(m.messages.map { $0.text }, ["where are you?", "at the hut", "hello"])
+        XCTAssertEqual(m.messages.map { $0.mine }, [true, false, false])
+        XCTAssertEqual(m.messages[1].date, t0 + 30)
+        XCTAssertEqual(Set(m.messages.map { $0.id }).count, 3)
+        // the thread survives a Bluetooth drop
+        m.reset()
+        XCTAssertEqual(m.messages.count, 3)
+        // and is bounded
+        for i in 0..<300 { _ = m.compose("m\(i)", id: UInt32(i), now: t0) }
+        XCTAssertEqual(m.messages.count, 200)
+        XCTAssertEqual(m.messages.last?.text, "m299")
+    }
+
     func testPositionIsSentOnMovementAndKeptAlive() {
         var th = PositionThrottle()
         let a = Fix(latitude: 35.0, longitude: 139.0, heading: 10)!
@@ -339,5 +384,94 @@ final class LinkModelTests: XCTestCase {
         XCTAssertTrue(th.shouldSend(turned, now: t0 + 5.2))
         let jitter = Fix(latitude: 35.00011, longitude: 139.0, heading: 352)!
         XCTAssertFalse(th.shouldSend(jitter, now: t0 + 6.3))           // GPS noise is not movement
+    }
+}
+
+final class FallDetectorTests: XCTestCase {
+    /// Feeds `seconds` of samples at 50 Hz; `g` gives the magnitude for each sample time.
+    private func feed(_ d: inout FallDetector, from start: Double, seconds: Double, _ g: (Double) -> Double) -> (fired: Int, end: Double) {
+        var fired = 0
+        let n = Int((seconds * 50).rounded())
+        for i in 0..<n {
+            let t = start + Double(i) / 50
+            if d.add(time: t, magnitude: g(t - start)) { fired += 1 }
+        }
+        return (fired, start + seconds)
+    }
+
+    /// 0.4 s of free fall, a 4 g hit, 0.3 s of bouncing.
+    private func fall(_ t: Double) -> Double {
+        if t < 0.4 { return 0.15 }
+        if t < 0.46 { return 4.0 }
+        if t < 0.76 { return 1.0 + 0.8 * sin(t * 60) }
+        return 1.0
+    }
+
+    func testFallThenLyingStillIsSuspectedOnce() {
+        var d = FallDetector()
+        var r = feed(&d, from: 0, seconds: 5) { t in 1.0 + 0.02 * sin(t * 9) }   // standing
+        XCTAssertEqual(r.fired, 0)
+        r = feed(&d, from: r.end, seconds: 0.76, fall)
+        XCTAssertEqual(r.fired, 0)
+        XCTAssertEqual(d.phase, .settling)
+        let still = feed(&d, from: r.end, seconds: 9.0) { _ in 1.01 }             // not yet 10 s after the hit
+        XCTAssertEqual(still.fired, 0)
+        let more = feed(&d, from: still.end, seconds: 5.0) { _ in 1.01 }
+        XCTAssertEqual(more.fired, 1)                                             // exactly once
+        XCTAssertEqual(d.phase, .watching)
+    }
+
+    func testStumbleAndWalkingOnIsNotAFall() {
+        var d = FallDetector()
+        var r = feed(&d, from: 0, seconds: 0.76, fall)
+        r = feed(&d, from: r.end, seconds: 1.5) { _ in 1.0 }
+        // got up and walks: 2 Hz steps swinging between 0.5 and 1.5 g
+        r = feed(&d, from: r.end, seconds: 20) { 1.0 + 0.5 * sin($0 * 2 * .pi * 2) }
+        XCTAssertEqual(r.fired, 0)
+        XCTAssertEqual(d.phase, .watching)
+    }
+
+    func testRunningSittingDownHardAndPuttingThePhoneDown() {
+        var d = FallDetector()
+        // running: flight phases near 0.3 g and 3 g landings, 3 strides a second, for a minute
+        var r = feed(&d, from: 0, seconds: 60) { t in
+            let phase = (t * 3).truncatingRemainder(dividingBy: 1)
+            return phase < 0.35 ? 0.3 : (phase < 0.5 ? 3.0 : 1.2)
+        }
+        XCTAssertEqual(r.fired, 0)
+        r = feed(&d, from: r.end, seconds: 20) { _ in 1.0 }       // stops and stands: last landing is far behind
+        // The final stride before stopping does look like a fall followed by stillness. That is
+        // the known false alarm this detector has, and why the app counts down first.
+        XCTAssertLessThanOrEqual(r.fired, 1)
+
+        var s = FallDetector()
+        // dropping into a chair: a 3 g hit with no weightless moment before it
+        var q = feed(&s, from: 0, seconds: 3) { _ in 1.0 }
+        q = feed(&s, from: q.end, seconds: 0.1) { _ in 3.0 }
+        q = feed(&s, from: q.end, seconds: 15) { _ in 1.0 }
+        XCTAssertEqual(q.fired, 0)
+        // phone laid on a table, then lifted briefly (0.5 g) without any hit
+        q = feed(&s, from: q.end, seconds: 0.3) { _ in 0.5 }
+        q = feed(&s, from: q.end, seconds: 15) { _ in 1.0 }
+        XCTAssertEqual(q.fired, 0)
+    }
+
+    func testSensorPauseStartsOverAndBadSamplesAreIgnored() {
+        var d = FallDetector()
+        var r = feed(&d, from: 0, seconds: 0.76, fall)
+        XCTAssertEqual(d.phase, .settling)
+        XCTAssertFalse(d.add(time: r.end, magnitude: .nan))
+        XCTAssertEqual(d.phase, .settling)
+        // iOS suspended the app for a minute: what happened in between is unknown
+        r = feed(&d, from: r.end + 60, seconds: 15) { _ in 1.0 }
+        XCTAssertEqual(r.fired, 0)
+        XCTAssertEqual(d.phase, .watching)
+        // weightless moment long before the hit does not count
+        var e = FallDetector()
+        var q = feed(&e, from: 0, seconds: 0.3) { _ in 0.2 }
+        q = feed(&e, from: q.end, seconds: 1.5) { _ in 1.0 }
+        q = feed(&e, from: q.end, seconds: 0.1) { _ in 3.5 }
+        q = feed(&e, from: q.end, seconds: 15) { _ in 1.0 }
+        XCTAssertEqual(q.fired, 0)
     }
 }

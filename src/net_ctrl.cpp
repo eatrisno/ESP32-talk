@@ -526,6 +526,9 @@ void on_rx(const radio::Rx& rx) {
         case wt::MSG_POSITION:
             ble_link::on_position(rx);
             break;
+        case wt::MSG_TEXT:
+            ble_link::on_text(rx);
+            break;
         default:
             break;
     }

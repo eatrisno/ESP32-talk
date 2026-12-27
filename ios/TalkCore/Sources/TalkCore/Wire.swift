@@ -19,6 +19,11 @@ public enum Wire {
     public static let minimumWriteLength = audioMessageLength
     public static let headingUnknown: UInt16 = 0xFFFF
     public static let maxNameLength = 11
+    /// A text message is at most this many bytes of UTF-8 (one radio packet).
+    public static let maxTextBytes = 160
+
+    /// Bytes `text` takes on the wire.
+    public static func textBytes(_ text: String) -> Int { text.utf8.count }
 }
 
 /// A GPS fix as it travels: fixed-point, as in the firmware.
@@ -72,6 +77,8 @@ public enum Command: Equatable {
     case sos(Bool)
     case ping
     case setName(String)
+    /// `id`: any number that is new for each message (the mesh uses it to drop repeats).
+    case text(id: UInt32, String)
 
     /// Bytes for the control characteristic; nil for a name the node would refuse
     /// (empty, longer than 11, or not printable ASCII).
@@ -93,6 +100,10 @@ public enum Command: Equatable {
             guard !bytes.isEmpty, bytes.count <= Wire.maxNameLength,
                   bytes.allSatisfy({ $0 >= 0x20 && $0 <= 0x7E }) else { return nil }
             w.u8(0x06); w.bytes.append(contentsOf: bytes)
+        case .text(let id, let text):
+            let bytes = Array(text.utf8)
+            guard !bytes.isEmpty, bytes.count <= Wire.maxTextBytes else { return nil }
+            w.u8(0x07); w.u32(id); w.bytes.append(contentsOf: bytes)
         }
         return Data(w.bytes)
     }
@@ -164,6 +175,8 @@ public enum Event: Equatable {
     case peer(PeerInfo)
     case peerGone(UInt32)
     case pong(id: UInt32, rttMs: UInt16, rssi: Int8, hops: UInt8)
+    /// `ageS`: how long the node held the message before this phone took it.
+    case text(from: UInt32, msgID: UInt32, ageS: UInt16, text: String)
 
     /// Parses one notification of the events characteristic. nil for anything malformed or of a
     /// type this version does not know (a newer firmware may send more).
@@ -195,6 +208,11 @@ public enum Event: Equatable {
             guard r.remaining == 8, let id = r.u32(), let rtt = r.u16(), let rssi = r.u8(), let hops = r.u8()
             else { return nil }
             self = .pong(id: id, rttMs: rtt, rssi: Int8(bitPattern: rssi), hops: hops)
+        case 0x85:
+            guard r.remaining > 10, r.remaining <= 10 + Wire.maxTextBytes, let from = r.u32(), let id = r.u32(),
+                  let age = r.u16() else { return nil }
+            // Lossy on purpose: a message cut in the middle of a character still shows.
+            self = .text(from: from, msgID: id, ageS: age, text: String(decoding: r.rest(), as: UTF8.self))
         default:
             return nil
         }

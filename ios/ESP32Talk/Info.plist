@@ -28,6 +28,8 @@
 	<string>Your voice is sent to the group while you hold the talk button or during an SOS.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Your position is shared with your group so teammates can find you, and used to point you to them.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>With fall detection on, the motion sensor is watched for a fall so an SOS can be sent for you.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>

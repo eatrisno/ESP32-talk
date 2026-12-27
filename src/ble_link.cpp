@@ -52,6 +52,9 @@ constexpr uint32_t kPosSosMs = 2000;
 constexpr uint32_t kPosStaleMs = 120000;      // stop repeating a fix this old (unless SOS)
 constexpr uint32_t kPttAudioTimeoutMs = 1500; // phone holds PTT but sends no audio: release
 constexpr int      kSpkHangFrames = 3;        // silent frames still sent after sound ends
+constexpr int      kTextSends = 3;            // each text goes on air this often (no ACK on broadcast)
+constexpr uint32_t kTextRepeatMs[kTextSends] = {0, 400, 1200};
+constexpr int      kTextOutbox = 4;
 
 uint8_t  s_own_addr_type = 0;
 uint16_t s_evt_handle = 0, s_spk_handle = 0;
@@ -82,7 +85,54 @@ phone::Fix s_fix;
 bool s_fix_valid = false;
 uint32_t s_fix_ms = 0;
 
+// Text messages (host task queues outgoing, radio task adds incoming, main loop sends both on).
+SemaphoreHandle_t s_txt_mtx = nullptr;
+phone::TextLog s_texts;
+struct TextOut {
+    bool     used = false;
+    int      sent = 0;
+    uint32_t t0_ms = 0;
+    uint8_t  len = 0;                       // of the whole MSG_TEXT payload
+    uint8_t  payload[kTextHdr + kMaxTextBytes];
+};
+TextOut s_text_out[kTextOutbox];
+uint32_t s_text_tx = 0, s_text_rx = 0, s_text_full = 0;
+
 uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
+
+void queue_text(const phone::Command& c) {
+    xSemaphoreTake(s_txt_mtx, portMAX_DELAY);
+    TextOut* slot = nullptr;
+    for (auto& o : s_text_out)
+        if (!o.used) { slot = &o; break; }
+    if (slot) {
+        slot->len = static_cast<uint8_t>(phone::write_text_payload(radio::self_id(), c.msg_id, c.text, c.text_len,
+                                                                  slot->payload, sizeof slot->payload));
+        slot->used = slot->len != 0;
+        slot->sent = 0;
+        slot->t0_ms = now_ms();
+        if (slot->used) s_text_tx++;
+    } else {
+        s_text_full++;  // four messages within 1.2 s: the phone is flooding
+    }
+    xSemaphoreGive(s_txt_mtx);
+}
+
+// Main loop: (re)send queued texts at their times.
+void send_texts(uint32_t now) {
+    uint8_t payload[kTextHdr + kMaxTextBytes];
+    for (auto& o : s_text_out) {
+        size_t len = 0;
+        xSemaphoreTake(s_txt_mtx, portMAX_DELAY);
+        if (o.used && age_ms(now, o.t0_ms) >= kTextRepeatMs[o.sent]) {
+            len = o.len;
+            memcpy(payload, o.payload, len);
+            if (++o.sent >= kTextSends) o.used = false;
+        }
+        xSemaphoreGive(s_txt_mtx);
+        if (len) radio::send(MSG_TEXT, payload, len);
+    }
+}
 
 int bond_count() {
     int n = 0;
@@ -154,6 +204,9 @@ void handle_command(const phone::Command& c) {
             board_io::set_node_name(c.name);
             net_ctrl::broadcast_state();
             break;
+        case phone::CMD_TEXT:
+            queue_text(c);
+            return;
         default:
             break;
     }
@@ -163,14 +216,15 @@ void handle_command(const phone::Command& c) {
 int on_access(uint16_t conn, uint16_t, struct ble_gatt_access_ctxt* ctxt, void* arg) {
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
     if (conn != s_conn || !s_secure) return BLE_ATT_ERR_INSUFFICIENT_ENC;
-    static uint8_t buf[phone::kAudioMsgLen];  // host task only
+    static uint8_t buf[5 + kMaxTextBytes];  // host task only; the longest write is a text
+    static_assert(sizeof buf >= phone::kAudioMsgLen, "an audio frame fits too");
     uint16_t len = 0;
     if (ble_hs_mbuf_to_flat(ctxt->om, buf, sizeof buf, &len) != 0) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
     const bool is_mic = arg != nullptr;
     if (!is_mic) {
-        phone::Command c;
+        static phone::Command c;
         if (!phone::read_command(buf, len, c)) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
         handle_command(c);
         return 0;
@@ -488,6 +542,29 @@ void push_peers(uint32_t now) {
     }
 }
 
+// Texts that arrived from the air go to the phone, oldest first. They wait in the log while
+// no phone is linked.
+void push_texts(uint32_t now) {
+    for (int i = 0; i < 2; i++) {  // at most two per pass, to leave buffers for voice
+        uint8_t out[phone::kMaxEventLen];
+        xSemaphoreTake(s_txt_mtx, portMAX_DELAY);
+        const phone::TextLog::Msg* m = s_texts.front();
+        size_t n = 0;
+        if (m) {
+            uint32_t age = age_ms(now, m->rx_ms) / 1000;
+            n = phone::write_text(m->sender, m->id, static_cast<uint16_t>(age > 65535 ? 65535 : age),
+                                  m->text, m->len, out, sizeof out);
+        }
+        xSemaphoreGive(s_txt_mtx);
+        if (!n) return;
+        // Does not fit this link's MTU (never on an iPhone): drop it rather than block the rest.
+        if (n + 3 <= s_mtu && !notify(s_evt_handle, out, n)) return;  // buffers full: next pass
+        xSemaphoreTake(s_txt_mtx, portMAX_DELAY);
+        s_texts.pop();
+        xSemaphoreGive(s_txt_mtx);
+    }
+}
+
 void broadcast_position(uint32_t now) {
     static uint32_t last = 0;
     const bool sos = distress::active();
@@ -510,6 +587,7 @@ void broadcast_position(uint32_t now) {
 void start() {
     s_mic_mtx = xSemaphoreCreateMutex();
     s_pos_mtx = xSemaphoreCreateMutex();
+    s_txt_mtx = xSemaphoreCreateMutex();
     if (nimble_port_init() != ESP_OK) {
         ESP_LOGE(TAG, "Bluetooth did not start: no phone link (the radio still works)");
         return;
@@ -543,8 +621,10 @@ void tick(uint32_t now) {
         release_phone_ptt();
     }
     broadcast_position(now);
+    send_texts(now);
 
     if (!s_secure || !s_evt_sub) return;
+    push_texts(now);
     static uint32_t last_push = 0, last_state = 0;
     bool all = s_push_all || age_ms(now, last_push) >= kPushMs;
     if (all) {
@@ -585,6 +665,11 @@ void print_status() {
     printf("  phone audio: mic frames %lu (bad %lu, dropped samples %lu, restarts %lu), speaker frames %lu (not sent %lu)\n",
            (unsigned long)s_mic_frames, (unsigned long)s_mic_bad, (unsigned long)dropped,
            (unsigned long)under, (unsigned long)s_spk_frames, (unsigned long)s_spk_fail);
+    xSemaphoreTake(s_txt_mtx, portMAX_DELAY);
+    printf("  texts: sent %lu (refused, outbox full: %lu), received %lu, waiting for the phone %d (dropped %lu)\n",
+           (unsigned long)s_text_tx, (unsigned long)s_text_full, (unsigned long)s_text_rx, s_texts.waiting(),
+           (unsigned long)s_texts.dropped());
+    xSemaphoreGive(s_txt_mtx);
     xSemaphoreTake(s_pos_mtx, portMAX_DELAY);
     if (s_fix_valid) {
         printf("  own position: %.6f, %.6f (+-%u m, %lu s old)\n", s_fix.lat_e7 / 1e7, s_fix.lon_e7 / 1e7,
@@ -603,6 +688,23 @@ void on_position(const radio::Rx& rx) {
     xSemaphoreTake(s_pos_mtx, portMAX_DELAY);
     s_positions.put(p, now_ms());
     xSemaphoreGive(s_pos_mtx);
+}
+
+void on_text(const radio::Rx& rx) {
+    uint32_t sender, id;
+    const uint8_t* text;
+    size_t len;
+    if (!phone::read_text_payload(rx.plain, rx.len, sender, id, text, len)) return;
+    if (sender != rx.hdr.sender) return;  // must match the authenticated header
+    xSemaphoreTake(s_txt_mtx, portMAX_DELAY);
+    bool fresh = s_texts.add(sender, id, text, len, now_ms());
+    if (fresh) s_text_rx++;
+    xSemaphoreGive(s_txt_mtx);
+    if (fresh) {  // two short high beeps: "message", also for a node whose phone is away
+        audio::tone(1319, 20, 250);
+        audio::tone(0, 30);
+        audio::tone(1319, 20, 250);
+    }
 }
 
 void on_pong(uint32_t id, uint32_t rtt_ms, int8_t rssi, uint8_t hops) {
@@ -677,6 +779,7 @@ void open_pairing() {}
 void forget_phones() {}
 void print_status() { printf("phone link: not built in (CONFIG_BT_NIMBLE_ENABLED)\n"); }
 void on_position(const radio::Rx&) {}
+void on_text(const radio::Rx&) {}
 void on_pong(uint32_t, uint32_t, int8_t, uint8_t) {}
 bool mic_ready() { return false; }
 wt::StreamFormat mic_format() { return wt::StreamFormat(); }

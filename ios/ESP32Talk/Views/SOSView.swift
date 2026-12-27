@@ -3,6 +3,7 @@ import TalkCore
 
 struct SOSView: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
     @State private var holding = false
     @State private var holdTimer: Timer?
 
@@ -34,11 +35,21 @@ struct SOSView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                     }
+                    if model.fallDetectionAvailable {
+                        Section(footer: Text("While a node is connected, a hard fall followed by about 10 seconds without movement starts a \(AppModel.fallCountdownSeconds)-second countdown, then sends the SOS unless you tap I'm OK. It can miss a fall (a slow slide has no impact) and it can be fooled (a dropped phone looks the same), so treat it as a backup, not a guarantee.")) {
+                            Toggle("Fall detection", isOn: $model.fallDetection)
+                        }
+                    }
                 }
                 .listStyle(.insetGrouped)
             }
-            .navigationTitle("SOS")
+            .navigationTitle("Emergency")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
         }
         .navigationViewStyle(.stack)
     }

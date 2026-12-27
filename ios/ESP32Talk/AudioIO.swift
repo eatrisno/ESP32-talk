@@ -20,6 +20,17 @@ final class AudioIO {
         }
     }
 
+    /// Loudspeaker (true) or the earpiece held to the ear (false). A connected headset wins
+    /// over both.
+    var loudspeaker = true {
+        didSet { applyRoute() }
+    }
+
+    private func applyRoute() {
+        guard running else { return }
+        try? AVAudioSession.sharedInstance().overrideOutputAudioPort(loudspeaker ? .speaker : .none)
+    }
+
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(Wire.sampleRate),
@@ -96,7 +107,7 @@ final class AudioIO {
             // voiceChat: echo cancellation and noise suppression, so the speaker does not feed
             // the microphone. allowBluetooth: a Bluetooth headset on the phone works too.
             try session.setCategory(withMic ? .playAndRecord : .playback, mode: withMic ? .voiceChat : .default,
-                                    options: withMic ? [.defaultToSpeaker, .allowBluetooth] : [])
+                                    options: withMic ? [.allowBluetooth] : [])
             try session.setActive(true)
         } catch {
             return
@@ -122,6 +133,7 @@ final class AudioIO {
         player.play()
         running = true
         queued = 0
+        applyRoute()
 
         let nc = NotificationCenter.default
         // Headphones plugged in, a phone call ended, ...: the hardware format may have changed.
